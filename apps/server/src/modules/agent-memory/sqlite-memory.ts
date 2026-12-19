@@ -6,6 +6,15 @@ import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
 import {
+  DEFAULT_DERIVER_MIN_CONFIDENCE,
+  MemoryDeriver,
+  readMemoryDeriverOptions,
+  type DeriverOptions,
+  type DeriverRunResult,
+  type DeriverScope,
+} from './deriver.ts';
+import { buildMemoryFtsQuery, buildMemoryFtsText, memoryFtsTokens } from './memory-text.ts';
+import {
   memoryDigest,
   memoryScopeIdentity,
   memorySessionId,
@@ -18,99 +27,34 @@ import {
   type MemoryScopeKey,
   type MemorySearchHit,
 } from './backend.ts';
+import {
+  cosineSimilarity,
+  decodeVector,
+  EmbeddingIndexer,
+  embedWithTimeout,
+  readMemoryEmbeddingConfig,
+  recencyWeightedScore,
+  rrfFuse,
+  toFloat32Vector,
+  type EmbeddingConfig,
+} from './vector-search.ts';
 
-const MEMORY_SCHEMA_PATH = resolve(import.meta.dirname, '../../../drizzle/0098_memory_backend.sql');
+export { buildMemoryFtsQuery, buildMemoryFtsText, memoryFtsTokens };
+
+const MEMORY_SCHEMA_PATHS = [
+  resolve(import.meta.dirname, '../../../drizzle/0098_memory_backend.sql'),
+  resolve(import.meta.dirname, '../../../drizzle/0099_memory_vector_deriver.sql'),
+];
 let schemaSql: string | undefined;
 
 /** 建表 DDL 与正式迁移共用同一份 SQL，所有语句均为 IF NOT EXISTS。 */
 function memorySchemaSql(): string {
-  return (schemaSql ??= readFileSync(MEMORY_SCHEMA_PATH, 'utf8'));
+  return (schemaSql ??= MEMORY_SCHEMA_PATHS.map((path) => readFileSync(path, 'utf8')).join('\n'));
 }
 
 /** 幂等安装 memory_entries / memory_fts / memory_embeddings / memory_derivations。 */
 export function installMemoryTables(sqlite: Database.Database): void {
   sqlite.exec(memorySchemaSql());
-}
-
-const CJK_HAN = /[\p{Script=Han}]/gu;
-
-function latinWordTokens(raw: string): string[] {
-  const whole = raw.toLowerCase();
-  const parts = raw
-    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2')
-    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part.toLowerCase());
-  return parts.length > 1 ? [whole, ...parts] : [whole];
-}
-
-/**
- * 纯 TypeScript 分词：中文按重叠 bigram 切分（单字 run 保留单字），
- * 英文/数字按 unicode 词元切分并补 camelCase 子词，标点只作分隔符。
- */
-export function memoryFtsTokens(text: string): string[] {
-  const normalized = text.normalize('NFKC');
-  const tokens: string[] = [];
-  const pattern = /(\p{Script=Han}+)|([\p{L}\p{N}]+)/gu;
-  for (const match of normalized.matchAll(pattern)) {
-    const han = match[1];
-    if (han) {
-      const characters = Array.from(han);
-      if (characters.length === 1) {
-        tokens.push(characters[0]!);
-      } else {
-        for (let index = 0; index < characters.length - 1; index++) {
-          tokens.push(characters[index]! + characters[index + 1]!);
-        }
-      }
-      continue;
-    }
-    const word = match[2];
-    if (word) tokens.push(...latinWordTokens(word));
-  }
-  return tokens;
-}
-
-/**
- * FTS5 索引文本：主词元 + 去重后的中文单字（仅位于末尾，支持单字查询且不打断
- * 多字 bigram 短语的相邻关系）。
- */
-export function buildMemoryFtsText(text: string): string {
-  const normalized = text.normalize('NFKC');
-  const tokens = memoryFtsTokens(normalized);
-  const unigrams: string[] = [];
-  const seen = new Set<string>();
-  for (const match of normalized.matchAll(CJK_HAN)) {
-    const character = match[0];
-    if (!seen.has(character)) {
-      seen.add(character);
-      unigrams.push(character);
-    }
-  }
-  return [...tokens, ...unigrams].join(' ');
-}
-
-/**
- * 把查询构造成 FTS5 MATCH 表达式：空白分隔的每个词是一个短语，
- * 词与词之间 AND；所有 token 均来自白名单分词器，避免 FTS 语法注入。
- */
-export function buildMemoryFtsQuery(query: string): string {
-  const normalized = query.normalize('NFKC').trim();
-  if (!normalized) return '';
-  const phrases: string[] = [];
-  for (const term of normalized.split(/\s+/)) {
-    const tokens = memoryFtsTokens(term);
-    if (!tokens.length) continue;
-    phrases.push(`"${tokens.join(' ').replace(/"/g, '""')}"`);
-  }
-  return phrases.join(' AND ');
-}
-
-interface EntryRow {
-  id: string;
-  content: string;
-  author: string;
 }
 
 interface ListRow {
@@ -129,6 +73,66 @@ interface ImportReferenceRow {
 interface ReferenceCandidate {
   id: string;
   content: string;
+}
+
+interface FtsEntryRow {
+  id: string;
+  content: string;
+  author: string;
+  updatedAt: string;
+  rowid: number;
+  bm25: number;
+}
+
+interface VectorEntryRow {
+  id: string;
+  content: string;
+  author: string;
+  updatedAt: string;
+  dimensions: number;
+  blob: Uint8Array;
+}
+
+interface DerivationHitRow {
+  id: string;
+  summary: string;
+  confidence: number;
+  updatedAt: string;
+}
+
+interface VectorDerivationRow extends DerivationHitRow {
+  dimensions: number;
+  blob: Uint8Array;
+}
+
+export interface SqliteMemoryBackendOptions {
+  now?: () => Date;
+  /** FTS5 召回结果的时间衰减半衰期，默认 30 天。 */
+  recencyHalfLifeMs?: number;
+  /** 配置后启用 Float32 向量混合检索；未配置或调用失败时静默保持纯 FTS5。 */
+  embedding?: EmbeddingConfig | null;
+  /** 配置后启用事件驱动 Deriver（enabled 默认 true，可显式关闭；无 llm 时保持惰性）。 */
+  deriver?: DeriverOptions | null;
+  /** 参与 search 的推演结论最低置信度，默认 0.6。 */
+  minDerivationConfidence?: number;
+}
+
+/**
+ * 从环境变量构造可选引擎配置（以后台/启动层接线用）：
+ * - DAEX_MEMORY_EMBEDDING_{BASE_URL,API_KEY,MODEL}（或 DAEX_EMBEDDING_*）
+ * - DAEX_MEMORY_DERIVER_{ENABLED,BASE_URL,API_KEY,MODEL,BATCH_THRESHOLD,COOLDOWN_MS}
+ * 任一未配置/不完整即不启用对应能力，保持纯 FTS5 与零外部调用。
+ */
+export function sqliteMemoryOptionsFromEnv(
+  env: NodeJS.ProcessEnv,
+  fetchImpl?: typeof fetch,
+): SqliteMemoryBackendOptions {
+  const embedding = readMemoryEmbeddingConfig(env, fetchImpl);
+  const deriver = readMemoryDeriverOptions(env, fetchImpl);
+  return {
+    ...(embedding ? { embedding } : {}),
+    ...(deriver ? { deriver } : {}),
+  };
 }
 
 function titleOf(content: string, metadataJson: string): string {
@@ -162,14 +166,39 @@ export class SqliteMemoryBackend implements MemoryBackend {
   readonly injectContext = false;
   private readonly sqlite: Database.Database;
   private readonly clock: () => Date;
+  private readonly halfLifeMs: number;
+  private readonly minDerivationConfidence: number;
+  private readonly embedding?: EmbeddingConfig;
+  private readonly embedIndexer?: EmbeddingIndexer;
+  readonly deriver?: MemoryDeriver;
 
   constructor(
     database: Database.Database | Pick<DbHandle, 'sqlite'>,
-    options: { now?: () => Date } = {},
+    options: SqliteMemoryBackendOptions = {},
   ) {
     this.sqlite = 'sqlite' in database ? database.sqlite : database;
     this.clock = options.now ?? (() => new Date());
+    this.halfLifeMs = Math.max(1, Math.trunc(options.recencyHalfLifeMs ?? 30 * 24 * 60 * 60 * 1000));
+    const confidence =
+      options.minDerivationConfidence ??
+      options.deriver?.minDerivationConfidence ??
+      DEFAULT_DERIVER_MIN_CONFIDENCE;
+    this.minDerivationConfidence = Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : 0.6;
     installMemoryTables(this.sqlite);
+
+    const embedding = options.embedding;
+    if (embedding && typeof embedding.embed === 'function' && embedding.model?.trim()) {
+      this.embedding = { ...embedding, model: embedding.model.trim() };
+      this.embedIndexer = new EmbeddingIndexer(this.sqlite, this.embedding, this.clock);
+    }
+    if (options.deriver) {
+      const indexSummary =
+        options.deriver.indexSummary ??
+        ((derivationId: string, summary: string) => {
+          this.embedIndexer?.enqueue([{ kind: 'derivation', id: derivationId, text: summary }]);
+        });
+      this.deriver = new MemoryDeriver(this.sqlite, { ...options.deriver, indexSummary }, this.clock);
+    }
   }
 
   status(teamId: string): MemoryBackendStatus {
@@ -187,34 +216,242 @@ export class SqliteMemoryBackend implements MemoryBackend {
     limit = 5,
     scope?: MemoryScopeKey,
   ): Promise<MemorySearchHit[]> {
-    const expression = buildMemoryFtsQuery(redactSecrets(query));
+    const redacted = redactSecrets(query);
+    const expression = buildMemoryFtsQuery(redacted);
     if (!expression) return [];
     const take = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.trunc(limit))) : 5;
-    const conditions = ['memory_fts MATCH ?', 'e.team_id = ?'];
-    const params: unknown[] = [expression, teamId];
-    if (scope) {
-      const session = memorySessionId(scope);
-      // 导入条目属于 import session，但通过 daxeImportScope 仍可被目标 scope 召回。
-      conditions.push(
-        "(e.session_key = ? OR (e.scope_type = 'import' AND json_extract(e.metadata_json, '$.daxeImportScope') = ?))",
-      );
-      params.push(session, session);
+    const candidateLimit = Math.min(200, Math.max(20, take * 4));
+
+    // 第一路：同步 FTS5 召回，再用时间衰减重排候选（BM25 越小越相关）。
+    const ftsRows = this.searchFtsRows(teamId, expression, candidateLimit, scope);
+    const ftsIds = this.rankByRecency(ftsRows).map((row) => row.id);
+    const entryHits = new Map<string, MemorySearchHit>();
+    for (const row of ftsRows) {
+      entryHits.set(row.id, { id: row.id, content: row.content.slice(0, 4000), peerId: row.author });
     }
-    const rows = this.sqlite
+
+    // 第二路：有向量索引时生成查询向量并做进程内 Float32 余弦 Top-K；失败静默跳过。
+    let queryVector: Float32Array | null = null;
+    let vectorIds: string[] = [];
+    if (this.embedding && this.embedIndexer && this.hasAnyVectorIndex(teamId, scope)) {
+      queryVector = await this.embedQuery(redacted);
+      if (queryVector) {
+        const vectorHits = this.searchVectorEntries(teamId, scope, queryVector, candidateLimit);
+        vectorIds = vectorHits.map((hit) => hit.id);
+        for (const hit of vectorHits) {
+          if (!entryHits.has(hit.id)) {
+            entryHits.set(hit.id, { id: hit.id, content: hit.content.slice(0, 4000), peerId: hit.author });
+          }
+        }
+      }
+    }
+
+    // 第三路：高置信度推演结论（词法 FTS + 可选向量），同样受作用域隔离。
+    const derivationRows = this.searchDerivations(teamId, expression, candidateLimit, scope, queryVector);
+    const derivationHits = new Map<string, MemorySearchHit>();
+    for (const row of derivationRows) {
+      derivationHits.set(row.id, { id: row.id, content: row.summary.slice(0, 4000), peerId: 'daxe-deriver' });
+    }
+
+    // RRF 融合三路并去重；同分时向量路优先（列表按 vector → FTS → derivation 传入）。
+    const fused = rrfFuse([vectorIds, ftsIds, derivationRows.map((row) => row.id)]);
+    const results: MemorySearchHit[] = [];
+    for (const item of fused) {
+      const hit = entryHits.get(item.id) ?? derivationHits.get(item.id);
+      if (!hit) continue;
+      results.push(hit);
+      if (results.length >= take) break;
+    }
+    return results;
+  }
+
+  private entryScopeFilter(scope: MemoryScopeKey | undefined, alias: string): { sql: string; params: string[] } {
+    if (!scope) return { sql: '', params: [] };
+    const session = memorySessionId(scope);
+    // 导入条目属于 import session，但通过 daxeImportScope 仍可被目标 scope 召回。
+    return {
+      sql: ` AND (${alias}.session_key = ? OR (${alias}.scope_type = 'import' AND json_extract(${alias}.metadata_json, '$.daxeImportScope') = ?))`,
+      params: [session, session],
+    };
+  }
+
+  private derivationScopeFilter(
+    teamId: string,
+    scope: MemoryScopeKey | undefined,
+  ): { sql: string; params: string[] } {
+    if (!scope) return { sql: '', params: [] };
+    const identity = memoryScopeIdentity(teamId, scope);
+    return {
+      sql: ' AND (m.session_key = ? OR (m.derivation_id IS NULL AND d.scope_type = ? AND d.scope_id = ?))',
+      params: [memorySessionId(scope), identity.scopeType, identity.scopeId],
+    };
+  }
+
+  private searchFtsRows(
+    teamId: string,
+    expression: string,
+    limit: number,
+    scope?: MemoryScopeKey,
+  ): FtsEntryRow[] {
+    const filter = this.entryScopeFilter(scope, 'e');
+    return this.sqlite
       .prepare(
-        `SELECT e.id, e.content, e.author
+        `SELECT e.id AS id, e.content AS content, e.author AS author,
+                e.updated_at AS updatedAt, e.rowid AS rowid, bm25(memory_fts) AS bm25
            FROM memory_fts
            JOIN memory_entries e ON e.rowid = memory_fts.rowid
-          WHERE ${conditions.join(' AND ')}
+          WHERE memory_fts MATCH ? AND e.team_id = ?${filter.sql}
           ORDER BY bm25(memory_fts) ASC, e.updated_at DESC, e.rowid DESC
           LIMIT ?`,
       )
-      .all(...params, take) as EntryRow[];
-    return rows.map((row) => ({
+      .all(expression, teamId, ...filter.params, limit) as FtsEntryRow[];
+  }
+
+  private rankByRecency(rows: readonly FtsEntryRow[]): FtsEntryRow[] {
+    const nowMs = this.clock().getTime();
+    const scored = rows.map((row, index) => {
+      return {
+        row,
+        index,
+        score: recencyWeightedScore(row.bm25, row.updatedAt, nowMs, this.halfLifeMs),
+      };
+    });
+    scored.sort((left, right) => right.score - left.score || left.index - right.index);
+    return scored.map((item) => item.row);
+  }
+
+  private hasAnyVectorIndex(teamId: string, scope?: MemoryScopeKey): boolean {
+    const model = this.embedding?.model;
+    if (!model) return false;
+    const entryFilter = this.entryScopeFilter(scope, 'e');
+    const entry = this.sqlite
+      .prepare(
+        `SELECT 1 FROM memory_embeddings em
+           JOIN memory_entries e ON e.id = em.entry_id
+          WHERE em.model = ? AND e.team_id = ?${entryFilter.sql}
+          LIMIT 1`,
+      )
+      .get(model, teamId, ...entryFilter.params);
+    if (entry) return true;
+    const derivationFilter = this.derivationScopeFilter(teamId, scope);
+    const derivation = this.sqlite
+      .prepare(
+        `SELECT 1 FROM memory_derivation_embeddings de
+           JOIN memory_derivations d ON d.id = de.derivation_id
+           LEFT JOIN memory_derivation_meta m ON m.derivation_id = d.id
+          WHERE de.model = ? AND d.team_id = ? AND d.confidence >= ?${derivationFilter.sql}
+          LIMIT 1`,
+      )
+      .get(model, teamId, this.minDerivationConfidence, ...derivationFilter.params);
+    return Boolean(derivation);
+  }
+
+  private async embedQuery(text: string): Promise<Float32Array | null> {
+    const embedding = this.embedding;
+    if (!embedding) return null;
+    const maxChars = Math.max(64, Math.trunc(embedding.maxInputChars ?? 6000));
+    const clipped = text.length <= maxChars ? text : Array.from(text).slice(0, maxChars).join('');
+    const timeoutMs = Math.max(1, Math.trunc(embedding.queryTimeoutMs ?? 1500));
+    try {
+      const vectors = await embedWithTimeout(embedding.embed, [clipped], timeoutMs);
+      if (!Array.isArray(vectors) || vectors.length === 0) return null;
+      return toFloat32Vector(vectors[0]);
+    } catch {
+      return null;
+    }
+  }
+
+  private searchVectorEntries(
+    teamId: string,
+    scope: MemoryScopeKey | undefined,
+    queryVector: Float32Array,
+    limit: number,
+  ): Array<{ id: string; content: string; author: string; similarity: number }> {
+    const embedding = this.embedding;
+    if (!embedding) return [];
+    const filter = this.entryScopeFilter(scope, 'e');
+    const rows = this.sqlite
+      .prepare(
+        `SELECT e.id AS id, e.content AS content, e.author AS author, e.updated_at AS updatedAt,
+                em.dimensions AS dimensions, em.vector_blob AS blob
+           FROM memory_embeddings em
+           JOIN memory_entries e ON e.id = em.entry_id
+          WHERE em.model = ? AND e.team_id = ?${filter.sql}`,
+      )
+      .all(embedding.model, teamId, ...filter.params) as VectorEntryRow[];
+    const scored: Array<{ row: VectorEntryRow; similarity: number }> = [];
+    const queryLength = queryVector.length;
+    for (const row of rows) {
+      if (row.dimensions !== queryLength) continue;
+      const vector = decodeVector(row.blob);
+      if (vector.length !== queryLength) continue;
+      const similarity = cosineSimilarity(queryVector, vector);
+      if (similarity > 0) scored.push({ row, similarity });
+    }
+    scored.sort((left, right) => right.similarity - left.similarity);
+    return scored.slice(0, limit).map(({ row, similarity }) => ({
       id: row.id,
-      content: row.content.slice(0, 4000),
-      peerId: row.author,
+      content: row.content,
+      author: row.author,
+      similarity,
     }));
+  }
+
+  private searchDerivations(
+    teamId: string,
+    expression: string,
+    limit: number,
+    scope: MemoryScopeKey | undefined,
+    queryVector: Float32Array | null,
+  ): DerivationHitRow[] {
+    const filter = this.derivationScopeFilter(teamId, scope);
+    const lexical = this.sqlite
+      .prepare(
+        `SELECT d.id AS id, d.summary AS summary, d.confidence AS confidence, d.updated_at AS updatedAt
+           FROM memory_derivation_fts
+           JOIN memory_derivations d ON d.rowid = memory_derivation_fts.rowid
+           LEFT JOIN memory_derivation_meta m ON m.derivation_id = d.id
+          WHERE memory_derivation_fts MATCH ? AND d.team_id = ? AND d.confidence >= ?${filter.sql}
+          ORDER BY bm25(memory_derivation_fts) ASC, d.updated_at DESC, d.rowid DESC
+          LIMIT ?`,
+      )
+      .all(expression, teamId, this.minDerivationConfidence, ...filter.params, limit) as DerivationHitRow[];
+
+    let vector: DerivationHitRow[] = [];
+    const embedding = this.embedding;
+    if (queryVector && embedding) {
+      const rows = this.sqlite
+        .prepare(
+          `SELECT d.id AS id, d.summary AS summary, d.confidence AS confidence, d.updated_at AS updatedAt,
+                  de.dimensions AS dimensions, de.vector_blob AS blob
+             FROM memory_derivation_embeddings de
+             JOIN memory_derivations d ON d.id = de.derivation_id
+             LEFT JOIN memory_derivation_meta m ON m.derivation_id = d.id
+            WHERE de.model = ? AND d.team_id = ? AND d.confidence >= ?${filter.sql}`,
+        )
+        .all(embedding.model, teamId, this.minDerivationConfidence, ...filter.params) as VectorDerivationRow[];
+      const scored: Array<{ row: VectorDerivationRow; similarity: number }> = [];
+      const queryLength = queryVector.length;
+      for (const row of rows) {
+        if (row.dimensions !== queryLength) continue;
+        const vectorValue = decodeVector(row.blob);
+        if (vectorValue.length !== queryLength) continue;
+        const similarity = cosineSimilarity(queryVector, vectorValue);
+        if (similarity > 0) scored.push({ row, similarity });
+      }
+      scored.sort((left, right) => right.similarity - left.similarity);
+      vector = scored.slice(0, limit).map(({ row }) => row);
+    }
+
+    if (lexical.length === 0 && vector.length === 0) return [];
+    if (lexical.length === 0) return vector.slice(0, limit);
+    if (vector.length === 0) return lexical.slice(0, limit);
+    const byId = new Map<string, DerivationHitRow>();
+    for (const row of [...vector, ...lexical]) if (!byId.has(row.id)) byId.set(row.id, row);
+    return rrfFuse([vector.map((row) => row.id), lexical.map((row) => row.id)])
+      .map((item) => byId.get(item.id))
+      .filter((row): row is DerivationHitRow => Boolean(row))
+      .slice(0, limit);
   }
 
   async remember(
@@ -248,6 +485,7 @@ export class SqliteMemoryBackend implements MemoryBackend {
       'INSERT INTO memory_fts (rowid, content, search_text) VALUES (?, ?, ?)',
     );
     let firstId: string | null = null;
+    const inserted: Array<{ id: string; text: string }> = [];
     const save = this.sqlite.transaction((items: readonly string[]) => {
       for (const raw of items) {
         const content = redactSecrets(raw);
@@ -255,15 +493,21 @@ export class SqliteMemoryBackend implements MemoryBackend {
         const info = insertEntry.run(
           id, teamId, identity.scopeType, identity.scopeId, session, author, content, metadataJson, now, now,
         );
+        const searchable = title ? title + '\n' + content : content;
         insertFts.run(
           info.lastInsertRowid,
           content,
-          buildMemoryFtsText(title ? title + '\n' + content : content),
+          buildMemoryFtsText(searchable),
         );
+        inserted.push({ id, text: searchable });
         if (firstId === null) firstId = id;
       }
     });
     save(contents);
+    if (inserted.length > 0) {
+      this.enqueueEntryEmbeddings(inserted);
+      this.notifyDeriver(teamId, scope);
+    }
     return { id: firstId, session, count: contents.length };
   }
 
@@ -280,6 +524,7 @@ export class SqliteMemoryBackend implements MemoryBackend {
     const insertFts = this.sqlite.prepare(
       'INSERT INTO memory_fts (rowid, content, search_text) VALUES (?, ?, ?)',
     );
+    const inserted: Array<{ id: string; text: string }> = [];
     const save = this.sqlite.transaction((items: readonly MemoryRecord[]) => {
       const seen = new Set<string>();
       for (const record of items) {
@@ -300,12 +545,18 @@ export class SqliteMemoryBackend implements MemoryBackend {
             id, scope.teamId, identity.scopeType, identity.scopeId, session, author, chunk, metadataJson, now, now,
           );
           if (info.changes > 0) {
-            insertFts.run(info.lastInsertRowid, chunk, buildMemoryFtsText(title ? title + '\n' + chunk : chunk));
+            const searchable = title ? title + '\n' + chunk : chunk;
+            insertFts.run(info.lastInsertRowid, chunk, buildMemoryFtsText(searchable));
+            inserted.push({ id, text: searchable });
           }
         }
       }
     });
     save(records);
+    if (inserted.length > 0) {
+      this.enqueueEntryEmbeddings(inserted);
+      this.notifyDeriver(scope.teamId, scope);
+    }
   }
 
   async indexImport(
@@ -336,6 +587,7 @@ export class SqliteMemoryBackend implements MemoryBackend {
     const insertFts = this.sqlite.prepare(
       'INSERT INTO memory_fts (rowid, content, search_text) VALUES (?, ?, ?)',
     );
+    const inserted: Array<{ id: string; text: string }> = [];
     const save = this.sqlite.transaction((items: string[]) => {
       items.forEach((raw, index) => {
         const content = redactSecrets(raw);
@@ -344,15 +596,18 @@ export class SqliteMemoryBackend implements MemoryBackend {
           id, scope.teamId, key, importSession, content, metadataJson, now, now,
         );
         if (info.changes > 0) {
+          const searchable = redactedTitle ? redactedTitle + '\n' + content : content;
           insertFts.run(
             info.lastInsertRowid,
             content,
-            buildMemoryFtsText(redactedTitle ? redactedTitle + '\n' + content : content),
+            buildMemoryFtsText(searchable),
           );
+          inserted.push({ id, text: searchable });
         }
       });
     });
     save(contents);
+    if (inserted.length > 0) this.enqueueEntryEmbeddings(inserted);
   }
 
   async removeImportRevision(teamId: string, key: string, revision: string): Promise<void> {
@@ -469,29 +724,50 @@ export class SqliteMemoryBackend implements MemoryBackend {
   async forget(teamId: string, scope: MemoryScopeKey): Promise<{ session: string; deleted: true }> {
     const session = memorySessionId(scope);
     const identity = memoryScopeIdentity(teamId, scope);
-    const select = this.sqlite.prepare(
+    const selectEntries = this.sqlite.prepare(
       `SELECT rowid, id FROM memory_entries
         WHERE team_id = ?
           AND (session_key = ?
             OR (scope_type = 'import' AND json_extract(metadata_json, '$.daxeImportScope') = ?))`,
     );
+    const selectDerivations = this.sqlite.prepare(
+      `SELECT d.rowid AS rowid, d.id AS id
+         FROM memory_derivations d
+         LEFT JOIN memory_derivation_meta m ON m.derivation_id = d.id
+        WHERE d.team_id = ?
+          AND (m.session_key = ?
+            OR (m.derivation_id IS NULL AND d.scope_type = ? AND d.scope_id = ?))`,
+    );
+    const selectDerivationsBySource = this.sqlite.prepare(
+      `SELECT d.rowid AS rowid, d.id AS id
+         FROM memory_derivations d
+        WHERE d.team_id = ?
+          AND EXISTS (
+            SELECT 1 FROM json_each(d.source_entry_ids_json)
+             WHERE json_each.value = ?
+          )`,
+    );
     this.sqlite.transaction(() => {
-      const rows = select.all(teamId, session, session) as ImportReferenceRow[];
-      for (const row of rows) {
-        this.sqlite
-          .prepare(
-            `DELETE FROM memory_derivations
-              WHERE team_id = ? AND EXISTS (
-                SELECT 1 FROM json_each(memory_derivations.source_entry_ids_json)
-                WHERE json_each.value = ?
-              )`,
-          )
-          .run(teamId, row.id);
-        this.deleteEntryRow(row.rowid, row.id);
+      const entries = selectEntries.all(teamId, session, session) as ImportReferenceRow[];
+      const removable = new Map<string, ImportReferenceRow>();
+      for (const row of selectDerivations.all(
+        teamId, session, identity.scopeType, identity.scopeId,
+      ) as ImportReferenceRow[]) {
+        removable.set(row.id, row);
       }
+      for (const entry of entries) {
+        for (const row of selectDerivationsBySource.all(teamId, entry.id) as ImportReferenceRow[]) {
+          removable.set(row.id, row);
+        }
+        this.deleteEntryRow(entry.rowid, entry.id);
+      }
+      for (const row of removable.values()) this.deleteDerivationRow(row);
       this.sqlite
-        .prepare('DELETE FROM memory_derivations WHERE team_id = ? AND scope_type = ? AND scope_id = ?')
-        .run(teamId, identity.scopeType, identity.scopeId);
+        .prepare('DELETE FROM memory_derivation_sources WHERE team_id = ? AND session_key = ?')
+        .run(teamId, session);
+      this.sqlite
+        .prepare('DELETE FROM memory_deriver_state WHERE team_id = ? AND session_key = ?')
+        .run(teamId, session);
     })();
     return { session, deleted: true as const };
   }
@@ -515,6 +791,29 @@ export class SqliteMemoryBackend implements MemoryBackend {
     return { ok: true as const, workspace: this.workspace(teamId), engine: 'sqlite-fts5', entries };
   }
 
+  /** 后台向量队列统计（只读观测，不参与业务路径）。 */
+  embeddingStats(): { pending: number; indexed: number; failed: number } {
+    return this.embedIndexer?.stats() ?? { pending: 0, indexed: 0, failed: 0 };
+  }
+
+  /** 等待后台向量写入与已入队推演结束；不会等待未来冷却期才触发的定时器。 */
+  async flush(): Promise<void> {
+    await this.embedIndexer?.whenIdle();
+    await this.deriver?.flush();
+    await this.embedIndexer?.whenIdle();
+  }
+
+  /** 手动立即触发该作用域的 Deriver（忽略阈值与冷却期，仍单并发 + 30s 超时）。 */
+  async deriveNow(teamId: string, scope?: MemoryScopeKey): Promise<DeriverRunResult> {
+    if (!this.deriver) return { ran: false, processed: 0, created: 0, updated: 0 };
+    return this.deriver.triggerNow(this.deriverScope(teamId, scope));
+  }
+
+  /** 清理 Deriver 的一次性冷却定时器；长期运行的进程退出/测试清理时调用。 */
+  close(): void {
+    this.deriver?.close();
+  }
+
   private workspace(teamId: string): string {
     return `sqlite-memory-${memoryDigest(teamId)}`;
   }
@@ -523,9 +822,37 @@ export class SqliteMemoryBackend implements MemoryBackend {
     return this.clock().toISOString();
   }
 
+  private enqueueEntryEmbeddings(entries: readonly { id: string; text: string }[]): void {
+    this.embedIndexer?.enqueue(
+      entries.map((entry) => ({ kind: 'entry' as const, id: entry.id, text: entry.text })),
+    );
+  }
+
+  private deriverScope(teamId: string, scope?: MemoryScopeKey): DeriverScope {
+    const identity = memoryScopeIdentity(teamId, scope);
+    return {
+      teamId,
+      sessionKey: memorySessionId(scope),
+      scopeType: identity.scopeType,
+      scopeId: identity.scopeId,
+    };
+  }
+
+  private notifyDeriver(teamId: string, scope?: MemoryScopeKey): void {
+    this.deriver?.notify(this.deriverScope(teamId, scope));
+  }
+
+  private deleteDerivationRow(row: ImportReferenceRow): void {
+    this.sqlite.prepare('DELETE FROM memory_derivation_fts WHERE rowid = ?').run(row.rowid);
+    this.sqlite.prepare('DELETE FROM memory_derivation_embeddings WHERE derivation_id = ?').run(row.id);
+    this.sqlite.prepare('DELETE FROM memory_derivation_meta WHERE derivation_id = ?').run(row.id);
+    this.sqlite.prepare('DELETE FROM memory_derivations WHERE rowid = ?').run(row.rowid);
+  }
+
   private deleteEntryRow(rowid: number, id: string): void {
     this.sqlite.prepare('DELETE FROM memory_fts WHERE rowid = ?').run(rowid);
     this.sqlite.prepare('DELETE FROM memory_embeddings WHERE entry_id = ?').run(id);
+    this.sqlite.prepare('DELETE FROM memory_derivation_sources WHERE entry_id = ?').run(id);
     this.sqlite.prepare('DELETE FROM memory_entries WHERE rowid = ?').run(rowid);
   }
 }
