@@ -20,6 +20,7 @@ import { createApiClient } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
 import { WorkBuddyCliLogin } from './WorkBuddyCliLogin.tsx';
 import { AgentMemoryImportFields, useAgentMemoryImport, type AgentMemoryImport } from './AgentMemoryImport.tsx';
+import { remotePrompt, type DshRelay } from './remote-bootstrap.ts';
 import { agentTeamHeaders } from './team-auth.ts';
 import {
   AGY_MODE_LABEL,
@@ -133,9 +134,7 @@ export function AgentForm({
   const [remotePlatform, setRemotePlatform] = useState<'dsh'>('dsh');
   const [remoteName, setRemoteName] = useState('远程 DSH');
   const [remoteTeamId, setRemoteTeamId] = useState(defaultTeamId || addToTeam || teams[0]?.id || '');
-  const [remoteOrigin, setRemoteOrigin] = useState(() =>
-    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:5181',
-  );
+  const [remoteTarget, setRemoteTarget] = useState<{ id: string; name: string; teamId: string } | null>(null);
   const [remoteEndpoints, setRemoteEndpoints] = useState<{
     publicOrigin: string | null;
     lanOrigins: string[];
@@ -155,9 +154,7 @@ export function AgentForm({
   const [remoteResult, setRemoteResult] = useState<{
     agentId: string;
     name: string;
-    endpoint: string;
-    token: string;
-    mcpPatchYaml: string;
+    cloud: string | null;
     promptText: string;
   } | null>(null);
   const [scanError, setScanError] = useState('');
@@ -584,13 +581,9 @@ export function AgentForm({
         recommendedOrigin: string;
       }>('/api/agents/remote-endpoints');
       setRemoteEndpoints(data);
-      setRemoteOrigin((prev) =>
-        !prev || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(prev)
-          ? data.recommendedOrigin
-          : prev,
-      );
+
     } catch {
-      // 探测失败时保留手动输入
+      // 可单独使用云端中继
     } finally {
       setLoadingRemoteEndpoints(false);
     }
@@ -642,7 +635,7 @@ export function AgentForm({
       }
       if (attempts >= maxAttempts && !cancelled) {
         setRemoteConnState('failed');
-        setRemoteConnDetail('未检测到连续的会话轮询。请核对远端桥接插件和授权，重启远程 DSH 后重测。');
+        setRemoteConnDetail('未收到持续轮询。请确认桌面已登录、云端中继已部署、远端已加载新版桥接，并检查两端系统时间。');
         return true;
       }
       return false;
@@ -689,12 +682,17 @@ export function AgentForm({
 
   const generateRemoteBootstrap = async (): Promise<void> => {
     if (remoteBusy) return;
-    const cleanName = remoteName.trim();
+    const editing = mode === 'edit' && agentId && initial?.adapterType === 'external';
+    const teamId = editing ? initial.teamId ?? '' : remoteTeamId;
+    const cleanName = (editing ? initial.name : remoteName).trim();
+    const existing = editing ? { id: agentId!, name: cleanName } :
+      remoteTarget?.name === cleanName && remoteTarget.teamId === teamId ? remoteTarget : null;
+    if (existing && !window.confirm('重新生成将立即撤销此智能体旧密钥，需在远端更新配置。继续吗？')) return;
     if (!cleanName) {
       setRemoteError('请填写远程智能体名称');
       return;
     }
-    if (teams.length > 0 && !remoteTeamId) {
+    if (teams.length > 0 && !teamId) {
       setRemoteError('请先选择所属团队');
       return;
     }
@@ -706,7 +704,7 @@ export function AgentForm({
     setRemoteConnDetail('');
     try {
       const client = createApiClient();
-      const headers = agentTeamHeaders(remoteTeamId || undefined);
+      const headers = agentTeamHeaders(teamId || undefined);
       let endpoints = remoteEndpoints;
       if (!endpoints) {
         try {
@@ -722,80 +720,21 @@ export function AgentForm({
           // 探测失败时回退到当前地址
         }
       }
-      const cleanOrigin = (endpoints?.recommendedOrigin || remoteOrigin || window.location.origin).trim().replace(/\/+$/, '');
-      const created = await client.post<{ id: string; name: string }>(
-        '/api/agents',
-        {
-          name: cleanName,
-          description: '远程 DSH 智能体（通过 MCP 与云端记忆中继接入）',
-          adapterType: 'external',
-          scope: 'remote',
-          autoProcessMode: 'assigned',
-          enabled: true,
-          ...(remoteTeamId ? { teamId: remoteTeamId } : {}),
-        },
-        { headers },
+      const created = existing ?? await client.post<{ id: string; name: string }>(
+        '/api/agents', {
+          name: cleanName, description: '远程 DSH 智能体（局域网直连与云端中继）',
+          adapterType: 'external', scope: 'remote', autoProcessMode: 'assigned', enabled: true,
+          ...(teamId ? { teamId } : {}),
+        }, { headers },
       );
-      const issued = await client.post<{ token: string; mcpPath?: string; relayUrl?: string; bridgeSha256: string }>(
-        `/api/agents/${encodeURIComponent(created.id)}/worker-key`,
-        {},
-        { headers },
+      setRemoteTarget({ ...created, teamId });
+      setRemoteResult(null);
+      const issued = await client.post<{ relay: DshRelay; bridgeSha256: string }>(
+        `/api/agents/${encodeURIComponent(created.id)}/worker-key`, { relay: true }, { headers },
       );
-      const mcpPath = issued.mcpPath ?? '/api/agent-worker/mcp';
-      const relayUrl = issued.relayUrl ?? 'https://www.daxe.online/api/memory-relay/push';
-      const candidateOrigins = [...new Set([
-        cleanOrigin,
-        ...(endpoints?.publicOrigin ? [endpoints.publicOrigin] : []),
-        ...(endpoints?.lanOrigins ?? []),
-        ...(endpoints?.publicIpOrigin ? [endpoints.publicIpOrigin] : []),
-      ].filter(Boolean))];
-      const endpoint = `${cleanOrigin}${mcpPath}`;
-      const mcpPatchYaml = [
-        '- insert:',
-        '    - id: daxe-mcp',
-        '      name: "@deepseek-ai/dsh-mcp-client"',
-        '      config:',
-        '        serverName: daxe',
-        '        transport: streamable-http',
-        `        url: "<DAXE_ORIGIN>${mcpPath}"`,
-        '        headers:',
-        `          Authorization: "Bearer ${issued.token}"`,
-      ].join('\n');
-      const candidateLines = candidateOrigins.map((origin, idx) => {
-        const tag = origin === remoteEndpoints?.publicOrigin
-          ? '互联网域名'
-          : remoteEndpoints?.lanOrigins.includes(origin)
-            ? '局域网地址'
-            : origin === remoteEndpoints?.publicIpOrigin
-              ? '互联网公网出口 IP'
-              : '首选地址';
-        return `${idx + 1}. \`${origin}\`（${tag}，MCP：\`${origin}${mcpPath}\`）`;
-      });
-      const bridgeConfig = JSON.stringify({
-        origin: '<DAXE_ORIGIN>', agentId: created.id, name: cleanName, token: issued.token, relayUrl,
-      });
-      const promptText = [
-        '请配置 DSH 接入 Daxe。不要在回复、日志、命令行中输出密钥。备份现有配置，保留其他插件。',
-        '只在以下候选地址中测试 /health，选用可达的可信局域网地址或 HTTPS 地址，将下文 <DAXE_ORIGIN> 全部替换为该地址。',
-        ...candidateLines,
-        '把下面一行 JSON 写入 ~/.dsh/daxe-remote.json（UTF-8，无 BOM，限当前用户读取）。',
-        bridgeConfig,
-        '使用该 JSON 的 token 作为 Bearer 凭据，请求 POST <DAXE_ORIGIN>/api/agent-worker/heartbeat，正文 {}。确认 agentId 与配置完全一致。',
-        '使用同一凭据下载 GET <DAXE_ORIGIN>/api/agent-worker/dsh-bridge.mjs，不跟随重定向，按原始字节校验 SHA-256，必须等于 ' + issued.bridgeSha256 + '。不匹配请停止。',
-        '保存到 ~/.dsh/daxe-remote-bridge-v3.mjs。插件会自动轮询、创建会话和领取任务，并同步最近的对话。新建远程会话默认完全权限，第 1 项标为推荐时自动选择。',
-        '在 ~/.dsh/profiles/desktop/cordis.patch.yml 中替换同 ID 的旧配置，避免重复加载。<PLUGIN_URL> 是新版 mjs 文件的绝对 file URL。',
-        '```yaml', mcpPatchYaml, '- insert:', '    - id: daxe-remote-bridge', '      name: "<PLUGIN_URL>"', '```',
-        '重新加载插件。若之前已安装旧版，请提醒用户完全退出并重启 DSH，使旧实例停止。',
-        '验证 MCP tools/list 和插件的持续轮询。不要手动调用 chat/poll 或 claim 领取真实消息。只报告实测，单次心跳不能证明双向会话可用。',
-      ].join('\n');
-      setRemoteResult({
-        agentId: created.id,
-        name: cleanName,
-        endpoint,
-        token: issued.token,
-        mcpPatchYaml,
-        promptText,
-      });
+      if (!issued.relay) throw Error('请更新 Daxe 桌面端以使用云端中继');
+      const promptText = remotePrompt(created, issued.relay, endpoints?.lanOrigins ?? [], issued.bridgeSha256);
+      setRemoteResult({ agentId: created.id, name: cleanName, cloud: issued.relay.cloud, promptText });
       await onBatchCreated?.();
     } catch (error) {
       setRemoteError(error instanceof Error ? error.message : '生成远程接入配置失败');
@@ -894,6 +833,98 @@ export function AgentForm({
       </select>
       {errors['teamId'] && <small className="field-error" role="alert">{errors['teamId']}</small>}
     </label>
+  );
+  const remotePanel = remoteResult && (
+    <div className="agent-remote-result" data-testid="remote-bootstrap-result">
+      <p role="status">「{remoteResult.name}」接入配置已生成。请仅私下发送给目标 DSH，勿公开提示词或文件。</p>
+      <small className="muted">{remoteResult.cloud
+        ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
+        : '仅局域网可用。请检查桌面端云服务配置。'}</small>
+      <details>
+        <summary>查看接入提示词（含密钥）</summary>
+        <textarea readOnly rows={10} translate="no" className="agent-remote-prompt" value={remoteResult.promptText} />
+      </details>
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
+        <button
+          type="button"
+          className="lw-secondary"
+          onClick={() => void copyText(remoteResult.promptText, '接入提示词')}
+        >
+          复制提示词
+        </button>
+        <button
+          type="button"
+          className="lw-secondary"
+          onClick={() => downloadTextFile(`daxe-remote-dsh-${remoteResult.name}.md`, remoteResult.promptText)}
+        >
+          下载提示词文件 (.md)
+        </button>
+        <button
+          type="button"
+          className="lw-primary"
+          data-testid="remote-confirm-sent-btn"
+          disabled={remoteConnState === 'checking'}
+          onClick={confirmRemotePromptSent}
+        >
+          {remoteConnState === 'checking'
+            ? '正在检测连接…'
+            : remoteConnState === 'failed'
+              ? '重新检测连接'
+              : '我已发送提示词'}
+        </button>
+        {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
+      </div>
+      {remoteConnState !== 'idle' && (
+        <div
+          role="status"
+          data-testid="remote-conn-status"
+          style={{
+            marginTop: '10px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: remoteConnState === 'connected'
+              ? '1px solid #16a34a'
+              : remoteConnState === 'failed'
+                ? '1px solid #d97706'
+                : '1px solid var(--border-subtle, #e5e7eb)',
+            background: remoteConnState === 'connected'
+              ? 'rgba(22, 163, 74, 0.08)'
+              : remoteConnState === 'failed'
+                ? 'rgba(217, 119, 6, 0.08)'
+                : 'rgba(15, 23, 42, 0.03)',
+            fontSize: '13px',
+            lineHeight: 1.5,
+          }}
+        >
+          {remoteConnState === 'checking' && (
+            <span>
+              已添加「{remoteResult.name}」到智能体列表，正在等待远程桥接插件连续轮询…（第 {remoteConnAttempts}/12 次检测）
+            </span>
+          )}
+          {remoteConnState === 'connected' && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ color: '#15803d', fontWeight: 600 }}>
+                已连接！远程智能体「{remoteResult.name}」已成功接入 Daxe{remoteConnDetail ? `（${remoteConnDetail}）` : ''}
+              </span>
+              <button type="button" className="lw-primary" onClick={onCancel}>
+                完成
+              </button>
+            </div>
+          )}
+          {remoteConnState === 'failed' && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ color: '#b45309' }}>
+                暂未连接成功：{remoteConnDetail || '未检测到远程智能体心跳'}（已保留在智能体列表中，可稍后重测）
+              </span>
+              <button type="button" className="lw-secondary" onClick={onCancel}>
+                先关闭
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <div ref={remoteBottomRef} />
+    </div>
   );
   return (
     <form className="agent-form agent-editor" data-testid="agent-form" aria-labelledby="agent-form-title" onSubmit={(event) => void submit(event)}>
@@ -1070,14 +1101,14 @@ export function AgentForm({
                 <input
                   type="text"
                   value={remoteName}
-                  onChange={(event) => setRemoteName(event.target.value)}
+                  onChange={(event) => { setRemoteName(event.target.value); setRemoteResult(null); }}
                   placeholder="例如：远程 DSH · 实验室主机"
                 />
               </label>
               {teams.length > 0 && (
                 <label className="agent-field">
                   <span>所属团队</span>
-                  <select value={remoteTeamId} onChange={(event) => setRemoteTeamId(event.target.value)}>
+                  <select value={remoteTeamId} onChange={(event) => { setRemoteTeamId(event.target.value); setRemoteResult(null); }}>
                     <option value="">选择团队</option>
                     {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
                   </select>
@@ -1086,16 +1117,12 @@ export function AgentForm({
               <div className="agent-field" style={{ gap: '4px' }}>
                 <small className="muted">
                   {loadingRemoteEndpoints
-                    ? '正在自动探测本机局域网与公网地址…'
-                    : '已自动探测局域网/公网候选地址，并自动启用外网云端记忆中继（免内网穿透），无需手动填写地址。'}
+                    ? '正在检测局域网地址…'
+                    : '优先局域网直连，失败后自动切换到 HTTPS 云端中继。请保持 Daxe 桌面端登录并在线，无需开放公网端口。'}
                 </small>
                 {remoteEndpoints && (
                   <small className="muted">
-                    {[
-                      remoteEndpoints.publicOrigin ? `公网域名：${remoteEndpoints.publicOrigin}` : '',
-                      ...remoteEndpoints.lanOrigins.map((origin) => `局域网：${origin}`),
-                      remoteEndpoints.publicIpOrigin ? `公网出口：${remoteEndpoints.publicIpOrigin}` : '',
-                    ].filter(Boolean).join(' · ') || `本机：${remoteEndpoints.loopbackOrigin}`}
+                    {remoteEndpoints.lanOrigins.length ? '局域网：' + remoteEndpoints.lanOrigins.join(' · ') : '未发现局域网地址，将使用云端中继'}
                   </small>
                 )}
               </div>
@@ -1111,99 +1138,7 @@ export function AgentForm({
                   {remoteBusy ? '正在生成…' : remoteResult ? '重新生成接入提示词' : '创建并生成接入提示词'}
                 </button>
               </div>
-              {remoteResult && (
-                <div className="agent-remote-result" data-testid="remote-bootstrap-result">
-                  <p role="status" style={{ margin: '10px 0 6px', fontWeight: 600 }}>
-                    已创建远程智能体「{remoteResult.name}」，请将下方提示词或文件发送给远程 DSH：
-                  </p>
-                  <textarea
-                    readOnly
-                    rows={10}
-                    className="agent-remote-prompt"
-                    value={remoteResult.promptText}
-                  />
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="lw-secondary"
-                      onClick={() => void copyText(remoteResult.promptText, '接入提示词')}
-                    >
-                      复制提示词
-                    </button>
-                    <button
-                      type="button"
-                      className="lw-secondary"
-                      onClick={() => downloadTextFile(`daxe-remote-dsh-${remoteResult.name}.md`, remoteResult.promptText)}
-                    >
-                      下载提示词文件 (.md)
-                    </button>
-                    <button
-                      type="button"
-                      className="lw-primary"
-                      data-testid="remote-confirm-sent-btn"
-                      disabled={remoteConnState === 'checking'}
-                      onClick={confirmRemotePromptSent}
-                    >
-                      {remoteConnState === 'checking'
-                        ? '正在检测连接…'
-                        : remoteConnState === 'failed'
-                          ? '重新检测连接'
-                          : '我已发送提示词'}
-                    </button>
-                    {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
-                  </div>
-                  {remoteConnState !== 'idle' && (
-                    <div
-                      role="status"
-                      data-testid="remote-conn-status"
-                      style={{
-                        marginTop: '10px',
-                        padding: '10px 12px',
-                        borderRadius: '8px',
-                        border: remoteConnState === 'connected'
-                          ? '1px solid #16a34a'
-                          : remoteConnState === 'failed'
-                            ? '1px solid #d97706'
-                            : '1px solid var(--border-subtle, #e5e7eb)',
-                        background: remoteConnState === 'connected'
-                          ? 'rgba(22, 163, 74, 0.08)'
-                          : remoteConnState === 'failed'
-                            ? 'rgba(217, 119, 6, 0.08)'
-                            : 'rgba(15, 23, 42, 0.03)',
-                        fontSize: '13px',
-                        lineHeight: 1.5,
-                      }}
-                    >
-                      {remoteConnState === 'checking' && (
-                        <span>
-                          已添加「{remoteResult.name}」到智能体列表，正在等待远程桥接插件连续轮询…（第 {remoteConnAttempts}/12 次检测）
-                        </span>
-                      )}
-                      {remoteConnState === 'connected' && (
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <span style={{ color: '#15803d', fontWeight: 600 }}>
-                            已连接！远程智能体「{remoteResult.name}」已成功接入 Daxe{remoteConnDetail ? `（${remoteConnDetail}）` : ''}
-                          </span>
-                          <button type="button" className="lw-primary" onClick={onCancel}>
-                            完成
-                          </button>
-                        </div>
-                      )}
-                      {remoteConnState === 'failed' && (
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <span style={{ color: '#b45309' }}>
-                            暂未连接成功：{remoteConnDetail || '未检测到远程智能体心跳'}（已保留在智能体列表中，可稍后重测）
-                          </span>
-                          <button type="button" className="lw-secondary" onClick={onCancel}>
-                            先关闭
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  <div ref={remoteBottomRef} />
-                </div>
-              )}
+              {remotePanel}
             </div>
           )}
 
@@ -1866,6 +1801,12 @@ export function AgentForm({
       {mode === 'edit' && agentId && (
         <fieldset className="agent-field" data-testid="agent-capabilities">
           <legend>连接与能力状态</legend>
+          {initial?.remoteWorker && <>
+            <button type="button" className="lw-secondary" disabled={remoteBusy}
+              onClick={() => void generateRemoteBootstrap()}>更新远程 DSH 接入配置</button>
+            {remoteError && <p className="field-error" role="alert">{remoteError}</p>}
+            {remotePanel}
+          </>}
           {capabilities ? (
             <>
               <p className="muted">

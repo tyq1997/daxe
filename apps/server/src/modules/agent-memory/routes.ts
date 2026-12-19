@@ -21,6 +21,7 @@ import { DAXE_DELEGATION_GUIDE } from '@daex/core/mcp-guide';
 import { agentModelsInput, agentSessionsInput, dispatchIssueInput, readAgentSessionInput, type McpDelegation } from '../local-mcp/delegation.ts';
 import { LocalMemoryImports } from './local-import.ts';
 import { registerLocalMemoryRelay } from './relay-routes.ts';
+import { setWorkerRelay } from '../agent-worker/desktop-relay.ts';
 import {
   bindRemoteSession, ensureRemoteChatTables,
   completeRemoteChatOutbox,
@@ -37,6 +38,8 @@ interface Worker {
 }
 
 interface Options {
+  scanRelays?: () => void;
+  relayCloud?: string | null;
   discoverLocalSources?: typeof discoverLocalMemory;
   db: () => DbHandle;
   dispatcher: () => DispatcherService;
@@ -172,12 +175,23 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   });
   app.post('/api/agents/:id/worker-key', async (request, reply) => {
     const id = authorizeKeys(request);
+    const useRelay = (request.body as { relay?: boolean } | undefined)?.relay === true;
+    if (useRelay && !deps.scanRelays) throw appError('SERVICE_UNAVAILABLE', '请在 Daxe 桌面端生成远程桥接配置');
     ensureRemoteChatTables(deps.db());
     deps.db().sqlite.prepare('DELETE FROM remote_chat_presence WHERE agent_id=?').run(id);
     const token = `daxe_agent_${randomBytes(32).toString('base64url')}`;
     deps.db().sqlite.prepare(
       'INSERT INTO agent_worker_keys (agent_id, token_hash) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET token_hash = excluded.token_hash',
     ).run(id, hash(token));
+    const relay = setWorkerRelay(deps.db(), id, useRelay ? token : undefined);
+    deps.scanRelays?.();
+    if (relay) {
+      if (deps.db().sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_memory_relays'").get())
+        deps.db().sqlite.prepare('DELETE FROM local_memory_relays WHERE agent_id=?').run(id);
+      return reply.header('cache-control', 'no-store').send({
+        relay: { ...relay, cloud: deps.relayCloud ?? null }, bridgeSha256: hash(bridgeSource()),
+      });
+    }
     const relayOrigin = (process.env['DAEX_OFFICIAL_AUTH_ORIGIN']?.trim() || 'https://www.daxe.online').replace(/\/+$/, '');
     const row = deps.db().sqlite.prepare('SELECT team_id AS teamId FROM agents WHERE id = ?').get(id) as { teamId: string | null } | undefined;
     if (row?.teamId) {
@@ -200,6 +214,8 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     ensureRemoteChatTables(deps.db());
     deps.db().sqlite.prepare('DELETE FROM remote_chat_presence WHERE agent_id=?').run(id);
     deps.db().sqlite.prepare('DELETE FROM agent_worker_keys WHERE agent_id = ?').run(id);
+    setWorkerRelay(deps.db(), id);
+    deps.scanRelays?.();
     try {
       deps.db().sqlite.prepare('DELETE FROM local_memory_relays WHERE agent_id = ?').run(id);
     } catch {

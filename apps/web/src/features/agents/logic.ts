@@ -163,6 +163,7 @@ export interface AgentFormValues {
   allowedDirs: string;
   teamId?: string;
   workBuddyScope?: 'local' | 'remote';
+  remoteWorker?: boolean;
   command: string;
   args: string;
   env: string;
@@ -490,6 +491,7 @@ export function fromAgent(agent: AgentRecord): AgentFormValues {
     platformId: resolvePlatformId(agent.platformId ?? null, agent.adapterType) ?? '',
     adapterType: agent.adapterType,
     ...(agent.adapterType === 'workbuddy' ? { workBuddyScope: agent.scope === 'remote' ? 'remote' : 'local' } : {}),
+    ...(agent.adapterType === 'external' && agent.scope === 'remote' ? { remoteWorker: true } : {}),
     accessMode:
       runtime.accessMode === 'acp' ||
       runtime.accessMode === 'authorized-worker' ||

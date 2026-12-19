@@ -152,6 +152,8 @@ import { registerAgentMemoryRoutes } from './modules/agent-memory/routes.ts';
 import type { discoverLocalMemory } from './modules/agent-memory/local-sources.ts';
 import { WorkerAccessService } from './modules/agent-worker/service.ts';
 import { registerAgentWorkerRoutes } from './modules/agent-worker/routes.ts';
+import { registerRelayHub } from './modules/agent-worker/relay-hub.ts';
+import { registerDesktopRelay } from './modules/agent-worker/desktop-relay.ts';
 import { DispatcherService } from './modules/dispatcher/service.ts';
 import { DispatchSessionService } from './modules/dispatcher/session.ts';
 import { registerDispatcherRoutes } from './modules/dispatcher/routes.ts';
@@ -367,6 +369,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           'secret',
           'req.body.secret',
           'body.secret',
+          'req.body.host', 'body.host', 'req.body.packet', 'body.packet',
           'req.body.deviceToken',
           'body.deviceToken',
           '*.apiKey',
@@ -3780,7 +3783,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     trustForwardedProto: env['DAEX_MCP_TRUST_PROXY'] === '1',
     remoteEnabled: () => env['DAEX_MCP_REMOTE_ENABLED'] === '1',
   });
+  const isRelayDesktop = env['ELECTRON_RUN_AS_NODE'] === '1';
+  if (!isRelayDesktop) registerRelayHub(app, jwt => authService().me(jwt).user.id);
+  const scanRelays = isRelayDesktop ? registerDesktopRelay(app, getRunHandle, cloudSession) : undefined;
   registerAgentMemoryRoutes(app, {
+    scanRelays,
+    relayCloud: isRelayDesktop && cloudSession && centralAuthBaseUrl?.startsWith('https://') ? centralAuthBaseUrl : null,
     delegation: getMcpDelegation,
     onMcpConnect: seedMcpDelegationMemory,
     discoverLocalSources: options.localMemorySources,

@@ -166,27 +166,6 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
     return agent;
   };
 
-  let cachedPublicIp: { ip: string | null; at: number } | null = null;
-  const detectPublicIp = async (): Promise<string | null> => {
-    if (process.env['NODE_ENV'] === 'test') return null;
-    if (cachedPublicIp && Date.now() - cachedPublicIp.at < 5 * 60_000) return cachedPublicIp.ip;
-    for (const probeUrl of ['https://api.ipify.org', 'https://ifconfig.me/ip']) {
-      try {
-        const res = await fetch(probeUrl, { signal: AbortSignal.timeout(1800) });
-        if (!res.ok) continue;
-        const text = (await res.text()).trim();
-        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(text)) {
-          cachedPublicIp = { ip: text, at: Date.now() };
-          return text;
-        }
-      } catch {
-        // 尝试下一个探测源
-      }
-    }
-    cachedPublicIp = { ip: null, at: Date.now() };
-    return null;
-  };
-
   app.get('/api/agents/remote-endpoints', async (_request, reply) => {
     const localUrl = deps.mcpOrigin?.('local') ?? 'http://127.0.0.1:5181';
     let port = '5181';
@@ -198,26 +177,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
     }
     const ifaces = networkInterfaces();
     const preferredLan: string[] = [];
-    const fallbackLan: string[] = [];
+
     for (const [name, list] of Object.entries(ifaces)) {
       if (!list) continue;
-      const isVirtual = /vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|Loopback/i.test(name);
+      const isVirtual = /vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|Loopback|Mihomo|Clash|Wintun|Tailscale|ZeroTier|WireGuard|VPN|TUN(?:$|[ _-])/i.test(name);
       for (const info of list) {
         if (info.family !== 'IPv4' || info.internal) continue;
         if (info.address.startsWith('169.254.')) continue;
         const origin = `http://${info.address}:${port}`;
         if (!isVirtual && (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(info.address))) {
           preferredLan.push(origin);
-        } else if (!isVirtual) {
-          fallbackLan.push(origin);
         }
       }
     }
-    const lanOrigins = [...new Set([...preferredLan, ...fallbackLan])];
+    const lanOrigins = [...new Set(preferredLan)];
     const publicOrigin = deps.publicOrigin?.()?.replace(/\/+$/, '') || null;
-    const publicIp = await detectPublicIp();
-    const publicIpOrigin = publicIp ? `http://${publicIp}:${port}` : null;
-    const recommendedOrigin = publicOrigin ?? lanOrigins[0] ?? publicIpOrigin ?? localUrl.replace(/\/+$/, '');
+    const publicIpOrigin = null;
+    const recommendedOrigin = lanOrigins[0] ?? publicOrigin ?? localUrl.replace(/\/+$/, '');
     return reply.header('cache-control', 'no-store').send({
       port: Number(port) || 5181,
       publicOrigin,

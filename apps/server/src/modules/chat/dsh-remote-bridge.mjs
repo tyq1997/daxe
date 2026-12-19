@@ -1,6 +1,7 @@
 // Daxe remote DSH bridge. Install next to daxe-remote.json in the user's DSH home.
 import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
+import { createServer } from 'node:http';
 
 export const name = 'daxe-remote-bridge';
 export const inject = ['sessionController', 'sessionQuery'];
@@ -8,10 +9,129 @@ const timeout = () => AbortSignal.timeout(15000);
 const readConfig = () => JSON.parse(readFileSync(new URL('./daxe-remote.json', import.meta.url), 'utf8'));
 const text = value => (typeof value === 'string' ? value : Array.isArray(value)
   ? value.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '').trim();
-const clean = value => value.replace(/daxe_agent_[\w-]{24,}|Bearer\s+[\w.-]{20,}/gi, '[已隐藏授权凭据]');
+const clean = value => value.replace(/daxe_agent_[\w-]{24,}|Bearer\s+[\w.-]{20,}|"(?:key|mcpKey|channel)"\s*:\s*"[\w-]{43,}"/gi, '[已隐藏授权凭据]');
 const iso = time => new Date(time || Date.now()).toISOString();
 
+// One authenticated envelope travels unchanged over LAN and HTTPS. Separate
+// keys for the two directions prevent a request being accepted as a response.
+function wireKey(key, direction) {
+  return hkdfSync('sha256', Buffer.from(key, 'base64url'), 'daxe-worker-v4', direction, 32);
+}
+export function seal(key, direction, value) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', wireKey(key, direction), iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64url');
+}
+export function openPacket(key, direction, packet) {
+  const data = Buffer.from(packet, 'base64url');
+  const cipher = createDecipheriv('aes-256-gcm', wireKey(key, direction), data.subarray(0, 12));
+  cipher.setAuthTag(data.subarray(12, 28));
+  return JSON.parse(Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString('utf8'));
+}
+
+const routes = new WeakMap();
+export async function forward(config, path, body, fetchImpl = fetch) {
+  const { channel, key, agentId, cloud } = config;
+  if (!/^[\w-]{43}$/.test(key) || !/^[a-f0-9]{64}$/.test(channel) || !agentId)
+    throw Error('桥接配置无效');
+  const state = routes.get(config) ?? { retry: 0 };
+  routes.set(config, state);
+  // Keep a failed pickup or receipt across poll ticks. Losing the cloud
+  // response must not cause a second claim, even when the LAN also failed.
+  const repeatable = ['claim', 'chat/poll', 'chat/reply', 'report'].includes(path);
+  const previous = repeatable && state.pending?.get(path);
+  const fingerprint = repeatable && JSON.stringify(body);
+  const at = Date.now();
+  const id = previous && previous.fingerprint === fingerprint && at - previous.at < 50000
+    ? previous.id : randomUUID();
+  const packet = seal(key, 'request', { id, agentId, at, path, body });
+  const payload = JSON.stringify({ channel, packet });
+  if (repeatable) {
+    state.pending ??= new Map();
+    state.pending.set(path, { id, fingerprint, at: previous?.id === id ? previous.at : at });
+  }
+  const lan = (config.lan ?? []).filter(url =>
+    /^http:\/\/(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+:\d+$/.test(url)).slice(0, 4);
+  if (state.preferred && lan.includes(state.preferred))
+    lan.unshift(...lan.splice(lan.indexOf(state.preferred), 1));
+  async function send(origin, direct, ms) {
+    const endpoint = origin + '/api/agent-worker/relay/' + (direct ? 'direct' : 'exchange');
+    const res = await fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms),
+      headers: { 'content-type': 'application/json' }, body: payload });
+    if (!res.ok) throw Error((direct ? '局域网' : '云端中继') + ' HTTP ' + res.status +
+      (res.status === 503 ? '，请检查 Daxe 是否登录并在线' : ''));
+    const response = openPacket(key, 'response', await res.text());
+    if (response.id !== id || response.agentId !== agentId) throw Error('返回身份不匹配');
+    if (state.pending?.get(path)?.id === id) state.pending.delete(path);
+    return response;
+  }
+  const secure = typeof cloud === 'string' && /^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(cloud);
+  const triedLan = Date.now() >= state.retry || !secure;
+  if (triedLan) {
+    for (const origin of lan) {
+      try {
+        const result = await send(origin, true, secure ? 1600 : 28000);
+        state.preferred = origin;
+        state.retry = 0;
+        return result;
+      } catch { /* Wrong LAN, dropped response or unreachable host. Reuse this exact packet. */ }
+    }
+    state.retry = Date.now() + 30000;
+  }
+  if (!secure) throw Error('局域网不可达，未配置 HTTPS 云端中继');
+  try { return await send(cloud, false, 31000); }
+  catch (error) {
+    state.retry = 0;
+    // A mobile worker can return to the LAN while the cloud is disconnected.
+    if (lan.length && !triedLan) {
+      for (const origin of lan) {
+        try { return await send(origin, true, 1800); } catch {}
+      }
+    }
+    throw error;
+  }
+}
+
+// The DSH MCP client uses a stable loopback endpoint. Both MCP and the chat
+// loop share the same transport and failover state. No arbitrary proxy URLs.
+export function startMcpProxy(config, transport = forward) {
+  const { mcpPort, mcpKey } = config;
+  if (!Number.isInteger(mcpPort) || mcpPort < 1024 || mcpPort > 65535 || !/^[\w-]{43}$/.test(mcpKey))
+    throw Error('MCP 本地端口或授权配置无效');
+  const server = createServer(async (req, res) => {
+    const done = code => { res.writeHead(code); res.end(); };
+    if (req.headers.host !== '127.0.0.1:' + mcpPort || req.headers.origin ||
+        req.headers.authorization !== 'Bearer ' + mcpKey || req.url !== '/mcp') return done(403);
+    if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return done(405); }
+    let body;
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 1024 * 1024) return done(413);
+        chunks.push(chunk);
+      }
+      body = JSON.parse(Buffer.concat(chunks).toString());
+    } catch { return done(400); }
+    try {
+      const response = await transport(config, 'mcp', body);
+      res.writeHead(response.status, { 'content-type': response.type || 'application/json', 'cache-control': 'no-store' });
+      res.end(response.data);
+    } catch { done(502); }
+  });
+  server.on('error', () => console.warn('[Daxe] 本地 MCP 端口不可用，请检查端口冲突并重载插件'));
+  server.listen(mcpPort, '127.0.0.1');
+  return server;
+}
+
 async function post(config, path, body) {
+  if (config.channel) {
+    const result = await forward(config, path, body);
+    if (result.status < 200 || result.status >= 300) throw Error(path + ' HTTP ' + result.status);
+    return JSON.parse(result.data);
+  }
   const url = path === 'relay' ? config.relayUrl : config.origin + '/api/agent-worker/' + path;
   const res = await fetch(url, { method: 'POST', redirect: 'error', signal: timeout(),
     headers: { Authorization: 'Bearer ' + config.token, 'Content-Type': 'application/json' },
@@ -154,7 +274,7 @@ export async function runTurn(ctx, message, bind, decisions) {
 export function apply(ctx) {
   const decisions = registerTurnDecisions(ctx);
   let stopped = false, polling = false, syncing = false, active = false, lastSync = 0;
-  let identity, pending, lastError;
+  let identity, pending, lastError, proxy;
   const synced = new Map();
   const relayed = new Set();
   function warn(error) {
@@ -175,6 +295,14 @@ export function apply(ctx) {
           await post(config, 'chat/sync', { sessions: [{ ...session, messages: session.messages.slice(i, i + 6) }] });
         }
         synced.set(item.sessionId, item.updatedAt);
+        if (index < 5 && config.channel && config.shareMemory === true) {
+          const fresh = session.messages.filter(m => !relayed.has(item.sessionId + ':' + m.id));
+          if (fresh.length) {
+            const content = fresh.map(m => m.role + ': ' + m.content).join('\n').slice(-3900);
+            await post(config, 'memory/remember', { content: '[远程会话] ' + content });
+            fresh.forEach(m => relayed.add(item.sessionId + ':' + m.id));
+          }
+        }
         if (index < 5 && config.relayUrl && new URL(config.relayUrl).protocol === 'https:') {
           const fresh = session.messages.filter(m => !relayed.has(item.sessionId + ':' + m.id));
           if (fresh.length) {
@@ -209,11 +337,28 @@ export function apply(ctx) {
     polling = true;
     try {
       const next = readConfig();
-      if (identity?.token !== next.token || identity?.origin !== next.origin || identity?.agentId !== next.agentId || identity?.autoDecisions !== next.autoDecisions) {
-        const check = await post(next, 'heartbeat?bridge=dsh-3', {});
-        if (!next.agentId || check.agentId !== next.agentId) throw Error('桥接凭据与目标智能体不匹配');
+      if (JSON.stringify(identity) !== JSON.stringify(next)) {
         if (active) return;
-        if (identity && (identity.agentId !== next.agentId || identity.origin !== next.origin)) pending = undefined;
+        proxy?.close();
+        // Bind before the first network round trip so the MCP client can
+        // initialize at plugin startup. Hold requests until identity is verified.
+        const ready = post(next, next.channel ? 'heartbeat' : 'heartbeat?bridge=dsh-3', {}).then(check => {
+          if (!next.agentId || check.agentId !== next.agentId) throw Error('桥接凭据与目标智能体不匹配');
+        });
+        try {
+          proxy = next.channel ? startMcpProxy(next, async (...args) => {
+            await ready;
+            return forward(...args);
+          }) : undefined;
+          await ready;
+        } catch (error) {
+          void ready.catch(() => {});
+          proxy?.close();
+          throw error;
+        }
+        if (stopped) return;
+        if (identity && (identity.agentId !== next.agentId || identity.origin !== next.origin ||
+            identity.channel !== next.channel)) pending = undefined;
         identity = next;
         synced.clear();
         relayed.clear();
@@ -245,6 +390,6 @@ export function apply(ctx) {
     finally { polling = false; }
   }
   const timer = setInterval(() => void tick(), 5000);
-  ctx.effect(() => () => { stopped = true; clearInterval(timer); });
+  ctx.effect(() => () => { stopped = true; clearInterval(timer); proxy?.close(); });
   void tick();
 }
