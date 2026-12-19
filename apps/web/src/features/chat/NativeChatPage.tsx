@@ -1248,6 +1248,13 @@ function NativeWorkspace({
                         )}
                       </span>
                       <span className="chat-page__session-meta">
+                        <span
+                          className="chat-page__session-agent-name"
+                          data-testid="chat-session-agent-name"
+                          title={sessionAgent.name}
+                        >
+                          {sessionAgent.name}
+                        </span>
                         <time
                           className="chat-page__session-time"
                           dateTime={session.updatedAt}

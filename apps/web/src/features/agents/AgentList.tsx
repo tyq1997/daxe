@@ -79,7 +79,9 @@ export function AgentList({
   const [codexReview, setCodexReview] = useState('');
   const [notice, setNotice] = useState('');
   const [quickOnboardOpen, setQuickOnboardOpen] = useState(false);
-  const [healthBusy, setHealthBusy] = useState<string | null>(null);
+  const [healthBusyMap, setHealthBusyMap] = useState<Record<string, boolean>>({});
+  const healthBusyRef = useRef<Set<string>>(new Set());
+  const hasAnyHealthBusy = Object.keys(healthBusyMap).length > 0;
   const [verifying, setVerifying] = useState('');
   const [repairNotes, setRepairNotes] = useState<Record<string, string>>({});
   const [repairPrompts, setRepairPrompts] = useState<Record<string, string>>({});
@@ -147,7 +149,7 @@ export function AgentList({
   }).map(a => [a.id, a.teamId, a.version]));
   const checkedAt = useRef(new Map<string, number>());
   useEffect(() => {
-    if (!window.daexDesktop || verifyTargets === '[]' || healthBusy) return;
+    if (!window.daexDesktop || verifyTargets === '[]' || hasAnyHealthBusy) return;
     const controller = new AbortController();
     const { signal } = controller;
     const targets = JSON.parse(verifyTargets) as Array<[string, string | null, number]>;
@@ -189,12 +191,13 @@ export function AgentList({
       document.removeEventListener('visibilitychange', resume);
       setVerifying('');
     };
-  }, [client, healthBusy, verifyTargets]);
+  }, [client, hasAnyHealthBusy, verifyTargets]);
 
   const runHealthCheck = useCallback(
     async (agent: AgentRecord, fix?: AgentHealthDimensionData | 'auto') => {
-      if (healthBusy) return;
-      setHealthBusy(agent.id);
+      if (healthBusyRef.current.has(agent.id)) return;
+      healthBusyRef.current.add(agent.id);
+      setHealthBusyMap((prev) => ({ ...prev, [agent.id]: true }));
       setError('');
       setRepairNotes(prev => ({ ...prev, [agent.id]: '' }));
       setRepairPrompts(prev => ({ ...prev, [agent.id]: '' }));
@@ -211,10 +214,16 @@ export function AgentList({
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : '6 维健康检查失败');
       } finally {
-        setHealthBusy(null);
+        healthBusyRef.current.delete(agent.id);
+        setHealthBusyMap((prev) => {
+          if (!prev[agent.id]) return prev;
+          const next = { ...prev };
+          delete next[agent.id];
+          return next;
+        });
       }
     },
-    [client, healthBusy],
+    [client],
   );
 
   const load = useCallback(async () => {
@@ -527,7 +536,7 @@ export function AgentList({
       <section className="agent-grid" data-testid="agent-grid">
         {visible.map((agent) => {
           const status = statusOf(agent);
-          const repairing = healthBusy === agent.id;
+          const repairing = Boolean(healthBusyMap[agent.id]);
           const mcp = mcpHealth?.get(agent.id);
           return (
             <article key={agent.id} className={`agent-card status-${status?.status ?? 'unknown'}`} data-testid="agent-card" data-agent-id={agent.id}>
@@ -587,7 +596,7 @@ export function AgentList({
                     连接详情
                   </button>
                 )}
-                <button type="button" className="agent-repair" disabled={Boolean(healthBusy)}
+                <button type="button" className="agent-repair" disabled={repairing}
                   aria-busy={repairing} onClick={() => void runHealthCheck(agent, 'auto')}>
                   {repairing ? '修复中…' : '一键修复'}
                 </button>
@@ -688,7 +697,7 @@ export function AgentList({
           agent={selectedAgent}
           status={statusOf(selectedAgent)}
           runs={runs}
-          healthBusy={Boolean(healthBusy)}
+          healthBusy={Boolean(healthBusyMap[selectedAgent.id])}
           onRecheckHealth={() => void runHealthCheck(selectedAgent)}
           onFixHealthDimension={(dim) => void runHealthCheck(selectedAgent, dim)}
           onClose={() => setSelected(null)}

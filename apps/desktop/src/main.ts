@@ -20,6 +20,7 @@ import {
   type IpcMainInvokeEvent,
   type OpenDialogOptions,
 } from 'electron';
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join, dirname, isAbsolute } from 'node:path';
@@ -772,6 +773,9 @@ async function start(): Promise<void> {
   });
   ipcMain.handle('daex:update-install', (event) => {
     if (!trustedSender(event)) throw new Error('不受信任的调用来源');
+    if (process.platform === 'win32' && app.isPackaged) {
+      launchWindowsRestartOverlay(process.pid);
+    }
     desktopUpdater.installUpdate();
   });
 
@@ -931,4 +935,56 @@ if (!app.requestSingleInstanceLock()) {
       app.quit();
     });
   });
+}
+
+/**
+ * Windows 静默更新（NSIS isSilent=true）期间 Electron 主窗口会先退出，
+ * 新版本启动前有 10~25 秒空白期。起一个无黑框的原生置顶进度提示框，
+ * 一旦检测到新 daxe 窗口出现（或超过 90 秒兜底）自动关闭。
+ */
+function launchWindowsRestartOverlay(oldPid: number): void {
+  try {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+      '$f = New-Object System.Windows.Forms.Form',
+      '$f.Text = "Daxe 正在更新"',
+      '$f.Size = New-Object System.Drawing.Size(360,126)',
+      '$f.StartPosition = "CenterScreen"',
+      '$f.FormBorderStyle = "FixedDialog"',
+      '$f.ControlBox = $false',
+      '$f.TopMost = $true',
+      '$f.BackColor = [System.Drawing.Color]::White',
+      '$t = New-Object System.Windows.Forms.Label',
+      '$t.Text = "正在安装更新并重启 Daxe，请稍候…"',
+      '$t.Font = New-Object System.Drawing.Font("Microsoft YaHei UI",10,[System.Drawing.FontStyle]::Bold)',
+      '$t.AutoSize = $false; $t.TextAlign = "MiddleCenter"',
+      '$t.SetBounds(16,18,324,26)',
+      '$s = New-Object System.Windows.Forms.Label',
+      '$s.Text = "更新完成后将自动重新打开窗口，无需手动启动"',
+      '$s.Font = New-Object System.Drawing.Font("Microsoft YaHei UI",8.5)',
+      '$s.ForeColor = [System.Drawing.Color]::FromArgb(100,116,139)',
+      '$s.AutoSize = $false; $s.TextAlign = "MiddleCenter"',
+      '$s.SetBounds(16,46,324,22)',
+      '$p = New-Object System.Windows.Forms.ProgressBar',
+      '$p.Style = "Marquee"; $p.MarqueeAnimationSpeed = 28',
+      '$p.SetBounds(28,78,300,14)',
+      '$f.Controls.AddRange(@($t,$s,$p))',
+      `$started = [DateTime]::UtcNow; $oldPid = ${Math.floor(oldPid)}`,
+      '$timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 500',
+      '$timer.Add_Tick({',
+      '  if (([DateTime]::UtcNow - $started).TotalSeconds -gt 90) { $timer.Stop(); $f.Close(); return }',
+      '  $newWin = Get-Process -Name daxe -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $oldPid -and $_.MainWindowHandle -ne 0 }',
+      '  if ($newWin) { $timer.Stop(); $f.Close() }',
+      '})',
+      '$timer.Start()',
+      '[void]$f.ShowDialog()',
+    ].join('; ');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.unref();
+  } catch { /* 提示框为纯体验增强，失败不得阻断正常更新重启 */ }
 }

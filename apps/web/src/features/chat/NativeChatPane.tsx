@@ -1115,6 +1115,7 @@ export function NativeChatPane({
               <select
                 aria-label={`窗格 ${paneIndex + 1} 智能体`}
                 className="chat-pane__agent-select"
+                title={agentName}
                 value={agentId}
                 disabled={busy}
                 onChange={(event) => onChangeAgent(event.currentTarget.value)}

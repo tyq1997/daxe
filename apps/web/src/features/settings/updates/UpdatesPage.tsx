@@ -180,6 +180,7 @@ export function UpdatesPage({ bridge }: { bridge?: DesktopUpdateBridge }): JSX.E
   const showChecking = status === 'checking';
   const showDownload = status === 'available' || status === 'downloading';
   const showInstall = installable;
+  const showRestartingModal = status === 'installing' || (busy && lastAction === 'install');
 
   return (
     <section className="settings-page updates-page" data-testid="updates-page">
@@ -326,6 +327,26 @@ export function UpdatesPage({ bridge }: { bridge?: DesktopUpdateBridge }): JSX.E
           {supported ? (errorText ? STATUS_HINT.error : STATUS_HINT[status]) : STATUS_HINT.unsupported}
         </span>
       </div>
+
+      {showRestartingModal && (
+        <div
+          className="updates-restarting-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="updates-restarting-title"
+          data-testid="update-restarting-modal"
+        >
+          <div className="updates-restarting-modal">
+            <span className="updates-restarting-spinner" aria-hidden="true" />
+            <h2 id="updates-restarting-title">
+              正在安装更新{availableVersion ? ` ${availableVersion}` : ''}并重启 Daxe…
+            </h2>
+            <p>
+              窗口关闭后安装包会在后台静默更新并在 10～25 秒内自动重新打开，请耐心等待，无需手动重启或重复启动。
+            </p>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
