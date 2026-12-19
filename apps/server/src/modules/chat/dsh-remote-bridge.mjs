@@ -285,7 +285,9 @@ export async function collectModels(ctx) {
     if (typeof controller?.listModels === 'function') inspect(await controller.listModels({}, timeout()));
     else if (typeof controller?.models === 'function') inspect(await controller.models({}, timeout()));
   } catch { /* optional */ }
-  for (const svc of [ctx?.get?.('models'), ctx?.get?.('llm'), ctx?.get?.('modelCatalog'), ctx?.models, ctx?.llm]) {
+  for (const key of ['models', 'llm', 'modelCatalog']) {
+    let svc;
+    try { svc = ctx?.get?.(key); } catch { continue; }
     if (!svc) continue;
     try {
       if (typeof svc.listModels === 'function') inspect(await svc.listModels());
