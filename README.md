@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <strong>本地优先 · 多智能体协同 · Linear 式任务管理 · 无人值守自动轮巡</strong><br/>
-  <strong>Local-First · Multi-Agent Collaboration · Linear-Style Issue Tracking · Unattended Auto-Patrol</strong>
+  <strong>多设备 · 多 Agent · 多账户协同 · 本地优先 · 内置 SQLite 混合记忆 · 无人值守自动轮巡</strong><br/>
+  <strong>Multi-Device · Multi-Agent · Multi-Account · Local-First · Built-In SQLite Hybrid Memory · Unattended Auto-Patrol</strong>
 </p>
 
 <p align="center">
@@ -24,18 +24,19 @@
 
 ## 中文介绍
 
-**Daxe** 是一个**本地优先（Local-First）**的多智能体协同工作台，由 **桌面端（Electron）+ Web 工作台（React 19）+ 本地服务（Fastify 5 + SQLite）+ 统一适配器与 MCP 控制面** 组成。
+**Daxe** 是一个**本地优先（Local-First）**的多设备、多 Agent、多账户协同工作台，由 **桌面端（Electron）+ Web 工作台（React 19）+ 本地服务（Fastify 5 + SQLite）+ 统一适配器与 MCP 控制面** 组成。
 
-它把 **DSH、Codex、AntiGravity、WorkBuddy、Claude Code、Gemini CLI、Coze、OpenClaw、SuperAgent** 以及远程设备上的 CLI/HTTP 智能体接入同一张任务板，提供 Linear 式的 **事项 / 项目 / 里程碑 / 依赖图** 管理、统一多屏原生会话、自动轮巡调度、Git Worktree 隔离开发与代码审查、以及团队/共有记忆库。
+它把分布在本机、云电脑、远程主机与移动端上的 **DSH、Codex、AntiGravity、WorkBuddy、Claude Code、Gemini CLI、Coze、OpenClaw、SuperAgent** 等多类智能体与多套账号接入同一张任务板，提供 Linear 式的 **事项 / 项目 / 里程碑 / 依赖图** 管理、统一多屏原生会话、自动轮巡调度、Git Worktree 隔离开发与代码审查、**内置轻量 SQLite 混合记忆引擎（FTS5 + 向量检索 + 可控深层画像推演）**，并持续演进 **多账户 Profile 隔离与账号接力** 能力。
 
-> 当前桌面端版本：**v0.2.38** · 许可证：**AGPL-3.0**
+> 许可证：**AGPL-3.0** · 官网：<https://www.daxe.online>
 
 ### 核心能力
 
-1. **多智能体统一接入与 6 维健康矩阵**
-   - 原生支持 **DSH、Codex、AntiGravity、WorkBuddy、Claude Code、Gemini CLI、Coze（扣子）、OpenClaw、SuperAgent** 与自定义 CLI / 远程 Worker。
-   - 提供 **客户端安装、登录授权、会话可用性、任务就绪、MCP 工具、共享记忆** 6 维分层体检与「一键修复」（自动探测修复并生成可复制的排查提示词）。
-   - 支持 **本机直连 + 跨网端到端加密云端中继**（局域网优先直连，断连自动切云端中继，共用请求幂等回执不重复领单）。
+1. **多设备、多 Agent、多账户统一协同与 6 维健康矩阵**
+   - **多 Agent 接入**：原生支持 **DSH、Codex、AntiGravity、WorkBuddy、Claude Code、Gemini CLI、Coze（扣子）、OpenClaw、SuperAgent** 与自定义 CLI / 远程 Worker。
+   - **多设备互联**：支持 **本机直连 + 跨网端到端加密云端中继**（局域网优先直连，外网免内网穿透自动切云端中继，支持云电脑/远程主机高并发执行与加密 Git 凭证自动同步）。
+   - **多账户与账号接力（演进中）**：面向订阅制智能体与按量 API Key，规划并推进基于「原生 CLI + Profile 目录隔离」的多账户池与**账号接力**（额度耗尽/限流时按「先跨工具 → 再同厂商换号 → 最后兜底 API Key」自动续跑，内置同厂商串行锁与 403 风控熔断护栏）。
+   - **6 维健康体检**：实时巡检客户端安装、登录授权、会话可用性、任务就绪、MCP 工具与共享记忆，支持独立「一键修复」与排查提示词生成。
 
 2. **统一多屏原生会话（人工会话 / 轮巡会话）**
    - 左侧会话栏按 **「人工会话」 / 「轮巡会话」** 统一聚合所有已接入智能体的对话，每条会话前以官方品牌图标标识所属智能体，支持时间倒序、置顶、归档、重命名与跨智能体检索。
@@ -50,10 +51,12 @@
    - 每个事项在独立 **Git Worktree** 或托管隔离克隆中执行，内置基线验证缓存（Verification Cache）、基线故障对照与自动返修、阻塞自动诊断与一键恢复。
    - 提供 **统一执行工作台**：Git Diff 逐行对比、指定代码行评论发回返修、测试报告、合并记录与一键回滚。
 
-5. **本地 MCP 服务、记忆库与成本效率分析**
+5. **内置轻量 SQLite 混合记忆引擎、MCP 服务与成本效率分析**
+   - **免 WSL2 / Docker，开箱即用（~30–50 MB 内存）**：复用本地 SQLite 构建三层轻量混合记忆引擎，同时保留外置/云端 Honcho 作为可选后端与一键迁移工具：
+     - **FTS5 + 向量混合检索（RRF 融合）**：零配置即可用 SQLite 原生 FTS5（含中文 bigram 分词）毫秒级召回；配置任意 OpenAI 兼容 Embedding API（火山方舟 / 硅基流动 / OpenAI 等）后，以压缩 `Float32 BLOB` 存储向量并自动启用 **FTS5 关键词 + 向量余弦相似度 RRF 融合排序**。
+     - **可控轻量「深层画像推演（Deriver）」**：按累积条数触发 + 闲时低优先级单并发队列，调用快模型增量提炼「长期事实 / 项目约定 / 用户偏好 / 结论」并去重合并，支持界面一键开关与调频，闲置 CPU 接近 0%。
    - 内置 `daxe` MCP（支持跨智能体会话交接 `codex://` / `dsh://` / `claude://`、事项派单、轮巡控制、知识库检索与团队/共有记忆读写）。
-   - 支持基于项目与模型的 **完成数、首次通过率、平均耗时、Token 与人民币成本统计** 及团队预算拦截。
-   - API 密钥使用 **AES-256-GCM** 本地加密存储（主密钥位于 `~/.daex/master.key`），界面仅展示掩码。
+   - 支持基于项目与模型的 **完成数、首次通过率、平均耗时、Token 与人民币成本统计** 及团队预算拦截；API 密钥使用 **AES-256-GCM** 本地加密存储（主密钥位于 `~/.daex/master.key`）。
 
 ### 架构总览
 
@@ -145,18 +148,18 @@ docs/               # 架构设计、ADR、用户手册与智能体接入指南
 
 ## English Introduction
 
-**Daxe** is a **local-first multi-agent collaboration workbench** built with an **Electron desktop app, React 19 web workspace, Fastify 5 + SQLite backend, and a unified MCP & adapter control plane**.
+**Daxe** is a **local-first, multi-device, multi-agent, and multi-account collaboration workbench** built with an **Electron desktop app, React 19 web workspace, Fastify 5 + SQLite backend, and a unified MCP & adapter control plane**.
 
-It brings **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, and remote-device CLI/HTTP agents onto a single Linear-style engineering board—combining issue/milestone tracking, split-pane native chat, unattended automated patrol execution, isolated Git worktree delivery, and shared team memory.
+It brings **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, and remote-device / cloud-PC agents across multiple devices and accounts onto a single Linear-style engineering board—combining issue/milestone tracking, split-pane native chat, unattended automated patrol execution, isolated Git worktree delivery, a **built-in lightweight SQLite hybrid memory engine (FTS5 + vector RRF + controllable Deriver)**, and an upcoming **multi-account relay** system.
 
-> Latest Desktop Version: **v0.2.38** · License: **AGPL-3.0**
+> License: **AGPL-3.0** · Website: <https://www.daxe.online>
 
 ### Key Features
 
-1. **Unified Multi-Agent Hub & 6-Dimension Health Matrix**
-   - Integrates **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote Workers.
-   - Real-time 6-dimension diagnostics (**Installed, Authenticated, Session Ready, Task Ready, MCP Tools, Shared Memory**) with one-click self-check, auto-repair, and copyable troubleshooting prompts.
-   - **LAN-first + End-to-End Encrypted Cloud Relay**: remote agents connect over LAN first and seamlessly fail over to encrypted HTTPS cloud relay without duplicate task claims.
+1. **Multi-Device, Multi-Agent & Multi-Account Orchestration**
+   - **Multi-Agent Hub**: Integrates **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote Workers with 6-dimension real-time health diagnostics and independent one-click repair.
+   - **Multi-Device Connectivity**: **LAN-first + End-to-End Encrypted Cloud Relay** connects local machines, cloud PCs, remote servers, and mobile devices with automatic encrypted Git credential sync and idempotent task claims.
+   - **Multi-Account & Account Relay (In Progress)**: Profile-isolated multi-account management for subscription CLIs and pay-as-you-go API keys, enabling automatic cross-tool / same-vendor quota relay with per-vendor serial locks and 403 risk circuit breakers.
 
 2. **Split-Pane Native Chat (`Manual` / `Patrol` Sessions)**
    - Unified sidebar separating **Manual Sessions** and **Patrol Sessions** across all agents with official brand icons, pin/archive/rename, and instant cross-agent switching.
@@ -171,10 +174,12 @@ It brings **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, O
    - Isolated **Git worktree** / managed clone execution per issue, verification caching, baseline failure diagnosis & auto-repair, and automated blocker recovery.
    - Built-in **Execution Workbench**: file-level Git diff viewer, inline line comments sent back for rework, structured test reports, merge records, and one-click rollback.
 
-5. **Built-In MCP Server, Memory Library & Cost Analytics**
+5. **Built-In Lightweight SQLite Hybrid Memory Engine, MCP Server & Cost Analytics**
+   - **Zero WSL2 / Docker Required (~30–50 MB RAM)**: Built directly on SQLite with optional external Honcho compatibility and one-click migration:
+     - **FTS5 + Float32 Vector RRF Hybrid Retrieval**: Works out of the box with SQLite FTS5 (including CJK bigram tokenization); add any OpenAI-compatible Embedding API to store compressed `Float32` vector BLOBs and automatically rank results with **FTS5 + cosine similarity RRF fusion**.
+     - **Controllable Lightweight Deep Profile Deriver**: Runs an idle, low-priority single-concurrency queue triggered by accumulated message count, using a fast model to distill long-term facts, project conventions, and user preferences with near-0% idle CPU.
    - Exposes `daxe` MCP for cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, KB search, and team/common memory.
-   - Tracks per-model **completed issues, first-pass rate, average duration, token usage, and CNY cost** with budget enforcement.
-   - Local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
+   - Tracks per-model **completed issues, first-pass rate, average duration, token usage, and CNY cost** with budget enforcement and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
 
 ### Quick Start
 

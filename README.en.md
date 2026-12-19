@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Local-First · Multi-Agent Collaboration · Linear-Style Issue Tracking · Unattended Auto-Patrol</strong>
+  <strong>Multi-Device · Multi-Agent · Multi-Account · Local-First · Built-In SQLite Hybrid Memory · Unattended Auto-Patrol</strong>
 </p>
 
 <p align="center">
@@ -19,18 +19,18 @@
 
 ## Overview
 
-**Daxe** is a **local-first multi-agent engineering workbench** combining an **Electron desktop shell**, a **React 19 + Tailwind CSS v4 web workspace**, a **Fastify 5 + SQLite backend**, and a **unified MCP & adapter control plane**.
+**Daxe** is a **local-first, multi-device, multi-agent, and multi-account engineering workbench** combining an **Electron desktop shell**, a **React 19 + Tailwind CSS v4 web workspace**, a **Fastify 5 + SQLite backend**, and a **unified MCP & adapter control plane**.
 
-Instead of scattering tasks across isolated terminal tabs and chat windows, Daxe connects **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote-device agents onto a single Linear-style project board—supporting split-pane native chat, AI-assisted issue planning, unattended automated patrol execution, isolated Git worktree delivery, and shared team memory.
+Instead of scattering tasks across isolated terminal tabs, machines, and accounts, Daxe connects **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote-device / cloud-PC agents onto a single Linear-style project board—supporting split-pane native chat, AI-assisted issue planning, unattended automated patrol execution, isolated Git worktree delivery, a **built-in lightweight SQLite hybrid memory engine (FTS5 + vector RRF + controllable Deriver)**, and an upcoming **multi-account relay** workflow.
 
-> Current Desktop Release: **v0.2.38** · License: **AGPL-3.0**
+> License: **AGPL-3.0** · Website: <https://www.daxe.online>
 
 ## Core Capabilities
 
-### 1. Multi-Agent Hub & 6-Dimension Health Matrix
-- Supports **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote Workers.
-- Monitors 6 real-time dimensions (**Installed, Authenticated, Session Ready, Task Ready, MCP Tools, Shared Memory**) with one-click self-check, local MCP repair, and copyable troubleshooting prompts.
-- **LAN-First + End-to-End Encrypted Cloud Relay**: remote Workers prefer direct LAN connections and seamlessly fail over to encrypted HTTPS cloud relay with idempotent request receipts.
+### 1. Multi-Device, Multi-Agent & Multi-Account Hub
+- **Multi-Agent**: Supports **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote Workers with 6-dimension real-time diagnostics and independent one-click repair.
+- **Multi-Device**: **LAN-First + End-to-End Encrypted Cloud Relay** connects your local workstation, remote servers, cloud PCs, and mobile companion with automatic encrypted Git credential sync and idempotent receipts.
+- **Multi-Account & Account Relay (In Progress)**: Profile-isolated multi-account pools for subscription CLIs and pay-as-you-go API keys, designed for safe automatic quota relay (`cross-tool → same-vendor → API key fallback`) with per-vendor serial locks and 403 risk circuit breakers.
 
 ### 2. Unified Split-Pane Native Chat
 - Separates **Manual Sessions** and **Patrol Sessions** across all agents in one unified sidebar with official brand icons, pin/archive/rename, and instant agent switching.
@@ -45,10 +45,12 @@ Instead of scattering tasks across isolated terminal tabs and chat windows, Daxe
 - Executes each issue in an isolated **Git worktree** or managed clone, backed by verification caching, baseline failure diagnosis & auto-repair, and automated blocker recovery.
 - **Execution Workbench**: file-level Git diff viewer, inline code comments routed back for rework, structured test reports, merge records, and one-click rollback.
 
-### 5. Built-In MCP Server, Memory & Cost Analytics
+### 5. Built-In Lightweight SQLite Hybrid Memory, MCP & Cost Analytics
+- **Zero WSL2 / Docker (~30–50 MB RAM)**: Built directly on SQLite with optional external Honcho compatibility and one-click migration:
+  - **FTS5 + Float32 Vector RRF Hybrid Retrieval**: Zero-config SQLite FTS5 full-text recall (with CJK bigram tokenization) out of the box; configure any OpenAI-compatible Embedding API to store compressed `Float32` vectors and rank with **FTS5 + cosine similarity RRF fusion**.
+  - **Controllable Lightweight Deep Profile Deriver**: Idle, low-priority single-concurrency distillation triggered by accumulated message thresholds, extracting long-term facts, project conventions, and user preferences with near-0% idle CPU.
 - Built-in `daxe` MCP supports cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, knowledge base search, and team/common memory.
-- Tracks per-model **completed count, first-pass rate, average duration, token consumption, and CNY cost** with team budget guards.
-- API keys are encrypted locally using **AES-256-GCM** (`~/.daex/master.key`).
+- Tracks per-model **completed count, first-pass rate, average duration, token consumption, and CNY cost** with team budget guards and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
 
 ## Architecture
 
