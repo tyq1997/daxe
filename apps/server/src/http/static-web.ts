@@ -48,7 +48,10 @@ export function registerStaticWeb(app: FastifyInstance, options: StaticWebOption
     void reply.header('content-type', type);
     void reply.header('content-length', String(statSync(filePath).size));
     // main.js / styles.css 无文件名 hash，不能设为 immutable，否则热更新/升级后仍读旧缓存。
-    const hasHash = /-[0-9a-f]{8,}\./i.test(filePath);
+    // esbuild 的 chunks/[name]-[hash].js 使用大写 base32 hash，和 Vite 的十六进制 hash 都要识别。
+    const hasHash =
+      /-[0-9a-f]{8,}\./i.test(filePath) ||
+      /[\\/]chunks[\\/][^\\/]+-[A-Z0-9]{8,}\.js$/i.test(filePath);
     void reply.header(
       'cache-control',
       filePath === indexFile || !hasHash ? 'no-cache' : 'public, max-age=31536000, immutable',

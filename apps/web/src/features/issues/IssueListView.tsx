@@ -53,7 +53,7 @@ import {
   scheduleIssueFocusRestore,
 } from '../navigation/focus-return.ts';
 import { issueDeepLink, issueReturnLink } from '../navigation/routes.ts';
-import { IssueDetail } from './IssueDetail.tsx';
+import { IssueDetail } from './LazyIssueDetail.tsx';
 import { createRunApi } from '../runs/api.ts';
 import { PriorityBadge } from './priority.tsx';
 import { LabelGroupManager, LabelPicker } from '../labels/label-components.tsx';

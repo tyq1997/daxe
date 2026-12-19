@@ -23,7 +23,7 @@ import {
   TRIAGE_STATE_LABEL,
   type TriageRequest,
 } from '../issues/triage-api.ts';
-import { IssueDetail } from '../issues/IssueDetail.tsx';
+import { IssueDetail } from '../issues/LazyIssueDetail.tsx';
 import { useAgentRegistryRevision } from '../../hooks/use-agent-registry-revision.ts';
 import { agentBelongsToTeam, codexDisplayAgents } from '../agents/logic.ts';
 import { IssueQuickActions } from '../issues/IssueQuickActions.tsx';

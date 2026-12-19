@@ -1,15 +1,9 @@
 import { Content, Shell, SidebarTeamSection, type SidebarTeamItem } from './components/layout/shell.ts';
-import { mountProviderSettings } from './features/settings/providers/index.ts';
 import { LocalMemoryBanner } from './components/layout/LocalMemoryBanner.tsx';
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { loadAccountGuide } from './features/onboarding/account.ts';
 import { DEFAULT_STATE, saveOnboardingState } from './features/onboarding/steps.ts';
-import { mountOnboarding } from './features/onboarding/mount.ts';
-import { WorkspaceStep, WORKSPACE_STORAGE_KEY } from './features/onboarding/WizardStepForms.ts';
-import { TeamsPage } from './features/teams/TeamsPage.ts';
-import { TeamSettings } from './features/teams/TeamSettings.ts';
-import { TeamInvitePanel } from './features/teams/TeamInvitePanel.tsx';
 import { canManage, createTeamsApi, inviteTokenFromHash } from './features/teams/api.ts';
 import { showTeamDialog } from './features/teams/team-dialog.ts';
 import { createSessionApiClient, createSessionClient, createSharedTokenStorage, ACCESS_TOKEN_KEY, AUTH_CHANGED_EVENT, AUTH_EXPIRED_EVENT } from './features/auth/session.ts';
@@ -29,38 +23,23 @@ import { labelTeamHeaders } from './features/labels/team-auth.ts';
 import { configureWorkflowStatesApi } from './features/workflow-states/api.ts';
 import { canUseAdminRoute, isAdminHost } from './lib/admin-host.ts';
 import { ChatPage } from './features/chat/ChatPage.tsx';
-import { ApprovalsPage } from './features/approvals/ApprovalsPage.ts';
-import { mountSearchPage } from './features/search/SearchPage.ts';
-import { SmartIssues } from './features/issues/SmartIssues.tsx';
 import { syncNavSmartIssuesIndicator } from './features/issues/smart-store.ts';
-import { AutomationPanel, type AutomationPanelProps } from './features/automation/AutomationPanel.ts';
+import type { AutomationPanelProps } from './features/automation/AutomationPanel.ts';
 import { mountReact, renderReact } from './lib/mount-react.ts';
 import { installErrorLogging } from './lib/error-log.ts';
-import { mountAdminUsers } from './features/admin/AdminUsers.ts';
-import { mountAdminMessages } from './features/admin/AdminMessages.ts';
-import { FeedbackForm, FeedbackInbox } from './features/admin/Feedback.tsx';
+import { createRouteAttemptController, loadLazyRoute, type RouteAttempt } from './lib/lazy-route.ts';
 import { initLanguage, language, saveLanguage, t } from './lib/language.ts';
 import { createVisibilityPoller } from './lib/visibility-poll.ts';
 import { loadIssueAgents } from './features/issues/assignee-model.ts';
 import { watchAgentRegistry } from './lib/agent-registry-events.ts';
-import { mountConnectionSettings } from './features/settings/connection/index.ts';
-import { mountKb } from './features/kb/index.ts';
-import { MemoryLibrary } from './features/kb/MemoryLibrary.tsx';
-import { AgentWorkbench } from './features/agents/AgentWorkbench.tsx';
 import { AuthPage } from './features/auth/AuthPage.tsx';
-import { InboxList } from './features/inbox/InboxList.tsx';
 import { createInboxApi } from './features/inbox/api.ts';
 import { startInboxLive, stopInboxLive } from './features/inbox/live.ts';
-import { mountSyncSettings } from './features/settings/sync/index.ts';
-import { mountUsageDashboard } from './features/settings/usage/dashboard.ts';
 import { createAutoSyncApi } from './lib/sync/auto-sync.ts';
 import { SidebarUpdateNotice, UpdatesPage } from './features/settings/updates/UpdatesPage.tsx';
-import { DevicesPanel } from './features/devices/DevicesPanel.tsx';
 import { CommandPaletteMount } from './features/command/CommandPalette.tsx';
 import { loadProjectBoard, ProjectsApi, ProjectLabelsApi } from './features/projects/api.ts';
-import { ProjectAgents } from './features/projects/ProjectAgents.tsx';
-import { renderProjectDetail, renderProjectsList, type ProjectDetailView } from './features/projects/view.ts';
-import { mountInitiatives, mountInitiativeDetail } from './features/initiatives/view.ts';
+import type { ProjectDetailView } from './features/projects/view.ts';
 import { createCandidateRefresher } from './features/projects/member-candidates.ts';
 import { milestoneErrorText, normalizeMilestoneDrafts } from './features/projects/milestone-input.ts';
 import { mountIssuesRoute } from './routes/issues.tsx';
@@ -69,14 +48,11 @@ import {
   pendingIssueFocus,
   scheduleIssueFocusRestore,
 } from './features/navigation/focus-return.ts';
-import {
-  createIssueTemplateController,
-  type IssueTemplateController,
-  type IssueTemplateProjectContext,
+import type {
+  IssueTemplateController,
+  IssueTemplateProjectContext,
 } from './features/issue-templates/create-dialog.ts';
 import { MyIssuesPage, TeamHomePage, TeamIssuesPage, TeamTriagePage } from './features/workspace/LinearPages.tsx';
-import { UnifiedWorkbench } from './features/workbench/UnifiedWorkbench.tsx';
-import { mountRunsConsole } from './features/runs/runsConsole.tsx';
 import {
   activeNav,
   breadcrumbHtml,
@@ -133,6 +109,33 @@ let mountedChat: { root: ReturnType<typeof mountReact>; team: string | null } | 
 let mountedWorkflowPage: { unmount(): void } | null = null;
 let mountedProjectDetail: ProjectDetailView | null = null;
 let mountedProjectAgents: ReturnType<typeof createRoot> | null = null;
+const routeAttempts = createRouteAttemptController();
+
+/** 路由懒加载入口：loading / 失败重试 / 过期 attempt 不落 DOM 都在 loadLazyRoute 内处理。 */
+function mountLazyRoute<T>(
+  attempt: RouteAttempt,
+  host: HTMLElement | null,
+  label: string,
+  load: () => Promise<T>,
+  mount: (loaded: T, host: HTMLElement) => void,
+): void {
+  if (!host) return;
+  void loadLazyRoute({
+    attempt,
+    host,
+    label,
+    load,
+    mount,
+    onRetry: () => {
+      if (!attempt.isCurrent()) return;
+      // 浏览器会缓存失败的动态 import()；刷新页面才能确保重新请求失败的 chunk。
+      location.reload();
+    },
+    onError: (error) => {
+      console.error(`[route] ${label} 加载失败`, error);
+    },
+  });
+}
 
 /* ---------- TAN-11069 (D02)：智能体页右侧运行概览 ---------- */
 const RUN_RAIL_STORAGE_KEY = 'daex.runRail.open';
@@ -643,12 +646,20 @@ function openCreateIssueDialog(context: IssueTemplateProjectContext & IssueDefau
       // TAN-11012：模板控件在基础字段选项就绪后初始化；加载失败不影响普通建单。
       const form = overlay.querySelector('form');
       if (form) {
-        templateController = createIssueTemplateController({
-          overlay,
-          form,
-          projectContext: { ...context, teamId },
-        });
-        await templateController.initialize(teamId);
+        try {
+          const { createIssueTemplateController } = await import(
+            './features/issue-templates/create-dialog.ts'
+          );
+          if (!overlay.isConnected) return;
+          templateController = createIssueTemplateController({
+            overlay,
+            form,
+            projectContext: { ...context, teamId },
+          });
+          await templateController.initialize(teamId);
+        } catch {
+          // 模板 chunk 加载失败不阻塞普通建单流程。
+        }
       }
     } catch {
       const error = overlay.querySelector<HTMLElement>('.create-issue-error');
@@ -1360,7 +1371,7 @@ let lastRouteHash = location.hash || '';
  * - 其它 → 首页 issue 列表（TAN-9828，React + 虚拟滚动）
  */
 let guideAccount: Awaited<ReturnType<typeof loadAccountGuide>> | null = null;
-let onboarding: ReturnType<typeof mountOnboarding> | null = null;
+let onboarding: { unmount(): void } | null = null;
 let workspaceLoading = false;
 let workspaceLoad = 0;
 
@@ -1423,7 +1434,7 @@ async function initializeWorkspace(destination?: string, registered = false): Pr
   else route();
 }
 
-function renderAccountGuide(content: HTMLElement): void {
+function renderAccountGuide(content: HTMLElement, attempt: RouteAttempt): void {
   if (!authIsLoggedIn()) { location.hash = '#/login'; return; }
   if (onboarding) return;
   mountedIssues?.unmount();
@@ -1437,23 +1448,33 @@ function renderAccountGuide(content: HTMLElement): void {
     content.append(retry);
     return;
   }
+  const account = guideAccount;
   const host = document.querySelector<HTMLElement>('#onboarding-root-host');
   if (!host) return;
-  const progress = guideAccount.state;
+  const progress = account.state;
   if (!progress || progress.completed || progress.skipped || (!loadedTeams.length && progress.step > 0)) {
-    saveOnboardingState(guideAccount.storage, { ...DEFAULT_STATE, updatedAt: new Date().toISOString() });
+    saveOnboardingState(account.storage, { ...DEFAULT_STATE, updatedAt: new Date().toISOString() });
   }
-  onboarding = mountOnboarding(host, {
-    force: true,
-    storage: guideAccount.storage,
-    team: () => loadedTeams.find((item) => item.id === readCurrentTeam(localStorage)) ?? loadedTeams[0],
-    teams: () => loadedTeams,
-    createTeam: openCreateTeamDialog,
-    onClose: () => { location.hash = '#/issues'; },
-  });
+  mountLazyRoute(
+    attempt,
+    host,
+    '引导向导',
+    () => import('./features/onboarding/mount.ts'),
+    ({ mountOnboarding }, target) => {
+      onboarding = mountOnboarding(target, {
+        force: true,
+        storage: account.storage,
+        team: () => loadedTeams.find((item) => item.id === readCurrentTeam(localStorage)) ?? loadedTeams[0],
+        teams: () => loadedTeams,
+        createTeam: openCreateTeamDialog,
+        onClose: () => { location.hash = '#/issues'; },
+      });
+    },
+  );
 }
 
 function route(): void {
+  const attempt = routeAttempts.begin();
   const content = document.querySelector<HTMLElement>('#content');
   if (!content) return;
 
@@ -1552,7 +1573,7 @@ function route(): void {
     location.hash === '#/team';
   document.body.classList.toggle('issues-page-active', issuesPage);
   if (location.hash.startsWith('#/onboarding')) {
-    renderAccountGuide(content);
+    renderAccountGuide(content, attempt);
     return;
   }
   onboarding?.unmount();
@@ -1577,12 +1598,18 @@ function route(): void {
     content.innerHTML = '<div id="workbench-root" style="display:flex;flex:1;min-height:0;"></div>';
     const host = document.querySelector<HTMLElement>('#workbench-root');
     const resolvedTeam = resolveInitialTeam(loadedTeams, readCurrentTeam(localStorage));
-    if (host) {
-      mountedWorkflowPage = mountReact(
-        host,
-        createElement(UnifiedWorkbench, { teams: loadedTeams, currentTeamId: resolvedTeam }),
-      );
-    }
+    mountLazyRoute(
+      attempt,
+      host,
+      '统一工作台',
+      () => import('./features/workbench/UnifiedWorkbench.tsx'),
+      ({ UnifiedWorkbench }, target) => {
+        mountedWorkflowPage = mountReact(
+          target,
+          createElement(UnifiedWorkbench, { teams: loadedTeams, currentTeamId: resolvedTeam }),
+        );
+      },
+    );
     return;
   }
 
@@ -1592,7 +1619,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="run-root" class="runs-page"></div>';
     const host = document.querySelector<HTMLElement>('#run-root');
-    if (host) mountedWorkflowPage = mountRunsConsole(host, decodeURIComponent(runMatch[1]));
+    mountLazyRoute(
+      attempt,
+      host,
+      '运行详情',
+      () => import('./features/runs/runsConsole.tsx'),
+      ({ mountRunsConsole }, target) => {
+        mountedWorkflowPage = mountRunsConsole(target, decodeURIComponent(runMatch[1]!));
+      },
+    );
     return;
   }
 
@@ -1602,7 +1637,15 @@ function route(): void {
     content.innerHTML = '<div id="runs-root" class="runs-page"></div>';
     const host = document.querySelector<HTMLElement>('#runs-root');
     const selectedRun = new URLSearchParams(location.hash.split('?')[1] ?? '').get('run');
-    if (host) mountedWorkflowPage = mountRunsConsole(host, selectedRun || undefined);
+    mountLazyRoute(
+      attempt,
+      host,
+      '运行控制台',
+      () => import('./features/runs/runsConsole.tsx'),
+      ({ mountRunsConsole }, target) => {
+        mountedWorkflowPage = mountRunsConsole(target, selectedRun || undefined);
+      },
+    );
     return;
   }
 
@@ -1612,7 +1655,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="initiative-detail-root" class="initiatives-page">loading…</div>';
     const host = document.querySelector<HTMLElement>('#initiative-detail-root');
-    if (host) void mountInitiativeDetail(host, decodeURIComponent(initiativeMatch[1]));
+    mountLazyRoute(
+      attempt,
+      host,
+      '计划详情',
+      () => import('./features/initiatives/view.ts'),
+      ({ mountInitiativeDetail }, target) => {
+        void mountInitiativeDetail(target, decodeURIComponent(initiativeMatch[1]!));
+      },
+    );
     return;
   }
 
@@ -1621,7 +1672,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="initiatives-root" class="initiatives-page">loading…</div>';
     const host = document.querySelector<HTMLElement>('#initiatives-root');
-    if (host) void mountInitiatives(host);
+    mountLazyRoute(
+      attempt,
+      host,
+      '计划列表',
+      () => import('./features/initiatives/view.ts'),
+      ({ mountInitiatives }, target) => {
+        void mountInitiatives(target);
+      },
+    );
     return;
   }
 
@@ -1630,26 +1689,37 @@ function route(): void {
     const projectId = decodeURIComponent(projectMatch[1]);
     content.innerHTML = '<div id="project-root" class="projects-page">loading…</div>';
     const host = document.querySelector<HTMLElement>('#project-root');
-    const reload = (): void => {
-      void loadProjectBoard(new ProjectsApi(), projectId)
-        .then(({ project, groups }) => {
-          if (host?.isConnected) {
-            clearProjectDetail();
-            mountedProjectDetail = renderProjectDetail(host, project, groups, reload, (hash) => {
-              lastRouteHash = hash;
+    mountLazyRoute(
+      attempt,
+      host,
+      '项目详情',
+      () => Promise.all([
+        import('./features/projects/view.ts'),
+        import('./features/projects/ProjectAgents.tsx'),
+      ]),
+      ([view, { ProjectAgents }], target) => {
+        const reload = (): void => {
+          void loadProjectBoard(new ProjectsApi(), projectId)
+            .then(({ project, groups }) => {
+              if (target.isConnected) {
+                clearProjectDetail();
+                mountedProjectDetail = view.renderProjectDetail(target, project, groups, reload, (hash) => {
+                  lastRouteHash = hash;
+                });
+                const agentsHost = target.querySelector<HTMLElement>('#project-agents-root');
+                if (agentsHost) {
+                  mountedProjectAgents = createRoot(agentsHost);
+                  mountedProjectAgents.render(createElement(ProjectAgents, { projectId }));
+                }
+              }
+            })
+            .catch(() => {
+              if (target.isConnected) target.textContent = '项目加载失败（请确认服务端已启动）';
             });
-            const agentsHost = host.querySelector<HTMLElement>('#project-agents-root');
-            if (agentsHost) {
-              mountedProjectAgents = createRoot(agentsHost);
-              mountedProjectAgents.render(createElement(ProjectAgents, { projectId }));
-            }
-          }
-        })
-        .catch(() => {
-          if (host) host.textContent = '项目加载失败（请确认服务端已启动）';
-        });
-    };
-    reload();
+        };
+        reload();
+      },
+    );
     return;
   }
 
@@ -1657,36 +1727,44 @@ function route(): void {
     content.innerHTML = '<div id="projects-root" class="projects-page">loading…</div>';
     const host = document.querySelector<HTMLElement>('#projects-root');
     const api = new ProjectsApi();
-    // TAN-11007：团队入口 `#/projects?teamId=` 走服务端真实团队过滤，并显示团队范围文案。
-    const { effective } = currentScope();
-    const scopeTeamId = effective.scope === 'team' ? effective.teamId : null;
-    const scopeTeam = scopeTeamId ? loadedTeams.find((team) => team.id === scopeTeamId) ?? null : null;
-    const scopeOptions = {
-      api,
-      onLayoutChange: (layout: 'list' | 'timeline') => {
-        const hash = withQueryParam(location.hash, 'layout', layout === 'timeline' ? layout : null);
-        history.replaceState(history.state, '', hash);
-        renderBreadcrumb();
-        syncNavActive();
+    mountLazyRoute(
+      attempt,
+      host,
+      '项目列表',
+      () => import('./features/projects/view.ts'),
+      ({ renderProjectsList }, target) => {
+        // TAN-11007：团队入口 `#/projects?teamId=` 走服务端真实团队过滤，并显示团队范围文案。
+        const { effective } = currentScope();
+        const scopeTeamId = effective.scope === 'team' ? effective.teamId : null;
+        const scopeTeam = scopeTeamId ? loadedTeams.find((team) => team.id === scopeTeamId) ?? null : null;
+        const scopeOptions = {
+          api,
+          onLayoutChange: (layout: 'list' | 'timeline') => {
+            const hash = withQueryParam(location.hash, 'layout', layout === 'timeline' ? layout : null);
+            history.replaceState(history.state, '', hash);
+            renderBreadcrumb();
+            syncNavActive();
+          },
+          ...(scopeTeam ? { scopeLabel: scopeTeam.name } : {}),
+        };
+        // TAN-11018 返修：列表与时间线复用同一客户端；TAN-11015 归档切换走同一加载入口。
+        let latestRequest = 0;
+        const reload = (archived: boolean): void => {
+          const request = ++latestRequest;
+          void api.list(scopeTeamId, { archived })
+            .then((projects) => {
+              if (target.isConnected && request === latestRequest) renderProjectsList(target, projects, {
+                ...scopeOptions, onArchivedChange: reload, archived,
+                initialLayout: parseRoute(location.hash).query.get('layout') === 'timeline' ? 'timeline' : 'list',
+              });
+            })
+            .catch(() => {
+              if (target.isConnected && request === latestRequest) target.textContent = '项目列表加载失败（请确认服务端已启动）';
+            });
+        };
+        reload(false);
       },
-      ...(scopeTeam ? { scopeLabel: scopeTeam.name } : {}),
-    };
-    // TAN-11018 返修：列表与时间线复用同一客户端；TAN-11015 归档切换走同一加载入口。
-    let latestRequest = 0;
-    const reload = (archived: boolean): void => {
-      const request = ++latestRequest;
-      void api.list(scopeTeamId, { archived })
-        .then((projects) => {
-          if (host?.isConnected && request === latestRequest) renderProjectsList(host, projects, {
-            ...scopeOptions, onArchivedChange: reload, archived,
-            initialLayout: parseRoute(location.hash).query.get('layout') === 'timeline' ? 'timeline' : 'list',
-          });
-        })
-        .catch(() => {
-          if (host?.isConnected && request === latestRequest) host.textContent = '项目列表加载失败（请确认服务端已启动）';
-        });
-    };
-    reload(false);
+    );
     return;
   }
 
@@ -1698,7 +1776,15 @@ function route(): void {
     mountedIssues = null;
     const host = document.createElement('div');
     content.replaceChildren(host);
-    mountedWorkflowPage = mountReact(host, createElement(admin ? FeedbackInbox : FeedbackForm));
+    mountLazyRoute(
+      attempt,
+      host,
+      admin ? '反馈收件箱' : '反馈表单',
+      () => import('./features/admin/Feedback.tsx'),
+      ({ FeedbackForm, FeedbackInbox }) => {
+        mountedWorkflowPage = mountReact(host, createElement(admin ? FeedbackInbox : FeedbackForm));
+      },
+    );
     return;
   }
   if (path === '#/settings/language') {
@@ -1736,7 +1822,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="admin-users-root"></div>';
     const host = document.querySelector<HTMLElement>('#admin-users-root');
-    if (host) mountAdminUsers(host);
+    mountLazyRoute(
+      attempt,
+      host,
+      '用户管理',
+      () => import('./features/admin/AdminUsers.ts'),
+      ({ mountAdminUsers }, target) => {
+        mountAdminUsers(target);
+      },
+    );
     return;
   }
 
@@ -1750,7 +1844,15 @@ function route(): void {
     const userId = new URLSearchParams(location.hash.split('?')[1] ?? '').get('userId') ?? '';
     content.innerHTML = '<div id="admin-messages-root"></div>';
     const host = document.querySelector<HTMLElement>('#admin-messages-root');
-    if (host) mountAdminMessages(host, userId);
+    mountLazyRoute(
+      attempt,
+      host,
+      '消息管理',
+      () => import('./features/admin/AdminMessages.ts'),
+      ({ mountAdminMessages }, target) => {
+        mountAdminMessages(target, userId);
+      },
+    );
     return;
   }
 
@@ -1759,7 +1861,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = `${settingsNavHtml('devices')}<div id="devices-root"></div>`;
     const host = document.querySelector<HTMLElement>('#devices-root');
-    if (host) mountReact(host, createElement(DevicesPanel));
+    mountLazyRoute(
+      attempt,
+      host,
+      '设备设置',
+      () => import('./features/devices/DevicesPanel.tsx'),
+      ({ DevicesPanel }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(DevicesPanel));
+      },
+    );
     return;
   }
 
@@ -1768,7 +1878,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = `${settingsNavHtml('sync')}<div id="sync-root"></div>`;
     const host = document.querySelector<HTMLElement>('#sync-root');
-    if (host) mountSyncSettings(host);
+    mountLazyRoute(
+      attempt,
+      host,
+      '同步设置',
+      () => import('./features/settings/sync/index.ts'),
+      ({ mountSyncSettings }, target) => {
+        mountSyncSettings(target);
+      },
+    );
     return;
   }
 
@@ -1783,11 +1901,17 @@ function route(): void {
     content.innerHTML = `${settingsNavHtml('usage')}<div id="settings-root"></div>`;
     const host = document.querySelector<HTMLElement>('#settings-root');
     const teamId = readCurrentTeam(localStorage);
-    if (host) {
-      void mountUsageDashboard(host, {
-        ...(teamId ? { teamId } : {}),
-      });
-    }
+    mountLazyRoute(
+      attempt,
+      host,
+      '用量统计',
+      () => import('./features/settings/usage/dashboard.ts'),
+      ({ mountUsageDashboard }, target) => {
+        void mountUsageDashboard(target, {
+          ...(teamId ? { teamId } : {}),
+        });
+      },
+    );
     return;
   }
 
@@ -1796,7 +1920,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = `${settingsNavHtml('providers')}<div id="settings-root"></div>`;
     const host = document.querySelector<HTMLElement>('#settings-root');
-    if (host) mountProviderSettings(host);
+    mountLazyRoute(
+      attempt,
+      host,
+      '模型与密钥设置',
+      () => import('./features/settings/providers/index.ts'),
+      ({ mountProviderSettings }, target) => {
+        mountProviderSettings(target);
+      },
+    );
     return;
   }
 
@@ -1856,12 +1988,20 @@ function route(): void {
     content.innerHTML = '<div id="agents-root"></div><div id="agent-sharing-root"></div>';
     const host = document.querySelector<HTMLElement>('#agents-root');
     // TAN-11070 (D03)：#/agents 挂载统一工作台（内部仍复用真实 AgentList 卡片墙）。
-    if (host) mountedAgentList = mountReact(host, createElement(AgentWorkbench, {
-      teams: loadedTeams, onCreateTeam: openCreateTeamDialog,
-    }));
-    // D02：右栏/外部深链 ?agent=<id> 落到真实卡片；找不到时保持页面可用。
     const deepLinkedAgent = new URLSearchParams(location.hash.split('?')[1] ?? '').get('agent');
-    if (deepLinkedAgent) focusDeepLinkedAgent(deepLinkedAgent);
+    mountLazyRoute(
+      attempt,
+      host,
+      '智能体工作台',
+      () => import('./features/agents/AgentWorkbench.tsx'),
+      ({ AgentWorkbench }, target) => {
+        mountedAgentList = mountReact(target, createElement(AgentWorkbench, {
+          teams: loadedTeams, onCreateTeam: openCreateTeamDialog,
+        }));
+        // D02：右栏/外部深链 ?agent=<id> 落到真实卡片；找不到时保持页面可用。
+        if (deepLinkedAgent) focusDeepLinkedAgent(deepLinkedAgent);
+      },
+    );
     // TAN-9891：个人/团队 Agent 共享（真实接口 + 当前团队）
     const sharingHost = document.querySelector<HTMLElement>('#agent-sharing-root');
     if (sharingHost) {
@@ -1960,7 +2100,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="inbox-root"></div>';
     const host = document.querySelector<HTMLElement>('#inbox-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(InboxList));
+    mountLazyRoute(
+      attempt,
+      host,
+      '收件箱',
+      () => import('./features/inbox/InboxList.tsx'),
+      ({ InboxList }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(InboxList));
+      },
+    );
     return;
   }
   if (location.hash.startsWith('#/smart-issues')) {
@@ -1968,9 +2116,18 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="smart-issues-root"></div>';
     const host = content.querySelector<HTMLElement>('#smart-issues-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(SmartIssues, {
-      teams: loadedTeams, current: resolveInitialTeam(loadedTeams, readCurrentTeam(localStorage)) ?? '',
-    }));
+    const currentTeam = resolveInitialTeam(loadedTeams, readCurrentTeam(localStorage)) ?? '';
+    mountLazyRoute(
+      attempt,
+      host,
+      '智能建单',
+      () => import('./features/issues/SmartIssues.tsx'),
+      ({ SmartIssues }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(SmartIssues, {
+          teams: loadedTeams, current: currentTeam,
+        }));
+      },
+    );
     return;
   }
 
@@ -1990,7 +2147,18 @@ function route(): void {
     }
     content.innerHTML = '<div id="automation-root"></div>';
     const host = document.querySelector<HTMLElement>('#automation-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement<AutomationPanelProps>(AutomationPanel, { teamId: team.id }));
+    mountLazyRoute(
+      attempt,
+      host,
+      '自动化轮巡',
+      () => import('./features/automation/AutomationPanel.ts'),
+      ({ AutomationPanel }, target) => {
+        mountedWorkflowPage = mountReact(
+          target,
+          createElement<AutomationPanelProps>(AutomationPanel, { teamId: team.id }),
+        );
+      },
+    );
     return;
   }
 
@@ -1999,24 +2167,33 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="teams-settings-root"></div>';
     const host = document.querySelector<HTMLElement>('#teams-settings-root');
-    if (host) {
-      const api = workspaceTeamsApi();
-      const focusInvite = parseRoute(location.hash).query.get('section') === 'invite';
-      void api
-        .listTeams()
-        .then((teams) => {
-          if (!host.isConnected) return;
-          const team = teams.find(({ id }) => id === readCurrentTeam(localStorage));
-          mountedWorkflowPage = focusInvite && team
-            ? mountReact(host, createElement(TeamInvitePanel, {
-                api, team, signedIn: Boolean(createSharedTokenStorage().getItem(ACCESS_TOKEN_KEY)),
-              }))
-            : mountReact(host, createElement(TeamSettings, { api, teams, storage: localStorage }));
-        })
-        .catch(() => {
-          host.textContent = '团队加载失败（请确认已登录）';
-        });
-    }
+    const api = workspaceTeamsApi();
+    const focusInvite = parseRoute(location.hash).query.get('section') === 'invite';
+    mountLazyRoute(
+      attempt,
+      host,
+      '团队设置',
+      () => Promise.all([
+        import('./features/teams/TeamSettings.ts'),
+        import('./features/teams/TeamInvitePanel.tsx'),
+      ]),
+      ([{ TeamSettings }, { TeamInvitePanel }], target) => {
+        void api
+          .listTeams()
+          .then((teams) => {
+            if (!target.isConnected) return;
+            const team = teams.find(({ id }) => id === readCurrentTeam(localStorage));
+            mountedWorkflowPage = focusInvite && team
+              ? mountReact(target, createElement(TeamInvitePanel, {
+                  api, team, signedIn: Boolean(createSharedTokenStorage().getItem(ACCESS_TOKEN_KEY)),
+                }))
+              : mountReact(target, createElement(TeamSettings, { api, teams, storage: localStorage }));
+          })
+          .catch(() => {
+            if (target.isConnected) target.textContent = '团队加载失败（请确认已登录）';
+          });
+      },
+    );
     return;
   }
 
@@ -2035,24 +2212,32 @@ function route(): void {
           ...(currentTeam ? { 'x-daex-team': currentTeam } : {}),
         },
       });
-      mountReact(
+      mountLazyRoute(
+        attempt,
         host,
-        createElement(TeamsPage, {
-          onJoined: (teams, teamId) => {
-            writeCurrentTeam(localStorage, teamId);
-            teamListReady = true;
-            setWorkspaceTeams(teams);
-          },
-          api: createTeamsApi({
-            get: (path) => session.get(path),
-            post: (path, body) => session.post(path, body),
-            patch: (path, body) => session.patch(path, body),
-            put: (path, body) => session.put(path, body),
-            del: async (path) => {
-              await session.del(path);
-            },
-          }),
-        }),
+        '团队列表',
+        () => import('./features/teams/TeamsPage.ts'),
+        ({ TeamsPage }, target) => {
+          mountReact(
+            target,
+            createElement(TeamsPage, {
+              onJoined: (teams, teamId) => {
+                writeCurrentTeam(localStorage, teamId);
+                teamListReady = true;
+                setWorkspaceTeams(teams);
+              },
+              api: createTeamsApi({
+                get: (path) => session.get(path),
+                post: (path, body) => session.post(path, body),
+                patch: (path, body) => session.patch(path, body),
+                put: (path, body) => session.put(path, body),
+                del: async (path) => {
+                  await session.del(path);
+                },
+              }),
+            }),
+          );
+        },
       );
     }
     return;
@@ -2063,12 +2248,30 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="kb-root"></div>';
     const host = document.querySelector<HTMLElement>('#kb-root');
-    if (host) {
-      const query = parseRoute(location.hash).query;
-      const view = query.get('view');
-      mountedWorkflowPage = query.has('doc') || view === 'documents'
-        ? mountKb(host, { teams: loadedTeams, onCreateTeam: openCreateTeamDialog })
-        : mountReact(host, createElement(MemoryLibrary, { teams: loadedTeams, view: view === 'team' || view === 'project' ? view : 'personal' }));
+    const query = parseRoute(location.hash).query;
+    const view = query.get('view');
+    if (query.has('doc') || view === 'documents') {
+      mountLazyRoute(
+        attempt,
+        host,
+        '知识库',
+        () => import('./features/kb/index.ts'),
+        ({ mountKb }, target) => {
+          mountedWorkflowPage = mountKb(target, { teams: loadedTeams, onCreateTeam: openCreateTeamDialog });
+        },
+      );
+    } else {
+      mountLazyRoute(
+        attempt,
+        host,
+        '知识库',
+        () => import('./features/kb/MemoryLibrary.tsx'),
+        ({ MemoryLibrary }, target) => {
+          mountedWorkflowPage = mountReact(target, createElement(MemoryLibrary, {
+            teams: loadedTeams, view: view === 'team' || view === 'project' ? view : 'personal',
+          }));
+        },
+      );
     }
     return;
   }
@@ -2078,7 +2281,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = `${settingsNavHtml('connection')}<div id="settings-root"></div>`;
     const host = document.querySelector<HTMLElement>('#settings-root');
-    if (host) mountedWorkflowPage = mountConnectionSettings(host);
+    mountLazyRoute(
+      attempt,
+      host,
+      '连接设置',
+      () => import('./features/settings/connection/index.ts'),
+      ({ mountConnectionSettings }, target) => {
+        mountedWorkflowPage = mountConnectionSettings(target);
+      },
+    );
     return;
   }
 
@@ -2087,15 +2298,21 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = `${settingsNavHtml('workspace')}<section class="settings-page"><h1>工作目录</h1><p>选填。在指定项目目录执行本地智能体任务时使用。</p><div id="workspace-setting-root"></div></section>`;
     const host = content.querySelector<HTMLElement>('#workspace-setting-root');
-    if (host) {
-      const client = createApiClient({ onError: () => {} });
-      const mountWorkspace = (initial: string) => {
-        if (host.isConnected) mountReact(host, createElement(WorkspaceStep, { client, initial }));
-      };
-      void client.get<{ path: string | null }>('/api/onboarding/workspace')
-        .then(({ path }) => mountWorkspace(path ?? ''))
-        .catch(() => mountWorkspace(localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? ''));
-    }
+    mountLazyRoute(
+      attempt,
+      host,
+      '工作目录设置',
+      () => import('./features/onboarding/WizardStepForms.ts'),
+      ({ WorkspaceStep, WORKSPACE_STORAGE_KEY }, target) => {
+        const client = createApiClient({ onError: () => {} });
+        const mountWorkspace = (initial: string) => {
+          if (target.isConnected) mountReact(target, createElement(WorkspaceStep, { client, initial }));
+        };
+        void client.get<{ path: string | null }>('/api/onboarding/workspace')
+          .then(({ path }) => mountWorkspace(path ?? ''))
+          .catch(() => mountWorkspace(localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? ''));
+      },
+    );
     return;
   }
 
@@ -2115,10 +2332,16 @@ function route(): void {
     const query = new URLSearchParams(location.hash.split('?')[1] ?? '').get('q') ?? '';
     content.innerHTML = '<div id="search-root"></div>';
     const host = document.querySelector<HTMLElement>('#search-root');
-    if (host) {
-      mountSearchPage(host, { ...(query ? { initialQuery: query } : {}) });
-      host.querySelector<HTMLInputElement>('.search-input')?.focus();
-    }
+    mountLazyRoute(
+      attempt,
+      host,
+      '全局搜索',
+      () => import('./features/search/SearchPage.ts'),
+      ({ mountSearchPage }, target) => {
+        mountSearchPage(target, { ...(query ? { initialQuery: query } : {}) });
+        target.querySelector<HTMLInputElement>('.search-input')?.focus();
+      },
+    );
     return;
   }
 
@@ -2127,7 +2350,17 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="approvals-root"></div>';
     const host = document.querySelector<HTMLElement>('#approvals-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(ApprovalsPage, { teams: loadedTeams, onCreateTeam: openCreateTeamDialog }));
+    mountLazyRoute(
+      attempt,
+      host,
+      '审批',
+      () => import('./features/approvals/ApprovalsPage.ts'),
+      ({ ApprovalsPage }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(ApprovalsPage, {
+          teams: loadedTeams, onCreateTeam: openCreateTeamDialog,
+        }));
+      },
+    );
     return;
   }
   // 团队「问题」：默认与 #/issues 都走 Linear 风格列表；旧视图保留在 #/issues/legacy 便于回退。
