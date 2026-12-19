@@ -1,3 +1,4 @@
+import { execFile, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -25,7 +26,8 @@ import { setWorkerRelay } from '../agent-worker/desktop-relay.ts';
 import {
   bindRemoteSession, ensureRemoteChatTables,
   completeRemoteChatOutbox,
-  pollRemoteChatOutbox,
+  pollRemoteChatOutboxBatch,
+  renewRemoteChatOutbox,
   saveRemoteChatModels,
   syncRemoteChatSessions,
 } from '../chat/remote-chat.ts';
@@ -661,6 +663,8 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       bridgeVersion: z.literal(2).optional(),
       busy: z.boolean().optional(),
       acceptsImages: z.boolean().optional(),
+      maxMessages: z.number().int().min(1).max(16).optional(),
+      activeSessionIds: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
       models: z.array(RemoteModelItemSchema).max(120).optional(),
       currentModel: z.string().trim().min(1).max(200).optional(),
     }), request.body ?? {});
@@ -668,21 +672,66 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     if (poll.models?.length || poll.currentModel) {
       saveRemoteChatModels(db, agent.id, poll.models ?? [], poll.currentModel);
     }
-    const claimed = pollRemoteChatOutbox(db, agent.id, poll.bridgeVersion === 2, poll.busy, poll.acceptsImages);
-    if (!claimed) return { ok: true, message: null };
-    const { imageIds, ...message } = claimed;
-    if (!imageIds.length) return { ok: true, message };
+    const claimedList = pollRemoteChatOutboxBatch(db, agent.id, poll.bridgeVersion === 2, poll.busy, poll.acceptsImages, {
+      maxMessages: poll.maxMessages ?? 1,
+      activeSessionIds: poll.activeSessionIds,
+    });
+    if (!claimedList.length) return { ok: true, message: null, messages: [] };
     const attachments = new ChatAttachments(db.path, agent.id);
-    try {
-      const images = await Promise.all(imageIds.map(async (id) => {
-        const file = await attachments.read(id);
-        return { type: 'image', mediaType: file.type, name: file.name, data: file.bytes.toString('base64') };
-      }));
-      return { ok: true, message: { ...message, images } };
-    } catch {
-      completeRemoteChatOutbox(db, agent.id, { id: message.id, error: '无法读取排队消息的图片附件，请重新添加图片。' });
-      return { ok: true, message: null };
+    const messages: Array<Record<string, unknown>> = [];
+    for (const claimed of claimedList) {
+      const { imageIds, ...message } = claimed;
+      if (!imageIds.length) {
+        messages.push(message);
+        continue;
+      }
+      try {
+        const images = await Promise.all(imageIds.map(async (id) => {
+          const file = await attachments.read(id);
+          return { type: 'image', mediaType: file.type, name: file.name, data: file.bytes.toString('base64') };
+        }));
+        messages.push({ ...message, images });
+      } catch {
+        completeRemoteChatOutbox(db, agent.id, { id: message.id, error: '无法读取排队消息的图片附件，请重新添加图片。' });
+      }
     }
+    return { ok: true, message: messages[0] ?? null, messages };
+  });
+
+  app.post(`${workerRoot}/chat/heartbeat`, async (request) => {
+    const agent = worker(request);
+    const input = parseInput(z.object({ id: Id }).strict(), request.body ?? {});
+    const now = new Date().toISOString();
+    deps.db().sqlite.prepare(
+      `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
+    ).run(now, now, agent.id);
+    return renewRemoteChatOutbox(deps.db(), agent.id, input.id);
+  });
+
+  app.post(`${workerRoot}/git/credential`, async (request) => {
+    worker(request);
+    const input = parseInput(z.object({ remoteUrl: z.string().trim().min(1).max(2048) }).strict(), request.body ?? {});
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(input.remoteUrl);
+    } catch {
+      throw appError('VALIDATION_ERROR', '无效的远端仓库地址');
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      return { ok: true, available: false };
+    }
+    const protocol = parsedUrl.protocol.slice(0, -1);
+    const host = parsedUrl.host;
+    const path = parsedUrl.pathname.replace(/^\/+/, '');
+    const credential = await readLocalGitCredential({ protocol, host, path });
+    const identity = await readLocalGitIdentity();
+    return {
+      ok: true,
+      available: Boolean(credential),
+      ...(credential ? { protocol, host, path, username: credential.username, password: credential.password } : {}),
+      ...(identity.name ? { userName: identity.name } : {}),
+      ...(identity.email ? { userEmail: identity.email } : {}),
+    };
   });
 
   app.post(`${workerRoot}/chat/bind`, async (request) => {
@@ -819,4 +868,54 @@ async function asToolResult(run: () => unknown) {
       content: [{ type: 'text' as const, text: error instanceof AppError ? error.message : 'Daxe 操作失败' }],
     };
   }
+}
+
+function readLocalGitCredential(input: { protocol: string; host: string; path: string }): Promise<{ username: string; password: string } | null> {
+  return new Promise((resolve) => {
+    const child = spawn('git', ['credential', 'fill'], {
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let stdout = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      resolve(null);
+    }, 8_000);
+    timer.unref?.();
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.once('error', () => { clearTimeout(timer); resolve(null); });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return resolve(null);
+      let username = '';
+      let password = '';
+      for (const line of stdout.split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx <= 0) continue;
+        const key = line.slice(0, idx);
+        const val = line.slice(idx + 1);
+        if (key === 'username') username = val;
+        else if (key === 'password') password = val;
+      }
+      resolve(username && password ? { username, password } : null);
+    });
+    const payload = `protocol=${input.protocol}\nhost=${input.host}\n${input.path ? `path=${input.path}\n` : ''}\n`;
+    child.stdin.end(payload);
+  });
+}
+
+function readGitConfigValue(key: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile('git', ['config', '--get', key], { windowsHide: true, timeout: 4_000 }, (err, stdout) => {
+      if (err) return resolve(undefined);
+      const value = stdout.trim();
+      resolve(value || undefined);
+    });
+  });
+}
+
+async function readLocalGitIdentity(): Promise<{ name?: string; email?: string }> {
+  const [name, email] = await Promise.all([readGitConfigValue('user.name'), readGitConfigValue('user.email')]);
+  return { ...(name ? { name } : {}), ...(email ? { email } : {}) };
 }

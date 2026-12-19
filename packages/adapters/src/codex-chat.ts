@@ -70,6 +70,10 @@ export interface NativeChatTurn {
   onQueued?(): void;
   /** 可选：工具/状态进展。轮巡卡死识别用它区分“有效进展”和“仅心跳”。 */
   onProgress?(event: { kind: 'tool' | 'text' | 'status'; detail?: string }): void;
+  /** 可选：远端执行智能体的 Git 仓库与分支交付元数据（供远端桥接同步 push 凭证并准备隔离工作树）。 */
+  remoteGit?: { remoteUrl: string; base: string; branch: string };
+  /** 可选：远端桥接是否阻塞等待完整回复（轮巡调度/执行传 true；会话界面异步入队不传）。 */
+  waitForReply?: boolean;
 }
 
 export class CodexWriterBusyError extends Error {

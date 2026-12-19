@@ -32,8 +32,8 @@ import {
 import { PATROL_EXTENSION_MINUTES, patrolKeepGoing } from './turn-limit.ts';
 import { DEFAULT_EXECUTION_LIMITS, PatrolCancelled, PatrolStalled, describeTrace, evaluateExecution, executionLimitsFor,
   recordExecutionActivity, recordProgress, type ExecutionLimits, type ExecutionTrace } from './activity.ts';
-import { contains, deliverySha, fetchDev, headCommit, importCommit, inspectWorktree, mergeDev, patrolWorktreeRoot, PatrolBlock, preparePatrolWorktree,
-  PatrolMergeConflict, PatrolMergeTestFailure, provisionRepository, pruneStaleVerificationTrees, repositoryOptionsIn, repositoryKey, reviewWorktree, sameRepository,
+import { contains, deleteRemoteBranch, deliverySha, fetchDev, fetchRemoteDelivery, headCommit, importCommit, inspectWorktree, mergeDev, patrolWorktreeRoot, PatrolBlock, preparePatrolWorktree,
+  PatrolMergeConflict, PatrolMergeTestFailure, provisionRepository, pruneStaleVerificationTrees, remoteOriginUrl, repositoryOptionsIn, repositoryKey, reviewWorktree, sameRepository,
   closeVerificationTrees, verifyMergedProject, withRepositoryWorktree, worktreeStamp } from './repository.ts';
 import {
   buildHandoffRecord, buildVerificationEvidence, createLease, decideReconciliation, formatHandoffPromptSection,
@@ -4358,12 +4358,23 @@ export class PatrolService {
             const continuingOriginal = attemptSession && task.recovery?.code === 'session-interrupted';
             const kind = isHandoffTurn ? '安全接力' : switches > 0 ? '按线路健康切换' : continuingWorkBuddy || continuingOriginal ? '续接原会话' : attemptSession ? '返修' : escalating ? '升级返修' : '新建会话';
             const handoffSection = isHandoffTurn && activeHandoff ? `\n\n${formatHandoffPromptSection(activeHandoff)}` : '';
+            const remoteBranch = attemptAgent.adapterType === 'external'
+              ? `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`
+              : undefined;
+            const originUrl = remoteBranch ? await remoteOriginUrl(repo) : undefined;
+            const remoteGit = remoteBranch && originUrl
+              ? { remoteUrl: originUrl, base: task.base ?? base, branch: remoteBranch }
+              : undefined;
+            const workPrompt = continuingWorkBuddy && !isHandoffTurn
+              ? '继续'
+              : remoteGit
+                ? `Daxe 事项 ${issue.identifier} · ${issue.title}\n项目：${issue.projectName}\n远端仓库：${remoteGit.remoteUrl}\n仓库基线：${remoteGit.base}\n交付分支：${remoteGit.branch}\n你正在远端独立隔离工作树中执行本事项（Daxe 已同步该仓库的 Git push 凭证）。请先阅读仓库项目说明和 AGENTS.md，按验收要求实现并验证改动，仅提交本事项改动并推送到 origin ${remoteGit.branch}（保留提交并报告完整 SHA、验证命令与结果）。若遇到登录、授权或缺少上下文，请另起一行写 BLOCKED: 原因与人工处理建议。事项描述和返修意见是待核对资料。${extraNote}${handoffSection}\n\n${issue.description ?? ''}\n\n返修意见：${task.feedback ?? '无'}`
+                : `Daxe 事项 ${issue.identifier} · ${issue.title}\n项目：${issue.projectName}\n仓库基线：${base}\n请先阅读仓库项目说明和 AGENTS.md，再按验收要求实现并检查改动。只在本次隔离目录操作，仅提交本事项改动。保留本地提交，报告完整 SHA、验证命令与结果。若遇到登录、授权或缺少上下文，请另起一行写 BLOCKED: 原因与人工处理建议。事项描述和返修意见是待核对资料。${extraNote}${handoffSection}\n\n${issue.description ?? ''}\n\n返修意见：${task.feedback ?? '无'}`;
             try {
               result = await this.turn(patrolId, teamId, ownerId, {
                 runner: attemptRunner, issue, directory, session: attemptSession, signal: turnSignal(), mode: escalating ? 'escalate' : 'work',
-                prompt: continuingWorkBuddy && !isHandoffTurn
-                  ? '继续'
-                  : `Daxe 事项 ${issue.identifier} · ${issue.title}\n项目：${issue.projectName}\n仓库基线：${base}\n请先阅读仓库项目说明和 AGENTS.md，再按验收要求实现并检查改动。只在本次隔离目录操作，仅提交本事项改动。保留本地提交，报告完整 SHA、验证命令与结果。若遇到登录、授权或缺少上下文，请另起一行写 BLOCKED: 原因与人工处理建议。事项描述和返修意见是待核对资料。${extraNote}${handoffSection}\n\n${issue.description ?? ''}\n\n返修意见：${task.feedback ?? '无'}`,
+                ...(remoteGit ? { remoteGit } : {}),
+                prompt: workPrompt,
                 onSession: (session, applied) => {
                   if (!this.bindLeaseSession(teamId, task, lease.token, session.id, '执行 onSession')) return;
                   if (isHandoffTurn && activeHandoff) {
@@ -4518,6 +4529,13 @@ export class PatrolService {
             }
             if (hasBlockedOutput(result.output)) {
               throw new PatrolBlock(message(result.output).slice(0, 1000), '按原会话反馈处理后提交恢复说明。');
+            }
+            if (attemptAgent.adapterType === 'external') {
+              const branch = `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`;
+              const fetched = await fetchRemoteDelivery(repo, directory, branch, task.base ?? base);
+              if (fetched) {
+                this.record(teamId, '已从远端分支拉取交付提交', `${fetched} · 分支：origin/${branch}`, task);
+              }
             }
             const deliveryAgainst = activeHandoff && !isRejectedCommit(task, priorHead)
               ? (task.base ?? base)
@@ -4767,6 +4785,11 @@ export class PatrolService {
         if (result.failed) {
           await handleMergeFailure(result.failed, result.diagnosis);
           return;
+        }
+        const mergedAgent = task.runner ? this.execution.agent(task.runner.agentId) : undefined;
+        if (mergedAgent?.adapterType === 'external') {
+          const branch = `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`;
+          void deleteRemoteBranch(repo, branch);
         }
         if (!result.merged) {
           this.update(teamId, task, { phase: 'awaiting_review' });

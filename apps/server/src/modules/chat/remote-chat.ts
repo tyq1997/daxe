@@ -46,8 +46,13 @@ export function ensureRemoteChatTables(db: DbHandle): void {
   db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_outbox_options (
     outbox_id TEXT PRIMARY KEY,
     model TEXT,
-    effort TEXT
+    effort TEXT,
+    remote_git TEXT
   )`);
+  const optionCols = db.sqlite.prepare("PRAGMA table_info('remote_chat_outbox_options')").all() as Array<{ name: string }>;
+  if (!optionCols.some((col) => col.name === 'remote_git')) {
+    db.sqlite.exec('ALTER TABLE remote_chat_outbox_options ADD COLUMN remote_git TEXT');
+  }
   db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_models (
     agent_id TEXT PRIMARY KEY,
     models_json TEXT NOT NULL,
@@ -215,13 +220,45 @@ export function syncRemoteChatSessions(
   return { sessions: sessions.length, messages: msgCount };
 }
 
-export function pollRemoteChatOutbox(
+export interface RemoteGitContext {
+  remoteUrl: string;
+  base: string;
+  branch: string;
+}
+
+export interface PolledRemoteChatMessage {
+  nativeId?: string;
+  id: string;
+  sessionId: string;
+  prompt: string;
+  createdAt: string;
+  imageIds: string[];
+  model?: string;
+  effort?: string;
+  remoteGit?: RemoteGitContext;
+}
+
+export function renewRemoteChatOutbox(
+  db: DbHandle,
+  agentId: string,
+  id: string,
+): { ok: boolean } {
+  ensureRemoteChatTables(db);
+  const now = new Date().toISOString();
+  const res = db.sqlite.prepare(
+    `UPDATE remote_chat_outbox SET updated_at = ? WHERE id = ? AND agent_id = ? AND status = 'running'`,
+  ).run(now, id, agentId);
+  return { ok: res.changes > 0 };
+}
+
+export function pollRemoteChatOutboxBatch(
   db: DbHandle,
   agentId: string,
   bridgeV2 = false,
   busy = false,
   acceptsImages = false,
-): { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; imageIds: string[]; model?: string; effort?: string } | null {
+  options: { maxMessages?: number; activeSessionIds?: string[] } = {},
+): PolledRemoteChatMessage[] {
   ensureRemoteChatTables(db);
   const now = new Date().toISOString();
   if (bridgeV2) {
@@ -229,32 +266,138 @@ export function pollRemoteChatOutbox(
       ON CONFLICT(agent_id) DO UPDATE SET first_poll=CASE WHEN last_poll < ? THEN excluded.first_poll ELSE first_poll END,
       last_poll=excluded.last_poll`).run(agentId, now, now, new Date(Date.now() - 45_000).toISOString());
   }
-  if (busy) return null;
-  // 超时 5 分钟仍处于 running 的消息允许重新领走
+  const limit = Math.max(1, Math.min(16, Math.floor(options.maxMessages ?? 1)));
+  if (busy || limit <= 0) return [];
+  const activeSessions = new Set(options.activeSessionIds ?? []);
+  // 超时 5 分钟仍未收到心跳的 running 消息允许重新领走
   const staleCutoff = new Date(Date.now() - 5 * 60_000).toISOString();
-  const row = db.sqlite.prepare(`
+  const rows = db.sqlite.prepare(`
     SELECT id, session_id AS sessionId, prompt, created_at AS createdAt,
       (SELECT native_id FROM remote_chat_links l WHERE l.agent_id=remote_chat_outbox.agent_id
        AND l.session_id=remote_chat_outbox.session_id) AS nativeId,
       (SELECT images FROM remote_chat_outbox_images WHERE outbox_id=remote_chat_outbox.id) AS images,
       (SELECT model FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS model,
-      (SELECT effort FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS effort
+      (SELECT effort FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS effort,
+      (SELECT remote_git FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS remoteGit
     FROM remote_chat_outbox
     WHERE agent_id = ? AND (status = 'pending' OR (status = 'running' AND updated_at < ?))
     ORDER BY created_at ASC
-    LIMIT 1
-  `).get(agentId, staleCutoff) as { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; images: string | null; model: string | null; effort: string | null } | undefined;
-  if (!row || (row.images && !acceptsImages)) return null;
-  const { images, model, effort, ...message } = row;
-  db.sqlite.prepare(
+    LIMIT ?
+  `).all(agentId, staleCutoff, Math.max(limit * 4, 24)) as Array<{
+    nativeId?: string;
+    id: string;
+    sessionId: string;
+    prompt: string;
+    createdAt: string;
+    images: string | null;
+    model: string | null;
+    effort: string | null;
+    remoteGit: string | null;
+  }>;
+  if (!rows.length) return [];
+  const claimed: PolledRemoteChatMessage[] = [];
+  const markRunning = db.sqlite.prepare(
     `UPDATE remote_chat_outbox SET status = 'running', updated_at = ? WHERE id = ?`,
-  ).run(now, row.id);
-  return {
-    ...message,
-    imageIds: images ? JSON.parse(images) as string[] : [],
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  };
+  );
+  db.sqlite.transaction(() => {
+    for (const row of rows) {
+      if (claimed.length >= limit) break;
+      if (activeSessions.has(row.sessionId)) continue;
+      if (row.images && !acceptsImages) continue;
+      activeSessions.add(row.sessionId);
+      markRunning.run(now, row.id);
+      const { images, model, effort, remoteGit, ...message } = row;
+      let parsedGit: RemoteGitContext | undefined;
+      if (remoteGit) {
+        try {
+          const parsed = JSON.parse(remoteGit) as Partial<RemoteGitContext>;
+          if (parsed?.remoteUrl && parsed?.base && parsed?.branch) {
+            parsedGit = { remoteUrl: parsed.remoteUrl, base: parsed.base, branch: parsed.branch };
+          }
+        } catch { /* ignore malformed metadata */ }
+      }
+      claimed.push({
+        ...message,
+        imageIds: images ? JSON.parse(images) as string[] : [],
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(parsedGit ? { remoteGit: parsedGit } : {}),
+      });
+    }
+  })();
+  return claimed;
+}
+
+export function pollRemoteChatOutbox(
+  db: DbHandle,
+  agentId: string,
+  bridgeV2 = false,
+  busy = false,
+  acceptsImages = false,
+): PolledRemoteChatMessage | null {
+  return pollRemoteChatOutboxBatch(db, agentId, bridgeV2, busy, acceptsImages, { maxMessages: 1 })[0] ?? null;
+}
+
+export async function waitForRemoteChatOutbox(
+  db: DbHandle,
+  agentId: string,
+  outboxId: string,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    pollMs?: number;
+    onAccepted?: () => void;
+    onProgress?: (event: { kind: 'tool' | 'text' | 'status'; detail?: string }) => void;
+  } = {},
+): Promise<{ reply: string }> {
+  const pollMs = Math.max(50, options.pollMs ?? 500);
+  const deadline = options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Date.now() + options.timeoutMs
+    : Number.POSITIVE_INFINITY;
+  let accepted = false;
+  let lastUpdatedAt = '';
+  const stmt = db.sqlite.prepare(
+    'SELECT status, reply, error, updated_at AS updatedAt FROM remote_chat_outbox WHERE id = ? AND agent_id = ?',
+  );
+  while (true) {
+    if (options.signal?.aborted) {
+      db.sqlite.prepare(
+        `UPDATE remote_chat_outbox SET status = 'failed', error = '已取消', updated_at = ?
+         WHERE id = ? AND agent_id = ? AND status = 'pending'`,
+      ).run(new Date().toISOString(), outboxId, agentId);
+      throw options.signal.reason instanceof Error ? options.signal.reason : new Error('已取消远程会话等待');
+    }
+    const row = stmt.get(outboxId, agentId) as
+      { status: string; reply: string | null; error: string | null; updatedAt: string } | undefined;
+    if (!row) throw new Error('远程会话队列记录不存在');
+    if (row.status === 'running') {
+      if (!accepted) {
+        accepted = true;
+        lastUpdatedAt = row.updatedAt;
+        options.onAccepted?.();
+      } else if (row.updatedAt !== lastUpdatedAt) {
+        lastUpdatedAt = row.updatedAt;
+        options.onProgress?.({ kind: 'status', detail: 'remote-heartbeat' });
+      }
+    } else if (row.status === 'done') {
+      if (!accepted) options.onAccepted?.();
+      return { reply: (row.reply ?? '').trim() };
+    } else if (row.status === 'failed') {
+      throw new Error(row.error?.trim() || '远程智能体执行失败');
+    }
+    if (Date.now() >= deadline) {
+      throw new Error('等待远程智能体回复超时');
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, pollMs);
+      timer.unref?.();
+      if (options.signal) {
+        const onAbort = () => { clearTimeout(timer); resolve(); };
+        if (options.signal.aborted) { clearTimeout(timer); resolve(); return; }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
 }
 
 export function completeRemoteChatOutbox(
@@ -415,6 +558,7 @@ export class RemoteWorkerChat {
     const now = new Date().toISOString();
     const sessionId = input.sessionId || `session-remote-${randomUUID().slice(0, 12)}`;
     const title = input.prompt.trim().replace(/\s+/g, ' ').slice(0, 48) || '远程会话';
+    const outboxId = `rout-${randomUUID()}`;
     this.db.sqlite.transaction(() => {
       this.db.sqlite.prepare(
         `INSERT INTO remote_chat_sessions (agent_id, session_id, title, cwd, updated_at)
@@ -423,7 +567,6 @@ export class RemoteWorkerChat {
            title = CASE WHEN remote_chat_sessions.title = '新远程会话' THEN excluded.title ELSE remote_chat_sessions.title END,
            updated_at = excluded.updated_at`,
       ).run(this.agent.id, sessionId, title, now);
-      const outboxId = `rout-${randomUUID()}`;
       this.db.sqlite.prepare(
         `INSERT INTO remote_chat_messages (id, agent_id, session_id, role, content, created_at)
          VALUES (?, ?, ?, 'user', ?, ?)`,
@@ -436,12 +579,27 @@ export class RemoteWorkerChat {
         this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_images (outbox_id, images) VALUES (?, ?)')
           .run(outboxId, JSON.stringify(input.images.map(image => image.id)));
       }
-      if (input.model?.trim() || input.effort?.trim()) {
-        this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_options (outbox_id, model, effort) VALUES (?, ?, ?)')
-          .run(outboxId, input.model?.trim() || null, input.effort?.trim() || null);
+      if (input.model?.trim() || input.effort?.trim() || input.remoteGit) {
+        this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_options (outbox_id, model, effort, remote_git) VALUES (?, ?, ?, ?)')
+          .run(outboxId, input.model?.trim() || null, input.effort?.trim() || null,
+            input.remoteGit ? JSON.stringify(input.remoteGit) : null);
       }
     })();
     input.onSession({ id: sessionId, title, cwd: '', updatedAt: now });
-    input.onQueued?.();
+    if (!input.waitForReply) {
+      input.onQueued?.();
+      return;
+    }
+    // 轮巡/同步调用方显式要求等待回执时，阻塞等待远端桥接执行完成并回传正文。
+    const { reply } = await waitForRemoteChatOutbox(this.db, this.agent.id, outboxId, {
+      signal: input.signal,
+      timeoutMs: input.timeoutMs,
+      onAccepted: input.onAccepted,
+      onProgress: input.onProgress,
+    });
+    if (reply) {
+      if (input.onFinalText) input.onFinalText(reply);
+      else input.onDelta(reply);
+    }
   }
 }

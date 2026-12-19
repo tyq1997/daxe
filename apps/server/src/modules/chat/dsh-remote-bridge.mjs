@@ -1,6 +1,9 @@
 // Daxe remote DSH bridge. Install next to daxe-remote.json in the user's DSH home.
-import { readFileSync } from 'node:fs';
-import { randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
 import { createServer } from 'node:http';
 
 export const name = 'daxe-remote-bridge';
@@ -294,6 +297,105 @@ export async function collectModels(ctx) {
   return { models: [...seen.values()].slice(0, 120), ...(currentModel ? { currentModel } : {}) };
 }
 
+function runGit(args, { cwd, input, timeoutMs = 120000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      ...(cwd ? { cwd } : {}),
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+      stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      reject(Error(`git ${args[0]} 超时`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout.trim());
+      else reject(Error((stderr || stdout || `git ${args[0]} 退出码 ${code}`).trim().slice(0, 400)));
+    });
+    if (input !== undefined) child.stdin.end(input);
+  });
+}
+
+const syncedGitHosts = new Map();
+const repoLocks = new Map();
+
+function withRepoLock(key, fn) {
+  const prev = repoLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  repoLocks.set(key, next);
+  return next.finally(() => { if (repoLocks.get(key) === next) repoLocks.delete(key); });
+}
+
+async function ensureRemoteGitCredential(config, remoteUrl) {
+  if (!remoteUrl || !/^https?:\/\//i.test(remoteUrl)) return;
+  let hostKey = remoteUrl;
+  try { hostKey = new URL(remoteUrl).origin; } catch { /* fallback */ }
+  const cached = syncedGitHosts.get(hostKey);
+  if (cached && cached > Date.now()) return;
+  const res = await post(config, 'git/credential', { remoteUrl });
+  if (res?.available && res.username && res.password) {
+    const helper = await runGit(['config', '--global', '--get', 'credential.helper']).catch(() => '');
+    if (!helper) await runGit(['config', '--global', 'credential.helper', 'store']).catch(() => {});
+    const payload = `protocol=${res.protocol || 'https'}\nhost=${res.host}\n${res.path ? `path=${res.path}\n` : ''}username=${res.username}\npassword=${res.password}\n\n`;
+    await runGit(['credential', 'approve'], { input: payload, timeoutMs: 15000 }).catch(() => {});
+    syncedGitHosts.set(hostKey, Date.now() + 15 * 60_000);
+  }
+  if (res?.userName) {
+    const cur = await runGit(['config', '--global', '--get', 'user.name']).catch(() => '');
+    if (!cur) await runGit(['config', '--global', 'user.name', res.userName]).catch(() => {});
+  }
+  if (res?.userEmail) {
+    const cur = await runGit(['config', '--global', '--get', 'user.email']).catch(() => '');
+    if (!cur) await runGit(['config', '--global', 'user.email', res.userEmail]).catch(() => {});
+  }
+}
+
+async function prepareRemoteWorktree(remoteGit) {
+  const root = join(homedir(), '.dsh', 'daxe-patrol');
+  const repoKey = createHash('sha256').update(remoteGit.remoteUrl).digest('hex').slice(0, 12);
+  const repoDir = join(root, 'repos', repoKey);
+  const branchSlug = remoteGit.branch.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 80);
+  const worktreeDir = join(root, 'worktrees', `${repoKey}-${branchSlug}`);
+  mkdirSync(join(root, 'repos'), { recursive: true });
+  mkdirSync(join(root, 'worktrees'), { recursive: true });
+  await withRepoLock(repoKey, async () => {
+    if (!existsSync(join(repoDir, '.git'))) {
+      await runGit(['clone', '--no-tags', remoteGit.remoteUrl, repoDir], { timeoutMs: 600000 });
+    } else {
+      await runGit(['remote', 'set-url', 'origin', remoteGit.remoteUrl], { cwd: repoDir }).catch(() => {});
+      await runGit(['fetch', '--no-tags', 'origin'], { cwd: repoDir, timeoutMs: 300000 });
+    }
+    const hasBase = await runGit(['cat-file', '-e', `${remoteGit.base}^{commit}`], { cwd: repoDir }).then(() => true, () => false);
+    if (!hasBase) {
+      await runGit(['fetch', '--no-tags', 'origin', remoteGit.base], { cwd: repoDir, timeoutMs: 300000 }).catch(() => {});
+    }
+    if (!existsSync(worktreeDir)) {
+      await runGit(['worktree', 'prune'], { cwd: repoDir }).catch(() => {});
+      const ref = (await runGit(['cat-file', '-e', `${remoteGit.base}^{commit}`], { cwd: repoDir }).then(() => true, () => false))
+        ? remoteGit.base : 'origin/dev';
+      await runGit(['worktree', 'add', '-B', remoteGit.branch, worktreeDir, ref], { cwd: repoDir, timeoutMs: 120000 });
+    } else {
+      await runGit(['checkout', '-B', remoteGit.branch], { cwd: worktreeDir }).catch(() => {});
+    }
+  });
+  return worktreeDir;
+}
+
+async function pushRemoteWorktree(worktreeDir, remoteGit) {
+  if (!worktreeDir || !remoteGit?.branch) return;
+  const head = await runGit(['rev-parse', 'HEAD'], { cwd: worktreeDir }).catch(() => '');
+  if (!head || head === remoteGit.base) return;
+  await runGit(['push', '-u', 'origin', `HEAD:refs/heads/${remoteGit.branch}`, '--force'], { cwd: worktreeDir, timeoutMs: 180000 });
+}
+
 export async function runTurn(ctx, message, bind, decisions) {
   const controller = ctx.sessionController;
   let sessionId = message.nativeId || message.sessionId;
@@ -301,7 +403,10 @@ export async function runTurn(ctx, message, bind, decisions) {
   const modelSelection = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
   const effortSelection = typeof message.effort === 'string' && message.effort.trim() ? message.effort.trim() : undefined;
   if (createsSession) {
-    const createOpts = modelSelection ? { model: modelSelection, ...(effortSelection ? { effort: effortSelection } : {}) } : {};
+    const createOpts = {
+      ...(message.cwd ? { cwd: message.cwd } : {}),
+      ...(modelSelection ? { model: modelSelection, ...(effortSelection ? { effort: effortSelection } : {}) } : {}),
+    };
     const created = await controller.create(createOpts);
     sessionId = created.sessionId;
     if (!sessionId) throw Error('DSH 未返回新会话 ID');
@@ -335,7 +440,21 @@ export async function runTurn(ctx, message, bind, decisions) {
       ...(effortSelection ? { effort: effortSelection } : {}),
       content: [{ type: 'text', text: message.prompt }, ...(message.images ?? [])] }, timeout());
     if (!accepted?.accepted) throw Error('DSH 未接收消息');
-    const result = await controller.wait({ sessionId, afterSeq: state.cursor, timeoutMs: 180000 }, AbortSignal.timeout(195000));
+    const deadline = Date.now() + (Number(message.timeoutMs) || 90 * 60_000);
+    let cursor = state.cursor;
+    let result;
+    while (true) {
+      const remaining = Math.max(10000, Math.min(180000, deadline - Date.now()));
+      result = await controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining }, AbortSignal.timeout(remaining + 15000));
+      if (result.reason === 'idle' || result.reason === 'input-required') break;
+      if (result.reason === 'timeout' && Date.now() < deadline) {
+        const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
+        if (latest && !latest.running) { result = { reason: 'idle' }; break; }
+        if (typeof latest?.cursor === 'number') cursor = latest.cursor;
+        continue;
+      }
+      break;
+    }
     if (result.reason === 'input-required') {
       const question = result.state?.pendingInput?.includes('question');
       throw Error(question ? '远程 DSH 有需要你决定的问题，请打开对应会话处理。' : '远程 DSH 等待确认，请打开对应会话处理。');
@@ -362,8 +481,10 @@ export async function runTurn(ctx, message, bind, decisions) {
 
 export function apply(ctx) {
   const decisions = registerTurnDecisions(ctx);
-  let stopped = false, polling = false, syncing = false, active = false, lastSync = 0;
-  let identity, pending, lastError, proxy, reportedModelsKey = '';
+  let stopped = false, polling = false, syncing = false, lastSync = 0;
+  let identity, lastError, proxy, reportedModelsKey = '';
+  const activeSessions = new Map();
+  const pendingReplies = new Map();
   const synced = new Map();
   const relayed = new Set();
   function warn(error) {
@@ -403,22 +524,51 @@ export function apply(ctx) {
       } catch (error) { warn(error); }
     }
   }
-  async function execute(config, message, task) {
-    const renew = task && setInterval(() => void post(config, 'heartbeat', { runId: task.runId }).catch(warn), 20000);
+  async function sendReceipt(config, key, path, body) {
     try {
-      const result = await runTurn(ctx, message, task ? undefined : async nativeId => {
+      const receipt = await post(config, path, body);
+      if (receipt.ok === false) throw Error('远端回执未被接受');
+      pendingReplies.delete(key);
+    } catch (error) {
+      pendingReplies.set(key, [path, body]);
+      warn(error);
+    }
+  }
+  async function execute(config, message, task) {
+    const sessionKey = task ? `task:${task.runId}` : message.sessionId;
+    const receiptKey = task ? `task:${task.runId}` : `msg:${message.id}`;
+    const renew = setInterval(() => {
+      if (task) void post(config, 'heartbeat', { runId: task.runId }).catch(warn);
+      else if (message.id) void post(config, 'chat/heartbeat', { id: message.id }).catch(warn);
+    }, 20000);
+    let remoteWorktreeDir;
+    try {
+      let preparedMessage = message;
+      if (message.remoteGit?.remoteUrl) {
+        await ensureRemoteGitCredential(config, message.remoteGit.remoteUrl).catch(warn);
+        remoteWorktreeDir = await prepareRemoteWorktree(message.remoteGit);
+        preparedMessage = { ...message, cwd: remoteWorktreeDir };
+      }
+      const result = await runTurn(ctx, preparedMessage, task ? undefined : async nativeId => {
         const bound = await post(config, 'chat/bind', { id: message.id, nativeId });
         if (!bound.ok) throw Error('无法绑定远程原会话');
       }, config.autoDecisions === false ? undefined : decisions);
-      pending = task ? ['report', { runId: task.runId, outcome: 'succeeded', summary: result.reply.slice(0, 6000) }]
+      if (remoteWorktreeDir && message.remoteGit) {
+        await pushRemoteWorktree(remoteWorktreeDir, message.remoteGit);
+      }
+      const [path, body] = task
+        ? ['report', { runId: task.runId, outcome: 'succeeded', summary: result.reply.slice(0, 6000) }]
         : ['chat/reply', { id: message.id, sessionId: message.sessionId, ...result }];
+      await sendReceipt(config, receiptKey, path, body);
     } catch (error) {
       const detail = clean(String(error.message || 'DSH 执行失败')).slice(0, 1000);
-      pending = task ? ['report', { runId: task.runId, outcome: 'failed', summary: detail }]
+      const [path, body] = task
+        ? ['report', { runId: task.runId, outcome: 'failed', summary: detail }]
         : ['chat/reply', { id: message.id, sessionId: message.sessionId, error: detail }];
+      await sendReceipt(config, receiptKey, path, body);
     } finally {
-      if (renew) clearInterval(renew);
-      active = false;
+      clearInterval(renew);
+      activeSessions.delete(sessionKey);
     }
   }
   async function tick() {
@@ -427,7 +577,7 @@ export function apply(ctx) {
     try {
       const next = readConfig();
       if (JSON.stringify(identity) !== JSON.stringify(next)) {
-        if (active) return;
+        if (activeSessions.size > 0) return;
         proxy?.close();
         // Bind before the first network round trip so the MCP client can
         // initialize at plugin startup. Hold requests until identity is verified.
@@ -450,16 +600,14 @@ export function apply(ctx) {
         }
         if (stopped) return;
         if (identity && (identity.agentId !== next.agentId || identity.origin !== next.origin ||
-            identity.channel !== next.channel)) pending = undefined;
+            identity.channel !== next.channel)) pendingReplies.clear();
         identity = next;
         synced.clear();
         relayed.clear();
       }
       const config = identity;
-      if (pending) {
-        const receipt = await post(config, ...pending);
-        if (receipt.ok === false) throw Error('远端回执未被接受');
-        pending = undefined;
+      for (const [key, [path, body]] of [...pendingReplies.entries()]) {
+        await sendReceipt(config, key, path, body);
       }
       let pollExtras = {};
       if (Date.now() - lastSync > 15000) {
@@ -470,13 +618,27 @@ export function apply(ctx) {
           reportedModelsKey = nextKey;
         }
       }
-      const poll = await post(config, 'chat/poll', { bridgeVersion: 2, busy: active, acceptsImages: true, ...pollExtras });
-      if (stopped || active) return;
-      if (poll.message) {
-        active = true;
-        void execute(config, poll.message);
+      const maxConcurrency = Math.max(1, Math.min(16, Number(config.maxConcurrency) || 15));
+      const slots = Math.max(0, maxConcurrency - activeSessions.size);
+      const poll = await post(config, 'chat/poll', {
+        bridgeVersion: 2,
+        busy: slots === 0,
+        maxMessages: Math.max(1, slots),
+        activeSessionIds: [...activeSessions.keys()],
+        acceptsImages: true,
+        ...pollExtras,
+      });
+      if (stopped) return;
+      const incoming = Array.isArray(poll.messages) ? poll.messages : poll.message ? [poll.message] : [];
+      if (incoming.length) {
+        for (const msg of incoming) {
+          if (activeSessions.has(msg.sessionId)) continue;
+          activeSessions.set(msg.sessionId, msg.id);
+          void execute(config, msg);
+        }
         return;
       }
+      if (activeSessions.size > 0) return;
       if (!syncing && Date.now() - lastSync > 15000) {
         syncing = true;
         lastSync = Date.now();
@@ -484,7 +646,8 @@ export function apply(ctx) {
       }
       const { task } = await post(config, 'claim', {});
       if (task?.runId && !stopped) {
-        active = true;
+        const taskKey = `task:${task.runId}`;
+        activeSessions.set(taskKey, task.runId);
         void execute(config, { prompt: task.issue.promptText || task.issue.goal }, task);
       }
     } catch (error) { warn(error); }

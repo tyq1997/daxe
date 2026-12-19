@@ -319,6 +319,44 @@ async function fetchDevOnce(repo: string) {
   return commit(repo, 'refs/remotes/origin/dev');
 }
 
+export async function remoteOriginUrl(repo: string): Promise<string | undefined> {
+  try {
+    const url = (await git(repo, 'remote', 'get-url', 'origin')).trim();
+    return /^https?:\/\/|^ssh:\/\/|^git@/i.test(url) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchRemoteDelivery(
+  repo: string,
+  directory: string,
+  branch: string,
+  base: string,
+): Promise<string | undefined> {
+  const safeBranch = branch.replace(/^refs\/heads\//, '').trim();
+  if (!safeBranch || !/^[\w./-]+$/.test(safeBranch)) return undefined;
+  const localRef = `refs/remotes/origin/${safeBranch}`;
+  try {
+    await retryTransport(() => git(repo, 'fetch', '--no-tags', 'origin', `+refs/heads/${safeBranch}:${localRef}`));
+  } catch {
+    return undefined;
+  }
+  const head = await commit(repo, localRef).catch(() => undefined);
+  if (!head || head === base) return undefined;
+  // 把远端交付分支同步到本机隔离 worktree，后续 deliverySha / importCommit / mergeDev 可无缝衔接。
+  if (isAbsolute(directory)) {
+    await git(directory, 'checkout', '--detach', head).catch(() => undefined);
+  }
+  return head;
+}
+
+export async function deleteRemoteBranch(repo: string, branch: string): Promise<void> {
+  const safeBranch = branch.replace(/^refs\/heads\//, '').trim();
+  if (!safeBranch || !/^patrol\/[\w.-]+$/.test(safeBranch)) return;
+  await git(repo, 'push', 'origin', `:refs/heads/${safeBranch}`).catch(() => undefined);
+}
+
 async function commonDirectory(cwd: string) {
   return realpath(resolve(cwd, await git(cwd, 'rev-parse', '--git-common-dir')));
 }

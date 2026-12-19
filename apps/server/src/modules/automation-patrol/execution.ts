@@ -19,6 +19,8 @@ type Agent = AgentRecord & { name: string };
 type Turn = {
   runner: Runner; issue: Issue; directory: string; prompt: string; mode: 'work' | 'review' | 'escalate' | 'resolve' | 'plan' | 'draft';
   session?: Session; imagePaths?: string[];
+  /** 可选：远端 external 智能体执行代码任务时的 Git 仓库与交付分支元数据。 */
+  remoteGit?: { remoteUrl: string; base: string; branch: string };
   paidOnQuota?: boolean;
   /** 免费线路仍在冷却时，直接使用已授权付费版；未授权则阻塞，不产生付费探测。 */
   freeLineAvailable?: boolean;
@@ -301,6 +303,8 @@ export class PatrolExecution {
       sessionId: session?.id, prompt: turn.prompt, model: runner.model, effort: runner.effort,
       permission: runner.permission, imagePaths: turn.imagePaths, signal: turn.signal,
       timeoutMs: patrolTurnLimit(),
+      waitForReply: true,
+      ...(turn.remoteGit ? { remoteGit: turn.remoteGit } : {}),
       onSession: (info) => {
         if (session && session.id !== info.id) throw new Error('智能体返回了不同的会话 ID');
         session = { id: info.id, agentId: agent.id, directory: info.cwd };
