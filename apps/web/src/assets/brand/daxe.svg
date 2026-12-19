@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">Daxe</title>
+  <desc id="desc">白色大写 D 中以两块黑色几何面表现立方体的顶面与右侧面。</desc>
+  <rect id="background" width="256" height="256" fill="#101010"/>
+  <path id="letter-d" fill="#F5F5F5" d="M48 52H134C178 52 209 81 209 122V134C209 175 178 204 134 204H48Z"/>
+  <g id="counter" fill="#101010"><polygon points="80,102 127,76 174,102 174,154 127,180 127,128" /><path d="M127 128L174 102" fill="none" stroke="#F5F5F5" stroke-width="6"/></g>
+</svg>

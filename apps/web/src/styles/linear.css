@@ -1,0 +1,300 @@
+.label-pill,
+.label-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.label-pill[role='button'] { cursor: pointer; }
+.label-pill.is-filter-active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+
+.label-pill__dot,
+.label-chip__dot,
+.label-popover__dot,
+.label-manager__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08) inset;
+}
+
+.label-pill__name,
+.label-chip__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.label-chip--edit {
+  cursor: pointer;
+  background: var(--panel);
+}
+
+.label-chip--edit:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+
+.label-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.label-filter:hover {
+  border-color: var(--accent);
+}
+
+.label-filter[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+/* ---------- 标签管理 / popover ---------- */
+.label-manager,
+.label-popover {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card, 12px);
+  box-shadow: var(--shadow-pop, 0 16px 40px rgba(23, 23, 28, 0.12));
+  padding: 10px;
+  min-width: 280px;
+  font-family: 'Inter', var(--font-sans, system-ui, sans-serif);
+}
+
+.label-popover__search {
+  width: 100%;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 9px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.label-popover__search:focus-visible,
+.label-manager__form input:focus-visible,
+.label-manager__edit input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.label-popover__list,
+.label-manager__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.label-popover__item,
+.label-manager__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.label-popover__item:hover,
+.label-manager__item:hover {
+  background: var(--hover);
+}
+
+.label-popover__empty {
+  padding: 18px 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  background: none;
+  padding-top: 88px;
+  opacity: 0.9;
+}
+
+.label-manager__form,
+.label-manager__edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.label-manager__form input[type='text'],
+.label-manager__edit input[type='text'] {
+  flex: 1;
+  min-width: 120px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.label-manager__form input[type='color'],
+.label-manager__edit input[type='color'] {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.label-manager__form button,
+.label-manager__edit button,
+.label-manager__delete,
+.label-manager__merge,
+.label-popover__save {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.label-manager__form button[type='submit'],
+.label-popover__save {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.label-manager__delete {
+  color: var(--danger);
+}
+
+.label-manager__name {
+  font-weight: 500;
+}
+
+.label-manager__count {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.label-manager__error {
+  margin: 0 0 6px;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.label-manager__edit-actions {
+  display: flex;
+  gap: 4px;
+}
+
+/* ---------- 成员头像 / 角色 ---------- */
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+}
+
+.member-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.member-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.member-name {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.member-email {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  margin-left: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.role-badge--owner {
+  color: #8a6d1d;
+  border-color: #e6c86e;
+  background: #fff8e1;
+}
+
+.role-badge--lead {
+  color: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent) 45%, white);
+  background: var(--accent-soft);
+}
+
+.role-badge--member {
+  color: var(--text);
+}
+
+.role-badge--viewer {
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .label-pill,
+  .label-chip {
+    max-width: 120px;
+  }
+}

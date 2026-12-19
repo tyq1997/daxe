@@ -1,0 +1,15 @@
+DROP INDEX IF EXISTS idx_notification_receipts_user;
+DROP TABLE IF EXISTS notification_receipts;
+DROP TABLE IF EXISTS notification_read_cursors;
+DROP INDEX IF EXISTS idx_inbox_items_user_unread_seq;
+DROP INDEX IF EXISTS idx_inbox_items_user_seq;
+DROP INDEX IF EXISTS idx_inbox_items_source;
+DROP INDEX IF EXISTS idx_inbox_items_seq;
+ALTER TABLE inbox_items DROP COLUMN payload;
+ALTER TABLE inbox_items DROP COLUMN actor_id;
+ALTER TABLE inbox_items DROP COLUMN actor_type;
+ALTER TABLE inbox_items DROP COLUMN target_id;
+ALTER TABLE inbox_items DROP COLUMN target_type;
+ALTER TABLE inbox_items DROP COLUMN project_id;
+ALTER TABLE inbox_items DROP COLUMN source_key;
+ALTER TABLE inbox_items DROP COLUMN seq;

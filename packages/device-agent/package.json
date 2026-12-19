@@ -1,0 +1,43 @@
+{
+  "name": "@daex/device-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/tunnel.js",
+  "types": "./dist/tunnel.d.ts",
+  "bin": {
+    "daex-device": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/tunnel.d.ts",
+      "import": "./dist/tunnel.js"
+    },
+    "./resources": {
+      "types": "./dist/resources.d.ts",
+      "import": "./dist/resources.js"
+    },
+    "./probe": {
+      "types": "./dist/probe.d.ts",
+      "import": "./dist/probe.js"
+    },
+    "./daemon": {
+      "types": "./dist/daemon.d.ts",
+      "import": "./dist/daemon.js"
+    },
+    "./executor": {
+      "types": "./dist/executor.d.ts",
+      "import": "./dist/executor.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build:cli": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.12",
+    "typescript": "^5.6.3",
+    "ws": "^8.18.0"
+  }
+}

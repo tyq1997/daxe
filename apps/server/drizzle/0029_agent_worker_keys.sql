@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS agent_worker_keys (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE
+);

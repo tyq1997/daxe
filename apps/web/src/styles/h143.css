@@ -1,0 +1,307 @@
+@import '../features/auth/auth.css';
+@import '../features/projects/list-tools.css';
+
+/* H143 设计系统（TAN-10094）：浅色主题 token + 侧栏/卡片/按钮/输入框。
+ * 参考 docs/ui-reference/h143；只覆盖视觉，不改业务逻辑。 */
+
+:root {
+  --h143-purple: #6c5ce7;
+  --h143-purple-dark: #5b4bd6;
+  --h143-purple-soft: #efecff;
+  --h143-bg: #f7f7fb;
+  --h143-surface: #ffffff;
+  --h143-text: #17171c;
+  --h143-muted: #8a8a99;
+  --h143-weak: #b4b4c0;
+  --h143-border: #ececf3;
+
+  --radius-card: 18px;
+  --radius-button: 11px;
+  --radius-input: 10px;
+  --shadow-card: 0 1px 2px rgba(23, 23, 28, 0.04), 0 8px 24px rgba(23, 23, 28, 0.05);
+  --shadow-pop: 0 12px 32px rgba(23, 23, 28, 0.12);
+}
+
+body {
+  background: var(--h143-bg);
+  color: var(--h143-text);
+  font-family:
+    'Inter', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
+}
+
+/* ---------- Sidebar ---------- */
+.sidebar {
+  width: 232px;
+  background: var(--h143-surface);
+  border-right: 1px solid var(--h143-border);
+  padding: 16px 12px;
+}
+
+.sidebar-head {
+  padding: 4px 4px 16px;
+}
+
+.team-switcher {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 8px;
+  background: transparent;
+  text-align: left;
+}
+
+.team-switcher:hover {
+  background: var(--h143-bg);
+}
+
+.team-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #7b6cf0, #5b4bd6);
+  color: #fff;
+  font-weight: 700;
+}
+
+.team-name {
+  color: var(--h143-text);
+  font-weight: 650;
+}
+
+.team-sub {
+  color: var(--h143-muted);
+  font-size: 11px;
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 10px;
+  color: #5f5f6d;
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.nav-item:hover {
+  background: var(--h143-bg);
+  color: var(--h143-text);
+}
+
+.nav-item.is-active,
+.nav-item[aria-current='page'] {
+  background: var(--h143-purple-soft);
+  color: var(--h143-purple);
+  font-weight: 600;
+}
+
+.nav-count {
+  margin-left: auto;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--h143-purple-soft);
+  color: var(--h143-purple);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar-section-label {
+  margin: 18px 10px 6px;
+  color: var(--h143-weak);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.sidebar-foot {
+  margin-top: auto;
+  border-top: 1px solid var(--h143-border);
+  padding-top: 10px;
+}
+
+/* ---------- Topbar ---------- */
+.topbar {
+  height: 64px;
+  background: var(--h143-surface);
+  border-bottom: 1px solid var(--h143-border);
+  padding: 0 20px;
+}
+
+.search-box {
+  background: var(--h143-surface);
+  border: 1px solid var(--h143-border);
+  border-radius: var(--radius-input);
+  height: 36px;
+}
+
+.search-box:focus-within {
+  border-color: var(--h143-purple);
+  box-shadow: 0 0 0 3px rgba(108, 92, 231, 0.14);
+}
+
+.icon-btn {
+  border-radius: var(--radius-input);
+  color: #5f5f6d;
+}
+
+.icon-btn:hover {
+  background: var(--h143-bg);
+  color: var(--h143-text);
+}
+
+.create-btn {
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-button);
+  background: var(--h143-purple);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 6px 16px rgba(108, 92, 231, 0.28);
+}
+
+.create-btn:hover {
+  background: var(--h143-purple-dark);
+}
+
+/* ---------- Cards ---------- */
+.h143-card,
+.card,
+.panel,
+.issue-card,
+.project-card {
+  background: var(--h143-surface);
+  border: 1px solid var(--h143-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+
+.h143-card {
+  padding: 20px;
+}
+
+.h143-card__title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--h143-text);
+}
+
+.h143-card__meta {
+  margin: 0;
+  color: var(--h143-muted);
+  font-size: 12px;
+}
+
+/* ---------- Buttons ---------- */
+.h143-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-button);
+  border: 1px solid var(--h143-border);
+  background: var(--h143-surface);
+  color: var(--h143-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.h143-btn:hover {
+  background: var(--h143-bg);
+}
+
+.h143-btn--primary {
+  background: var(--h143-purple);
+  border-color: var(--h143-purple);
+  color: #fff;
+  box-shadow: 0 6px 16px rgba(108, 92, 231, 0.28);
+}
+
+.h143-btn--primary:hover {
+  background: var(--h143-purple-dark);
+}
+
+.h143-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--h143-purple);
+}
+
+.h143-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+/* ---------- Inputs ---------- */
+.h143-input,
+.h143-field input,
+.h143-field select,
+.h143-field textarea,
+.auth-page input,
+.wizard-field input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--h143-border);
+  border-radius: var(--radius-input);
+  background: var(--h143-surface);
+  color: var(--h143-text);
+  font-size: 13px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.h143-input::placeholder,
+.auth-page input::placeholder,
+.wizard-field input::placeholder {
+  color: var(--h143-weak);
+}
+
+.h143-input:focus,
+.h143-field input:focus,
+.h143-field select:focus,
+.h143-field textarea:focus,
+.auth-page input:focus,
+.wizard-field input:focus {
+  border-color: var(--h143-purple);
+  box-shadow: 0 0 0 3px rgba(108, 92, 231, 0.14);
+}
+
+.h143-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--h143-muted);
+  font-size: 12px;
+}
+
+/* 内容区留白与卡片栅格 */
+.h143-content {
+  padding: 24px;
+  max-width: 1280px;
+}
+
+.h143-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+}

@@ -1,0 +1,552 @@
+import { lstat, open, readFile, readdir } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
+import { StringDecoder } from 'node:string_decoder';
+import type { NativeChatMessage, NativeChatSnapshot, NativeChatSummary } from './codex-chat.ts';
+
+const DSH_ID = /^(?:session-[a-z0-9_-]{8,150}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+const PEEK_BYTES = 32 * 1024;
+const MAX_BYTES = 32 * 1024 * 1024;
+// DSH keeps older generations alongside the current log after migration.
+const LOG_NAMES = ['session.v4.jsonl', 'session.v3.jsonl', 'session.v2.jsonl', 'session.v1.jsonl', 'session.jsonl']
+  .flatMap((name) => [`${name}.zstd`, name]);
+const LIST_EVENTS = new Set(['session/title']);
+const DIALOGUE_EVENTS = new Set(['user/message', 'assistant/message']);
+const MESSAGE_EVENTS = new Set([...LIST_EVENTS, ...DIALOGUE_EVENTS, 'turn/start', 'step/start', 'turn/end']);
+const INJECTED_CONTEXT_SOURCES = new Set([
+  'runtime-context', 'time-context', 'agent-instructions', 'skill-catalog',
+  'tool-jobs', 'ptc-mode', 'model-selection', 'compact-checkpoint',
+]);
+// Daxe appends project guidance to the prompt, so DSH may derive a session
+// title from it. DSH can also cut the title off inside the opening tag.
+const MEMORY_TITLE_TAIL = /\s*<project-memory\b[\s\S]*$/i;
+const PARTIAL_MEMORY_TAG_TAIL = /\s*<proj[\w-]*$/i;
+
+function cleanSessionTitle(title: string): string {
+  return title.replace(MEMORY_TITLE_TAIL, '').replace(PARTIAL_MEMORY_TAG_TAIL, '').trim();
+}
+
+type Row = Record<string, unknown>;
+type SessionHeader = Row & { cwd: string };
+type SessionFile = { id: string; path: string; size: number; mtimeMs: number; revision: string };
+type CachedLog = { revision: string; header: SessionHeader; summary?: NativeChatSummary };
+type SessionProjection = {
+  fields: Pick<NativeChatSummary, 'updatedAt'> & Partial<Pick<NativeChatSummary, 'title'>>;
+  blank: boolean;
+};
+type SidebarWorkspace = { id: string; label: string; authorizedPath: boolean; members: Set<string> };
+type SidebarState = { archived: Set<string>; pinned: Set<string>; workspaces: SidebarWorkspace[]; current?: string };
+type SessionListEntry = { summary: NativeChatSummary; createdAt: number; section: number; subagentParent?: string };
+const logCache = new Map<string, CachedLog>();
+
+function record(value: unknown): Row {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
+}
+
+/** End of a standard Zstandard frame, or null for an incomplete/invalid tail. */
+function frameEnd(data: Buffer, start: number): number | null {
+  if (start + 5 > data.length || data.readUInt32LE(start) !== 0xfd2fb528) return null;
+  const descriptor = data[start + 4]!;
+  if (descriptor & 8) return null;
+  const singleSegment = Boolean(descriptor & 32);
+  const sizeBytes = [(singleSegment ? 1 : 0), 2, 4, 8][descriptor >> 6]!;
+  const dictionaryBytes = [0, 1, 2, 4][descriptor & 3]!;
+  let offset = start + 5 + (singleSegment ? 0 : 1) + sizeBytes + dictionaryBytes;
+  while (offset + 3 <= data.length) {
+    const block = data.readUIntLE(offset, 3);
+    const type = (block >> 1) & 3;
+    if (type === 3) return null;
+    offset += 3 + (type === 1 ? 1 : block >> 3);
+    if (block & 1) {
+      if (descriptor & 4) offset += 4;
+      return offset <= data.length ? offset : null;
+    }
+  }
+  return null;
+}
+
+function* rows(data: Buffer, compressed: boolean): Generator<Row> {
+  let budget = MAX_BYTES * 2;
+  function* parse(text: string) {
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try { yield record(JSON.parse(line)); } catch { /* A partial JSON line may be in flight. */ }
+    }
+  }
+  if (!compressed) { yield* parse(data.toString('utf8')); return; }
+  let start = 0;
+  let end: number | null;
+  while (budget > 0 && (end = frameEnd(data, start)) !== null) {
+    const frame = zstdDecompressSync(data.subarray(start, end), { maxOutputLength: budget });
+    budget -= frame.byteLength;
+    yield* parse(frame.toString('utf8'));
+    start = end;
+  }
+}
+
+async function readUpTo(file: SessionFile, length: number): Promise<Buffer> {
+  const fd = await open(file.path, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(length, file.size));
+    const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally { await fd.close(); }
+}
+
+// Large permission snapshots and tool output can exceed 64 MiB and contain no dialogue.
+// Identify the top-level event before buffering its body. A frame may contain several JSON lines.
+async function* largeFrameMessages(
+  frame: Buffer,
+  types: ReadonlySet<string> = DIALOGUE_EVENTS,
+): AsyncGenerator<Row> {
+  const decoder = new StringDecoder('utf8');
+  const input = createZstdDecompress();
+  const prefix = /^\s*\{\s*(?:"(?:time|seq|v|id|timestamp)"\s*:\s*(?:[\d.-]+|"[^"\\]*")\s*,\s*)*"type"\s*:\s*"([\w/-]+)"/;
+  let fragments: string[] = [], skip = false;
+  function append(piece: string) {
+    if (skip) return;
+    fragments.push(piece);
+    if (fragments.length === 1 || (fragments.length === 2 && fragments[0]!.length < 512)) {
+      const type = prefix.exec(fragments.map(s => s.slice(0,512)).join('').slice(0,512))?.[1];
+      if (type && !types.has(type)) { skip = true; fragments = []; }
+    }
+  }
+  function finish(): Row | undefined {
+    const line = skip ? '' : fragments.join('').trim();
+    fragments = []; skip = false;
+    return line ? record(JSON.parse(line)) : undefined;
+  }
+  input.end(frame);
+  for await (const chunk of input) {
+    const lines = decoder.write(chunk as Buffer).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      append(lines[i]!);
+      if (i < lines.length - 1) { const row = finish(); if (row) yield row; }
+    }
+  }
+  append(decoder.end());
+  const last = finish();
+  if (last) yield last;
+}
+
+/** Offline imports read the complete dialogue. DSH does not put a newline between frames. */
+export async function* readDshCompressedHistory(path: string): AsyncGenerator<Row> {
+  yield* compressedHistory(path);
+}
+
+async function* compressedHistory(path: string, types?: ReadonlySet<string>, size?: number): AsyncGenerator<Row> {
+  let tail: Buffer = Buffer.alloc(0);
+  if (size === 0) return;
+  for await (const chunk of createReadStream(path, { highWaterMark: 256 * 1024, end: size === undefined ? undefined : size - 1 })) {
+    const buffer = tail.length ? Buffer.concat([tail, chunk]) : chunk as Buffer;
+    let start = 0;
+    let end: number | null;
+    while (start < buffer.length && (end = frameEnd(buffer, start)) !== null) {
+      const frame = buffer.subarray(start, end);
+      if (frame.length >= 256 * 1024) yield* largeFrameMessages(frame, types);
+      else {
+        let decoded: Buffer | undefined;
+        try { decoded = zstdDecompressSync(frame, { maxOutputLength: MAX_BYTES }); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+          yield* largeFrameMessages(frame, types);
+        }
+        if (decoded) for (const line of decoded.toString('utf8').split('\n')) {
+          if (!line.trim()) continue;
+          const row = record(JSON.parse(line));
+          if (!types || types.has(String(row['type']))) yield row;
+        }
+      }
+      start = end;
+    }
+    tail = buffer.subarray(start);
+    if (tail.length > MAX_BYTES) throw new Error('DSH 会话包含无效或过大的压缩帧');
+  }
+  if (size === undefined && tail.length) throw new Error('DSH 会话末尾的压缩帧尚未写完');
+}
+
+async function* historyRows(file: SessionFile, types: ReadonlySet<string>): AsyncGenerator<Row> {
+  if (file.path.endsWith('.zstd')) {
+    yield* compressedHistory(file.path, types, file.size);
+    return;
+  }
+  if (!file.size) return;
+  const input = createReadStream(file.path, { end: file.size - 1 });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const row = record(JSON.parse(line));
+        if (types.has(String(row['type']))) yield row;
+      } catch { /* A partial JSON line may be in flight. */ }
+    }
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
+function eventTime(value: unknown): number | undefined {
+  const time = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(new Date(time).getTime()) ? time : undefined;
+}
+
+async function projectedSummary(
+  root: string,
+  file: SessionFile,
+  header: SessionHeader,
+): Promise<SessionProjection | null> {
+  const path = join(root, file.id + '.json');
+  try {
+    const projection = await lstat(path);
+    // DSH checkpoints projections separately. A later append to the log does
+    // not invalidate the desktop's projection for the same session identity.
+    if (!projection.isFile()) return null;
+    const document = record(JSON.parse(await readFile(path, 'utf8')));
+    // session-projection-cache/spec.ts admits domain versions 3–6 alongside 7.
+    const domainVersion = document['version'];
+    if (typeof domainVersion !== 'number' || ![3, 4, 5, 6, 7].includes(domainVersion)) return null;
+    const session = record(document['record']);
+    const identity = record(session['identity']);
+    const createdAt = eventTime(header['createdAt']);
+    if (createdAt === undefined || identity['createdAt'] !== createdAt || identity['cwd'] !== header.cwd ||
+        (identity['isSeeded'] ?? false) !== (header['isSeeded'] ?? false)) return null;
+    const projections = record(session['rows']);
+    // The storage domain validates row envelopes before the registered units
+    // validate their own values. A malformed envelope invalidates the document.
+    if (!Object.values(projections).every(value => {
+      const row = record(value);
+      const ver = row['ver'], seq = row['seq'];
+      return typeof ver === 'number' && Number.isSafeInteger(ver) && ver >= 0 &&
+        typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= -1 && Object.hasOwn(row, 'val');
+    })) return null;
+    const titleRow = record(projections['title']);
+    const title = titleRow['val'];
+    // dsh-session-title's version-1 state is a nonempty string or null.
+    const compatibleTitle = titleRow['ver'] === 1 && (title === null || (typeof title === 'string' && title.length > 0))
+      ? cleanSessionTitle(title ?? '').slice(0, 160) || '未命名' : undefined;
+    const generation = identity['formatVersion'];
+    const current = header['version'] ?? 0;
+    if (generation !== current) {
+      // The desktop accepts only the compatible title from a predecessor;
+      // its activity watermark belongs to the old log generation.
+      const predecessor = generation === undefined || (typeof generation === 'number' &&
+        Number.isInteger(generation) && generation >= 0 && typeof current === 'number' && generation < current);
+      if (!predecessor || !compatibleTitle) return null;
+      return { fields: { title: compatibleTitle, updatedAt: new Date(createdAt).toISOString() }, blank: false };
+    }
+    const metadataRow = record(projections['sessionListMetadata']);
+    const metadata = record(metadataRow['val']);
+    const lastPromptAt = metadata['lastPromptAt'];
+    // sessionListMetadata is one validated unit: a bad field discards both
+    // blankness and activity, without invalidating a compatible title unit.
+    const validMetadata = metadataRow['ver'] === 1 && typeof metadata['blank'] === 'boolean' &&
+      (lastPromptAt === null || (typeof lastPromptAt === 'number' && eventTime(lastPromptAt) !== undefined));
+    const activity = validMetadata && typeof lastPromptAt === 'number' ? lastPromptAt : createdAt;
+    const blank = validMetadata && metadata['blank'] === true;
+    const displayTitle = blank ? '新会话' : compatibleTitle;
+    return {
+      fields: {
+        ...(displayTitle ? { title: displayTitle } : {}),
+        updatedAt: new Date(Math.max(createdAt, activity)).toISOString(),
+      },
+      blank,
+    };
+  } catch { return null; }
+}
+
+async function transcript(file: SessionFile, header: SessionHeader, includeMessages: boolean): Promise<NativeChatSnapshot> {
+  const createdAt = eventTime(header['createdAt']) ?? file.mtimeMs;
+  const messages: NativeChatMessage[] = [];
+  let messageIndex = 0;
+  let title = '';
+  let interrupted = false;
+  let turnOpen = false;
+  for await (const row of historyRows(file, includeMessages ? MESSAGE_EVENTS : LIST_EVENTS)) {
+    const payload = record(row['data']);
+    if (row['type'] === 'session/title' && typeof payload['title'] === 'string') title = cleanSessionTitle(payload['title']);
+    if (!includeMessages) continue;
+    if (row['type'] === 'turn/start' || row['type'] === 'step/start') {
+      turnOpen = true;
+      interrupted = false;
+      continue;
+    }
+    if (row['type'] === 'turn/end') {
+      turnOpen = false;
+      const reason = record(payload['reason']);
+      const kind = typeof reason['kind'] === 'string' ? reason['kind'].toLowerCase() : '';
+      interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled', 'error', 'timeout'].includes(kind);
+      continue;
+    }
+    const role = row['type'] === 'user/message' ? 'user' : row['type'] === 'assistant/message' ? 'assistant' : null;
+    if (!role) continue;
+    const source = record(payload['source'])['kind'];
+    // DSH records model-facing context as user-role events with separate source metadata.
+    if (role === 'user' && typeof source === 'string' && INJECTED_CONTEXT_SOURCES.has(source)) continue;
+    turnOpen = true;
+    interrupted = false;
+    const message = role === 'user' ? payload : record(payload['message']);
+    const content = Array.isArray(message['content'])
+      ? message['content'].flatMap((item) => {
+          const part = record(item);
+          return part['type'] === 'text' && typeof part['text'] === 'string' ? [part['text']] : [];
+        }).join('\n')
+      : typeof message['content'] === 'string' ? message['content'] : '';
+    if (!content) continue;
+    messages.push({ id: String(row['seq'] ?? messageIndex), role, content, status: 'done',
+      createdAt: new Date(eventTime(row['time']) ?? createdAt).toISOString() });
+    messageIndex += 1;
+    if (messages.length > 200) messages.shift();
+  }
+  const finalInterrupted = interrupted || turnOpen;
+  return {
+    session: { id: file.id, title: cleanSessionTitle(title).slice(0, 160) || '未命名',
+      cwd: header.cwd, updatedAt: new Date(createdAt).toISOString() },
+    messages,
+    busy: false,
+    ...(finalInterrupted ? { interrupted: true } : {}),
+  };
+}
+
+/** Read-only DSH persistence snapshots. The DSH host keeps exclusive ownership of all writes. */
+const DSH_TRANSCRIPT_CACHE_MAX = 80;
+const DSH_PAGE_SIZE = 40;
+const transcriptCache = new Map<string, NativeChatSnapshot>();
+
+function getCachedTranscript(key: string): NativeChatSnapshot | undefined {
+  const hit = transcriptCache.get(key);
+  if (!hit) return undefined;
+  transcriptCache.delete(key);
+  transcriptCache.set(key, hit);
+  return hit;
+}
+
+function setCachedTranscript(key: string, value: NativeChatSnapshot): void {
+  if (transcriptCache.size >= DSH_TRANSCRIPT_CACHE_MAX) {
+    const oldest = transcriptCache.keys().next().value;
+    if (oldest) transcriptCache.delete(oldest);
+  }
+  transcriptCache.set(key, value);
+}
+
+function sliceSnapshot(snapshot: NativeChatSnapshot, cursor?: string): NativeChatSnapshot {
+  const total = snapshot.messages.length;
+  if (total <= DSH_PAGE_SIZE && !cursor) return snapshot;
+  const parsedEnd = cursor && /^\d+$/.test(cursor) ? Number(cursor) : total;
+  const end = Math.max(0, Math.min(total, parsedEnd));
+  const start = Math.max(0, end - DSH_PAGE_SIZE);
+  return {
+    ...snapshot,
+    messages: snapshot.messages.slice(start, end),
+    ...(start > 0 ? { historyCursor: String(start) } : {}),
+  };
+}
+
+export class DshChatHistory {
+  private readonly root: string;
+  private readonly acceptCwd: (cwd: string) => boolean;
+  private readonly projections?: string;
+
+  constructor(root: string, acceptCwd: (cwd: string) => boolean, projections?: string) {
+    this.root = root;
+    this.acceptCwd = acceptCwd;
+    this.projections = projections;
+  }
+
+  private async files(onlyId?: string): Promise<SessionFile[]> {
+    if (onlyId && !DSH_ID.test(onlyId)) return [];
+    const folders = await readdir(this.root, { withFileTypes: true }).catch(() => []);
+    const results = await Promise.all(folders.filter((entry) => entry.isDirectory()).map(async (folder) => {
+      const workspace = join(this.root, folder.name);
+      const ids = onlyId ? [onlyId] : (await readdir(workspace, { withFileTypes: true }).catch(() => []))
+        .filter((entry) => entry.isDirectory() && DSH_ID.test(entry.name)).map((entry) => entry.name);
+      return Promise.all(ids.map(async (id) => {
+        const directory = join(workspace, id);
+        if (onlyId && !(await lstat(directory).catch(() => null))?.isDirectory()) return null;
+        const names = new Set(await readdir(directory).catch(() => []));
+        for (const name of LOG_NAMES) {
+          if (!names.has(name)) continue;
+          const path = join(workspace, id, name);
+          const file = await lstat(path).catch(() => null);
+          if (file?.isFile()) {
+            const { size, mtimeMs, ctimeMs, ino } = file;
+            return { id, path, size, mtimeMs, revision: `${ino}:${size}:${mtimeMs}:${ctimeMs}` };
+          }
+        }
+        return null;
+      }));
+    }));
+    return results.flat().filter((file): file is SessionFile => file !== null);
+  }
+
+  private async header(file: SessionFile): Promise<SessionHeader | null> {
+    const header = rows(await readUpTo(file, PEEK_BYTES), file.path.endsWith('.zstd')).next().value;
+    if (!header || header['type'] !== 'session' || header['id'] !== file.id ||
+        typeof header['cwd'] !== 'string' || !this.acceptCwd(header['cwd'])) return null;
+    // v0 and v1 physical headers encode lineage seeding by the presence of seedLength (even zero).
+    const legacySeed = header['version'] === 0 || header['version'] === 1;
+    const isSeeded = legacySeed ? header['seedLength'] !== undefined : header['isSeeded'];
+    return { ...header, isSeeded, cwd: header['cwd'] };
+  }
+
+  private async summary(file: SessionFile, sidebar?: SidebarState): Promise<SessionListEntry | null> {
+    let cached = logCache.get(file.path);
+    if (cached?.revision !== file.revision) {
+      const header = await this.header(file);
+      if (!header) return null;
+      cached = { revision: file.revision, header };
+      if (logCache.size >= 2048) logCache.delete(logCache.keys().next().value!);
+      logCache.set(file.path, cached);
+    } else if (!this.acceptCwd(cached.header.cwd)) {
+      return null;
+    }
+    if (sidebar && (cached.header['origin'] === 'subagent' || sidebar.archived.has(file.id))) return null;
+    // The desktop checkpoints projection files independently of the session log.
+    const createdAt = eventTime(cached.header['createdAt']) ?? file.mtimeMs;
+    const parent = cached.header['parentSession'];
+    const lineage = cached.header['origin'] === 'subagent' && typeof parent === 'string'
+      ? { subagentParent: parent } : {};
+    const projection = this.projections ? await projectedSummary(this.projections, file, cached.header) : null;
+    if (sidebar && projection?.blank && file.id !== sidebar.current) return null;
+    const fields = projection?.fields;
+    const section = projection?.blank ? 0 : sidebar?.pinned.has(file.id) ? 1 : 2;
+    if (fields?.title) {
+      return { summary: { id: file.id, cwd: cached.header.cwd, title: fields.title, updatedAt: fields.updatedAt },
+        section, createdAt, ...lineage };
+    }
+    cached.summary ??= (await transcript(file, cached.header, false)).session;
+    return { summary: { ...cached.summary, ...fields }, section, createdAt, ...lineage };
+  }
+
+  private async sidebarState(current?: string): Promise<SidebarState> {
+    const path = join(dirname(this.root), 'storages', 'workspace.json');
+    const ids = (value: unknown) => new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []);
+    let store: Row = {};
+    try {
+      store = record(JSON.parse(await readFile(path, 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('无法读取 DSH 工作区侧栏状态');
+    }
+    const global = record(store['global']);
+    const table = record(record(store['tables'])['workspaces']);
+    const workspaces: SidebarWorkspace[] = [];
+    for (const id of ids(global['workspaceIds'])) {
+      const row = record(table[id]);
+      if (typeof row['path'] !== 'string') continue;
+      const authorizedPath = this.acceptCwd(row['path']);
+      const title = typeof row['title'] === 'string' && row['title'].trim() || basename(row['path']);
+      workspaces.push({ id: 'workspace:' + id, label: authorizedPath ? title : '工作区',
+        authorizedPath, members: ids(row['sessionIds']) });
+    }
+    return { archived: ids(global['archivedSessionIds']), pinned: ids(global['pinnedSessionIds']), workspaces, current };
+  }
+
+  private async entries(sidebar?: SidebarState): Promise<SessionListEntry[]> {
+    const files = await this.files();
+    const counts = new Map<string, number>();
+    for (const { id } of files) counts.set(id, (counts.get(id) ?? 0) + 1);
+    const candidates = files.filter(({ id }) => counts.get(id) === 1);
+    const sessions: SessionListEntry[] = [];
+    for (let offset = 0; offset < candidates.length; offset += 8) {
+      const summaries = await Promise.all(candidates.slice(offset, offset + 8).map(async (file) => {
+        return this.summary(file, sidebar).catch(() => null);
+      }));
+      for (const session of summaries) if (session) sessions.push(session);
+    }
+    return sessions;
+  }
+
+  async sidebar(current?: string, requestedGroup?: string) {
+    const state = await this.sidebarState(current);
+    const sessions = await this.entries(state);
+    // dsh-client-ui-workspace/tree.ts derives groups from registered sessionIds.
+    // Filesystem buckets and shared working directories do not establish membership.
+    const ordered = sessions.sort((a, b) => a.section - b.section ||
+      b.summary.updatedAt.localeCompare(a.summary.updatedAt) || (a.summary.id < b.summary.id ? -1 : 1))
+      .map(({ summary }) => summary);
+    const registered = new Set<string>();
+    const groups: { id: string; label: string }[] = [];
+    const byGroup = new Map<string, NativeChatSummary[]>();
+    for (const workspace of state.workspaces) {
+      const members = ordered.filter(({ id }) => workspace.members.has(id));
+      if (!workspace.authorizedPath && !members.length) continue;
+      for (const { id } of members) registered.add(id);
+      groups.push({ id: workspace.id, label: workspace.label });
+      byGroup.set(workspace.id, members);
+    }
+    const ungrouped = ordered.filter(({ id }) => !registered.has(id));
+    if (ungrouped.length || !groups.length) {
+      groups.push({ id: 'ungrouped', label: '未分组' });
+      byGroup.set('ungrouped', ungrouped);
+    }
+    const currentGroup = current ? groups.find(group => byGroup.get(group.id)?.some(item => item.id === current)) : undefined;
+    const nonEmptyGroup = groups.find(group => (byGroup.get(group.id)?.length ?? 0) > 0);
+    const groupId = requestedGroup && byGroup.has(requestedGroup) ? requestedGroup : currentGroup?.id ?? nonEmptyGroup?.id ?? groups[0]!.id;
+    return { groups, groupId, items: byGroup.get(groupId)! };
+  }
+
+  async list(all = false, current?: string): Promise<NativeChatSummary[]> {
+    if (!all) {
+      const state = await this.sidebarState(current);
+      const sessions = await this.entries(state);
+      return sessions
+        .sort((a, b) => a.section - b.section ||
+          b.summary.updatedAt.localeCompare(a.summary.updatedAt) || (a.summary.id < b.summary.id ? -1 : 1))
+        .map(({ summary }) => summary);
+    }
+    const sessions = await this.entries();
+    sessions.sort((a, b) => b.summary.updatedAt.localeCompare(a.summary.updatedAt) ||
+      b.createdAt - a.createdAt || a.summary.id.localeCompare(b.summary.id));
+    return flattenSessionLineage(sessions);
+  }
+
+  async read(id: string, cursor?: string): Promise<NativeChatSnapshot | null> {
+    const files = await this.files(id);
+    if (files.length !== 1) return null;
+    const file = files[0]!;
+    const header = await this.header(file);
+    if (!header) return null;
+    const cacheKey = `${file.path}|${file.mtimeMs}`;
+    let snapshot = getCachedTranscript(cacheKey);
+    if (!snapshot) {
+      snapshot = await transcript(file, header, true);
+      setCachedTranscript(cacheKey, snapshot);
+    }
+    const projection = this.projections && await projectedSummary(this.projections, file, header);
+    const merged = projection ? { ...snapshot, session: { ...snapshot.session, ...projection.fields } } : snapshot;
+    return sliceSnapshot(merged, cursor);
+  }
+}
+
+// DSH session-controller's flattenLineage preserves the Host order among roots
+// and siblings. Only subagents nest; ordinary forks and visible orphans are roots.
+function flattenSessionLineage(sessions: SessionListEntry[]): NativeChatSummary[] {
+  const visible = new Set(sessions.map(({ summary }) => summary.id));
+  const children = new Map<string, SessionListEntry[]>();
+  const roots: SessionListEntry[] = [];
+  for (const entry of sessions) {
+    if (entry.subagentParent && visible.has(entry.subagentParent)) {
+      const siblings = children.get(entry.subagentParent);
+      if (siblings) siblings.push(entry);
+      else children.set(entry.subagentParent, [entry]);
+    } else {
+      roots.push(entry);
+    }
+  }
+  // After the rooted trees, visit any cycles in Host order. Emit every visible row once.
+  const stack = [...sessions].reverse().concat(roots.reverse());
+  const visited = new Set<string>();
+  const result: NativeChatSummary[] = [];
+  while (stack.length) {
+    const { summary } = stack.pop()!;
+    if (visited.has(summary.id)) continue;
+    visited.add(summary.id);
+    result.push(summary);
+    const kids = children.get(summary.id);
+    if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);
+  }
+  return result;
+}

@@ -1,0 +1,119 @@
+import { acpActivity, TURN_IDLE_MS } from './turn-progress.ts';
+import { ANTIGRAVITY_CLI_BIN } from '@daex/core';
+import type { AntigravityAdapterOptions } from './antigravity.ts';
+import type { NativeChatTurn } from './codex-chat.ts';
+import { acpSelect } from './acp-model-options.ts';
+import { planLaunch } from './codex.ts';
+import { resolveBinPath } from './gemini.ts';
+import { allowAcpToolOnce, approveNativeAcpMemory, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp } from './native-acp.ts';
+
+interface SessionState { sessionId?: string; configOptions?: unknown }
+
+export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { cwd: string }, turn: NativeChatTurn) {
+  const args = ['acp'];
+  if (options.sandbox) args.push('--sandbox');
+  if (options.skipPermissions) args.push('--dangerously-skip-permissions');
+  const plan = planLaunch(options.binary ?? ANTIGRAVITY_CLI_BIN, args, options.resolveCommand ?? resolveBinPath);
+  const env = { ...process.env, ...options.env };
+  const idleMs = turn.timeoutMs ?? TURN_IDLE_MS;
+  const activity = acpActivity(idleMs);
+  let watchdog: ReturnType<typeof setInterval> | undefined;
+  let sessionId = turn.sessionId;
+  let prompting = false;
+  let denied = false;
+  return withNativeAcp({ name: 'Antigravity', command: plan.command, args: plan.args, cwd: options.cwd, env,
+    onProcess: options.onProcess },
+    (channel) => ({
+      onServerRequest: message => {
+        if (message.method !== 'session/request_permission') throw new Error('Antigravity 请求了不支持的客户端操作');
+        const approved = approveNativeAcpMemory(message.params, prompting ? sessionId : undefined, turn.memory);
+        if (approved) return approved;
+        if (turn.permission === 'danger-full-access') {
+          const once = allowAcpToolOnce(message.params, prompting ? sessionId : undefined);
+          if (once) return once;
+        }
+        if (prompting && sessionId && message.params?.['sessionId'] === sessionId) {
+          denied = true;
+          setImmediate(() => channel.close(new Error('Antigravity 需要在原客户端确认此授权，请确认后重试。')));
+        }
+        return { outcome: { outcome: 'cancelled' } };
+      },
+      onNotification: message => {
+        if (!prompting || message.method !== 'session/update' || message.params?.['sessionId'] !== sessionId) return;
+        const update = message.params?.['update'] as {
+          sessionUpdate?: string;
+          toolCallId?: string;
+          title?: string;
+          status?: string;
+          content?: { type?: string; text?: string };
+        } | undefined;
+        const progress = activity.observe(update);
+        // 工具调用是真正的“在干活”证据；正文由 onDelta 续期，心跳不续期。
+        if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+          turn.onProgress?.({ kind: 'text' });
+          turn.onDelta(update.content.text);
+        } else if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+          turn.onProgress?.({ kind: 'status', detail: `thinking:${update.content.text}` });
+        } else if ((update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') && (update.title || update.toolCallId)) {
+          const state = update.status ? ` (${update.status})` : '';
+          turn.onProgress?.({ kind: 'tool', detail: `${update.title || update.toolCallId}${state}` });
+        } else if (progress === 'tool') {
+          turn.onProgress?.({ kind: 'tool', detail: 'tool_call' });
+        }
+      },
+    }), turn.signal, async (channel, init) => {
+      const capabilities = init.agentCapabilities;
+      const resume = capabilities?.sessionCapabilities?.resume !== undefined;
+      if (sessionId && !resume && !capabilities?.loadSession) throw new Error('Antigravity ACP 未提供原会话续接');
+      const opened = (await channel.request(sessionId ? (resume ? 'session/resume' : 'session/load') : 'session/new', {
+        cwd: options.cwd, mcpServers: nativeAcpMemoryServers(turn.memory, init), ...(sessionId ? { sessionId } : {}),
+      })).result as SessionState | undefined;
+      if (sessionId && opened?.sessionId && sessionId !== opened.sessionId) throw new Error('Antigravity 返回了其他会话');
+      sessionId ??= opened?.sessionId;
+      if (!sessionId || sessionId.length > 160) throw new Error('Antigravity 未返回可续接的会话');
+      options.onConversationId?.(sessionId);
+      turn.onSession({
+        id: sessionId,
+        title: turn.prompt.trim().split(/\r?\n/, 1)[0]?.slice(0, 160) || 'Antigravity 会话',
+        cwd: options.cwd,
+        updatedAt: new Date().toISOString(),
+      });
+      let config = opened?.configOptions;
+      for (const [category, desired] of [['model', options.model], ['thought_level', options.effort], ['mode', options.mode]] as const) {
+        if (!desired) continue;
+        const option = acpSelect(config, category);
+        // The CLI also falls back to default when the terminal sandbox does not offer Auto mode.
+        const value = category === 'mode' && desired === 'auto' && !option?.choices.some(choice => choice.id === desired)
+          ? 'default' : desired;
+        if (option?.current === value) continue;
+        if (!option?.choices.some(choice => choice.id === value)) throw new Error('Antigravity ACP 未提供所选' +
+          (category === 'model' ? '模型' : category === 'mode' ? '权限模式' : '推理档位'));
+        config = ((await channel.request('session/set_config_option', { sessionId, configId: option.id, value })).result as SessionState)?.configOptions;
+        if (acpSelect(config, category)?.current !== value) throw new Error('Antigravity ACP 未确认当前会话配置');
+      }
+      turn.signal.throwIfAborted();
+      prompting = true;
+      turn.onAccepted?.();
+      const minutes = Math.max(1, Math.round(idleMs / 60_000));
+      watchdog = setInterval(() => {
+        if (activity.stale()) {
+          channel.close(new Error(`Antigravity 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
+        }
+      }, 15_000);
+      watchdog.unref?.();
+      try {
+        const reply = (await channel.request('session/prompt', {
+          sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
+        }, idleMs)).result as { sessionId?: string; stopReason?: string } | undefined;
+        if (reply?.sessionId && reply.sessionId !== sessionId) throw new Error('Antigravity 返回了其他会话的结果');
+        if (denied) throw new Error('Antigravity 需要在原客户端确认此授权，请确认后重试。');
+        if (reply?.stopReason !== 'end_turn') {
+          throw new Error('Antigravity ACP 本轮未完成');
+        }
+      } finally {
+        clearInterval(watchdog);
+        watchdog = undefined;
+      }
+      return sessionId;
+    });
+}

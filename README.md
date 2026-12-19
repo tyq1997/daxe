@@ -27,10 +27,10 @@ Use Node.js 22.18+ and pnpm 10.34.9. Run these commands from the repository root
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev
+DAEX_ALLOW_NO_AUTH=1 pnpm dev
 ```
 
-打开 [本地工作台](http://127.0.0.1:5180)，服务端默认监听 5181。桌面集成需要相应的本机客户端和授权。请先用测试仓库核对智能体的工作目录和权限。
+Windows PowerShell 用户可先运行 `$env:DAEX_ALLOW_NO_AUTH = '1'`，再运行 `pnpm dev`。此选项仅用于本机开发，切勿将端口暴露到网络。打开 [本地工作台](http://127.0.0.1:5180)，服务端默认监听 5181。桌面集成需要相应的本机客户端和授权。请先用测试仓库核对智能体的工作目录和权限。
 
 The web app runs on port 5180 and the API on 5181. Keep the development server on loopback. Configure your own provider credentials and use a test repository to check permissions before running an agent.
 

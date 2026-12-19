@@ -1,0 +1,257 @@
+import type { ChatAttachment, ChatMessage } from './chatStore.ts';
+
+export function formatSessionAge(timestamp: string, now: number): string {
+  const elapsed = (now - Date.parse(timestamp)) / 1000;
+  if (!Number.isFinite(elapsed)) return '';
+  if (elapsed < 60) return '刚刚';
+  if (elapsed < 3600) return `${Math.floor(elapsed / 60)} 分钟前`;
+  if (elapsed < 86400) return `${Math.floor(elapsed / 3600)} 小时前`;
+  if (elapsed < 30 * 86400) return `${Math.floor(elapsed / 86400)} 天前`;
+  if (elapsed < 365 * 86400) return `${Math.floor(elapsed / (30 * 86400))} 个月前`;
+  return `${Math.floor(elapsed / (365 * 86400))} 年前`;
+}
+
+export function readChatDraft(key: string): string {
+  try { return sessionStorage.getItem(key) ?? ''; } catch { return ''; }
+}
+
+export function writeChatDraft(key: string, value: string): void {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch { /* 当前运行环境未提供本地会话存储。 */ }
+}
+
+export function readLocalPref(key: string): string {
+  try { return localStorage.getItem(key) ?? ''; } catch { return ''; }
+}
+
+export function writeLocalPref(key: string, value: string): void {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* 当前运行环境未提供持久化存储。 */ }
+}
+
+/**
+ * Daxe 会把派单指引/项目交接资料追加到发出去的提示词末尾，DSH 会把它一起落盘。
+ * 展示和「乐观消息 ↔ 已保存消息」对账时必须先剥掉，否则会重复一条用户消息和回复。
+ */
+export function visibleUserText(content: string): string {
+  const stripped = content.replace(/\n*<project-memory\b[\s\S]*?<\/project-memory>\s*$/i, '');
+  return stripped === content ? content : stripped.trim();
+}
+
+export interface NativeCachedHistory {
+  messages: ChatMessage[];
+  olderMessages: ChatMessage[];
+  cursor: string | null;
+  lastSavedId?: string;
+  updatedAt: string;
+  busy: boolean;
+  interrupted?: boolean;
+  queued: boolean;
+  desktopSync?: boolean;
+  stale: boolean;
+}
+
+export interface NativeActiveTurnRecord {
+  controller: AbortController;
+  user: ChatMessage;
+  answer: ChatMessage;
+  startedAt: number;
+}
+
+export interface NativeScopeBucket {
+  histories: Map<string, NativeCachedHistory>;
+  attachmentDrafts: Map<string, File[]>;
+  runningTurns: Map<string, NativeActiveTurnRecord>;
+  interruptedTurns: Map<string, string>;
+  unreadSessions: Set<string>;
+}
+
+export function nativeTurnSlot(sessionId: string | null, paneId?: string): string {
+  if (sessionId) return sessionId;
+  return paneId ? `__new__:${paneId}` : '__new__';
+}
+
+export function formatThinkingElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return `${minutes}分${String(rest).padStart(2, '0')}秒`;
+}
+
+/**
+ * 原生多窗格流式状态仓库：
+ * - 按 `(scopeKey, slot)` 隔离并发 SSE 增量、计时器起点、中断说明与未读标记；
+ * - 支持窗格级精准订阅，避免多窗格并发流式输出时互相触发重渲染或状态覆盖。
+ */
+export class NativeStateRegistry {
+  private buckets = new Map<string, NativeScopeBucket>();
+  private generation = 0;
+  private globalVersion = 0;
+  private slotVersions = new Map<string, number>();
+  private scopeListeners = new Set<() => void>();
+  private globalListeners = new Set<() => void>();
+  private slotListeners = new Map<string, Set<() => void>>();
+
+  private slotKey(scopeKey: string, slot: string): string {
+    return `${scopeKey}\0${slot}`;
+  }
+
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  getGlobalVersion(): number {
+    return this.globalVersion;
+  }
+
+  getSlotVersion(scopeKey: string, slot: string): number {
+    return this.slotVersions.get(this.slotKey(scopeKey, slot)) ?? 0;
+  }
+
+  bucket(scopeKey: string): NativeScopeBucket {
+    let entry = this.buckets.get(scopeKey);
+    if (!entry) {
+      entry = {
+        histories: new Map(),
+        attachmentDrafts: new Map(),
+        runningTurns: new Map(),
+        interruptedTurns: new Map(),
+        unreadSessions: new Set(),
+      };
+      this.buckets.set(scopeKey, entry);
+    }
+    return entry;
+  }
+
+  hasAnyRunning(): boolean {
+    for (const entry of this.buckets.values()) {
+      if (entry.runningTurns.size > 0) return true;
+    }
+    return false;
+  }
+
+  hasAnyUnread(): boolean {
+    for (const entry of this.buckets.values()) {
+      if (entry.unreadSessions.size > 0 || entry.interruptedTurns.size > 0) return true;
+    }
+    return false;
+  }
+
+  notifySlot(scopeKey: string, slot: string): void {
+    const key = this.slotKey(scopeKey, slot);
+    this.slotVersions.set(key, (this.slotVersions.get(key) ?? 0) + 1);
+    this.globalVersion += 1;
+    const listeners = this.slotListeners.get(key);
+    if (listeners) {
+      for (const listener of listeners) listener();
+    }
+    for (const listener of this.globalListeners) listener();
+  }
+
+  notifyGlobal(): void {
+    this.globalVersion += 1;
+    for (const listener of this.globalListeners) listener();
+  }
+
+  subscribeScope(listener: () => void): () => void {
+    this.scopeListeners.add(listener);
+    return () => { this.scopeListeners.delete(listener); };
+  }
+
+  subscribeGlobal(listener: () => void): () => void {
+    this.globalListeners.add(listener);
+    return () => { this.globalListeners.delete(listener); };
+  }
+
+  subscribeSlot(scopeKey: string, slot: string, listener: () => void): () => void {
+    const key = this.slotKey(scopeKey, slot);
+    let set = this.slotListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.slotListeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.slotListeners.get(key);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.slotListeners.delete(key);
+    };
+  }
+
+  startTurn(scopeKey: string, slot: string, record: NativeActiveTurnRecord): void {
+    const b = this.bucket(scopeKey);
+    b.interruptedTurns.delete(slot);
+    b.runningTurns.set(slot, record);
+    this.notifySlot(scopeKey, slot);
+  }
+
+  migrateTurn(scopeKey: string, oldSlot: string, newSlot: string): void {
+    if (oldSlot === newSlot) return;
+    const b = this.bucket(scopeKey);
+    const record = b.runningTurns.get(oldSlot);
+    if (!record) return;
+    b.runningTurns.delete(oldSlot);
+    b.runningTurns.set(newSlot, record);
+    this.notifySlot(scopeKey, oldSlot);
+    this.notifySlot(scopeKey, newSlot);
+  }
+
+  appendDelta(scopeKey: string, slot: string, delta: string): void {
+    const record = this.bucket(scopeKey).runningTurns.get(slot);
+    if (!record) return;
+    record.answer.content += delta;
+    this.notifySlot(scopeKey, slot);
+  }
+
+  attachToUser(scopeKey: string, slot: string, items: ChatAttachment[]): void {
+    const record = this.bucket(scopeKey).runningTurns.get(slot);
+    if (!record) return;
+    record.user.attachments = items;
+    this.notifySlot(scopeKey, slot);
+  }
+
+  finishTurn(
+    scopeKey: string,
+    slot: string,
+    status: 'done' | 'canceled' | 'error',
+    options?: { error?: string; interruptReason?: string; markUnreadForSessionId?: string | null },
+  ): void {
+    const b = this.bucket(scopeKey);
+    const record = b.runningTurns.get(slot);
+    if (record) {
+      record.answer.status = status;
+      if (options?.error) record.answer.error = options.error;
+      b.runningTurns.delete(slot);
+    }
+    if (options?.interruptReason) {
+      b.interruptedTurns.set(slot, options.interruptReason);
+    }
+    if (options?.markUnreadForSessionId) {
+      b.unreadSessions.add(options.markUnreadForSessionId);
+    }
+    this.notifySlot(scopeKey, slot);
+  }
+
+  reset(): void {
+    for (const entry of this.buckets.values()) {
+      for (const turn of entry.runningTurns.values()) turn.controller.abort();
+    }
+    this.buckets = new Map();
+    this.slotVersions.clear();
+    this.generation += 1;
+    this.globalVersion += 1;
+    for (const listener of this.scopeListeners) listener();
+    for (const listeners of this.slotListeners.values()) {
+      for (const listener of listeners) listener();
+    }
+    for (const listener of this.globalListeners) listener();
+  }
+}
+
+export const defaultNativeRegistry = new NativeStateRegistry();

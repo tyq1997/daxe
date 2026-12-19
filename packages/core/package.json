@@ -1,0 +1,66 @@
+{
+  "name": "@daex/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./chat-command": {
+      "types": "./dist/domain/chat-command.d.ts",
+      "import": "./dist/domain/chat-command.js"
+    },
+    "./agent-platforms": {
+      "types": "./dist/agent/platforms.d.ts",
+      "import": "./dist/agent/platforms.js"
+    },
+    "./mcp-guide": {
+      "types": "./dist/agent/mcp-guide.d.ts",
+      "import": "./dist/agent/mcp-guide.js"
+    },
+    "./codex-cli": {
+      "types": "./dist/agent/codex-cli.d.ts",
+      "import": "./dist/agent/codex-cli.js"
+    },
+    "./dsh-cli": {
+      "types": "./dist/agent/dsh-cli.d.ts",
+      "import": "./dist/agent/dsh-cli.js"
+    },
+    "./agent-coze": {
+      "types": "./dist/agent/coze.d.ts",
+      "import": "./dist/agent/coze.js"
+    },
+    "./superagent": {
+      "types": "./dist/agent/superagent.d.ts",
+      "import": "./dist/agent/superagent.js"
+    },
+    "./issue-templates": {
+      "types": "./dist/domain/issue-template.d.ts",
+      "import": "./dist/domain/issue-template.js"
+    },
+    "./doubao": {
+      "types": "./dist/agent/doubao.d.ts",
+      "import": "./dist/agent/doubao.js"
+    },
+    "./antigravity-cli": {
+      "types": "./dist/agent/antigravity-cli.d.ts",
+      "import": "./dist/agent/antigravity-cli.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node src/run-tests.ts"
+  },
+  "dependencies": {
+    "@daex/protocol": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

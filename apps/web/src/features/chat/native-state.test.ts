@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  NativeStateRegistry,
+  formatThinkingElapsed,
+  nativeTurnSlot,
+  visibleUserText,
+} from './native-state.ts';
+
+test('visibleUserText：普通消息原样返回', () => {
+  assert.equal(visibleUserText('你好'), '你好');
+  assert.equal(visibleUserText('第一行\n第二行'), '第一行\n第二行');
+});
+
+test('visibleUserText：剥掉末尾注入的派单指引', () => {
+  const content = '在回复一个字：在\n\n<project-memory>\n用户要求让其他智能体执行事项时，可以通过 Daxe MCP 派单。\n</project-memory>';
+  assert.equal(visibleUserText(content), '在回复一个字：在');
+});
+
+test('visibleUserText：剥掉末尾注入的项目交接资料', () => {
+  const content = '做完了吗\n\n<project-memory>\n项目交接资料，仅供参考。\n</project-memory>';
+  assert.equal(visibleUserText(content), '做完了吗');
+});
+
+test('visibleUserText：保留正文中非末尾的 project-memory 引用', () => {
+  const content = '我们讨论 <project-memory> 这个标签\n然后继续';
+  assert.equal(visibleUserText(content), content);
+});
+
+test('NativeStateRegistry：多窗格跨智能体并发流式写入与订阅隔离不串台', () => {
+  const registry = new NativeStateRegistry();
+  const dshScope = JSON.stringify([0, null, 'agent-dsh']);
+  const agyScope = JSON.stringify([0, null, 'agent-agy']);
+
+  let dshEvents = 0;
+  let agyEvents = 0;
+  const unsubDsh = registry.subscribeSlot(dshScope, 'sess-dsh', () => { dshEvents += 1; });
+  const unsubAgy = registry.subscribeSlot(agyScope, 'sess-agy', () => { agyEvents += 1; });
+
+  const dshCtrl = new AbortController();
+  const agyCtrl = new AbortController();
+  registry.startTurn(dshScope, 'sess-dsh', {
+    controller: dshCtrl,
+    startedAt: 1000,
+    user: { id: 'u1', role: 'user', content: 'DSH 问题', status: 'done', createdAt: '2026-12-17T00:00:00Z' },
+    answer: { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: '2026-12-17T00:00:00Z' },
+  });
+  assert.equal(dshEvents, 1);
+  assert.equal(agyEvents, 0, 'DSH 发起对话不应触发 AGY 窗格订阅');
+
+  registry.startTurn(agyScope, 'sess-agy', {
+    controller: agyCtrl,
+    startedAt: 2500,
+    user: { id: 'u2', role: 'user', content: 'AGY 问题', status: 'done', createdAt: '2026-12-17T00:00:01Z' },
+    answer: { id: 'a2', role: 'assistant', content: '', status: 'streaming', createdAt: '2026-12-17T00:00:01Z' },
+  });
+  assert.equal(dshEvents, 1);
+  assert.equal(agyEvents, 1);
+
+  registry.appendDelta(dshScope, 'sess-dsh', 'DSH 第一段 ');
+  registry.appendDelta(agyScope, 'sess-agy', 'AGY 第一段 ');
+  registry.appendDelta(dshScope, 'sess-dsh', 'DSH 第二段');
+
+  assert.equal(registry.bucket(dshScope).runningTurns.get('sess-dsh')?.answer.content, 'DSH 第一段 DSH 第二段');
+  assert.equal(registry.bucket(agyScope).runningTurns.get('sess-agy')?.answer.content, 'AGY 第一段 ');
+  assert.equal(registry.bucket(dshScope).runningTurns.get('sess-dsh')?.startedAt, 1000);
+  assert.equal(registry.bucket(agyScope).runningTurns.get('sess-agy')?.startedAt, 2500);
+  assert.equal(dshEvents, 3);
+  assert.equal(agyEvents, 2);
+
+  // 结束 DSH 窗格，AGY 窗格仍独立处于流式思考态
+  registry.finishTurn(dshScope, 'sess-dsh', 'done', { markUnreadForSessionId: 'sess-dsh' });
+  assert.equal(registry.bucket(dshScope).runningTurns.has('sess-dsh'), false);
+  assert.equal(registry.bucket(dshScope).unreadSessions.has('sess-dsh'), true);
+  assert.equal(registry.bucket(agyScope).runningTurns.has('sess-agy'), true);
+  assert.equal(registry.hasAnyRunning(), true);
+
+  // AGY 异常中断仅写入 AGY 中断提示
+  registry.finishTurn(agyScope, 'sess-agy', 'error', { interruptReason: '中断原因：网络超时' });
+  assert.equal(registry.bucket(agyScope).interruptedTurns.get('sess-agy'), '中断原因：网络超时');
+  assert.equal(registry.bucket(dshScope).interruptedTurns.size, 0);
+  assert.equal(registry.hasAnyRunning(), false);
+
+  unsubDsh();
+  unsubAgy();
+});
+
+test('NativeStateRegistry：同智能体双草稿窗格槽位隔离与 session 迁移不互相覆盖', () => {
+  const registry = new NativeStateRegistry();
+  const scope = JSON.stringify([0, null, 'agent-1']);
+  const slot1 = nativeTurnSlot(null, 'pane-1');
+  const slot2 = nativeTurnSlot(null, 'pane-2');
+  assert.notEqual(slot1, slot2);
+
+  registry.startTurn(scope, slot1, {
+    controller: new AbortController(),
+    startedAt: 100,
+    user: { id: 'u1', role: 'user', content: '窗格1', status: 'done', createdAt: '2026-12-17T00:00:00Z' },
+    answer: { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: '2026-12-17T00:00:00Z' },
+  });
+  registry.startTurn(scope, slot2, {
+    controller: new AbortController(),
+    startedAt: 200,
+    user: { id: 'u2', role: 'user', content: '窗格2', status: 'done', createdAt: '2026-12-17T00:00:00Z' },
+    answer: { id: 'a2', role: 'assistant', content: '', status: 'streaming', createdAt: '2026-12-17T00:00:00Z' },
+  });
+
+  registry.migrateTurn(scope, slot1, 'thread-101');
+  registry.appendDelta(scope, 'thread-101', '来自真实线程101');
+  registry.appendDelta(scope, slot2, '来自草稿窗格2');
+
+  assert.equal(registry.bucket(scope).runningTurns.get('thread-101')?.answer.content, '来自真实线程101');
+  assert.equal(registry.bucket(scope).runningTurns.get(slot2)?.answer.content, '来自草稿窗格2');
+  assert.equal(formatThinkingElapsed(65_000), '1分05秒');
+});

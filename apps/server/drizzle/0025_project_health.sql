@@ -1,0 +1,1 @@
+ALTER TABLE projects ADD COLUMN health TEXT NOT NULL DEFAULT 'on_track';

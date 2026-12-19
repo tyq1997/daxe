@@ -1,0 +1,73 @@
+appId: com.daex.desktop
+electronVersion: 42.11.18
+electronDist: ../../node_modules/electron/dist
+npmRebuild: false
+productName: daxe
+copyright: Copyright © 2026 daxe
+afterPack: build/after-pack.cjs
+directories:
+  output: dist
+  buildResources: build
+publish:
+  provider: generic
+  url: https://www.daxe.online/releases/
+files:
+  - dist/**/*
+  - package.json
+  - '!dist/*.exe'
+  - '!dist/*.blockmap'
+  - '!dist/*.nsis.7z'
+  - '!dist/win-unpacked{,/**}'
+  - '!dist/__uninstaller*'
+  - '!dist/builder-*.yml'
+  - '!dist/.icon-ico{,/**}'
+extraResources:
+  - from: build/honcho-local
+    to: honcho-local
+  - from: stage/server
+    to: server
+  - from: stage/server/node_modules
+    to: server/node_modules
+  - from: stage/web
+    to: web
+  - from: build/icon.png
+    to: icon.png
+  - from: build/icon.ico
+    to: icon.ico
+asar: true
+asarUnpack:
+  - '**/*.node'
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: daxe-${version}-${arch}-setup.${ext}
+nsis:
+  include: build/custom-installer.nsh
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: false
+  createStartMenuShortcut: true
+  shortcutName: daxe
+  uninstallDisplayName: daxe 多智能体协同工作台
+  deleteAppDataOnUninstall: false
+protocols:
+  - name: daxe
+    schemes:
+      - daex
+linux:
+  target:
+    - AppImage
+  category: Development
+  icon: build/icon.png
+mac:
+  target:
+    - dmg
+  category: public.app-category.developer-tools
+  icon: build/icon.png

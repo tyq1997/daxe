@@ -1,0 +1,45 @@
+# deps / build
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# logs / env
+*.log
+.env
+.env.*
+!deploy/.env.example
+
+# editor / os
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# pnpm
+.pnpm-store/
+
+# local sqlite data
+.data/
+
+# web 组件测试的临时 emit 目录
+apps/web/.tmp-view-*/
+
+# desktop package staging
+apps/desktop/stage/
+
+# web 测试临时 emit 目录
+apps/web/.tmp-*
+
+# 本地运行数据/备份
+.data/
+.data-bak-*/
+apps/web/e2e-report/
+apps/web/e2e-results/
+
+# monitoring secrets
+deploy/monitoring/grafana_admin_password.txt
+
+# ���ش���õ� DSH �ٷ���װ����289MB������⣩
+apps/desktop/vendor/
+.deploy-*

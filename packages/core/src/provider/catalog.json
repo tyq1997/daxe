@@ -1,0 +1,283 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-26",
+  "providers": [
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://platform.openai.com/docs",
+      "models": [
+        {
+          "id": "gpt-4o",
+          "name": "GPT-4o",
+          "contextWindow": 128000,
+          "maxOutputTokens": 16384,
+          "price": { "inputPerMTok": 2.5, "outputPerMTok": 10 },
+          "capabilities": ["stream", "tools", "vision", "json"]
+        },
+        {
+          "id": "gpt-4o-mini",
+          "name": "GPT-4o mini",
+          "contextWindow": 128000,
+          "maxOutputTokens": 16384,
+          "price": { "inputPerMTok": 0.15, "outputPerMTok": 0.6 },
+          "capabilities": ["stream", "tools", "vision", "json"]
+        },
+        {
+          "id": "text-embedding-3-small",
+          "name": "Embedding 3 Small",
+          "contextWindow": 8191,
+          "price": { "inputPerMTok": 0.02, "outputPerMTok": 0 },
+          "capabilities": ["embedding"]
+        }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "baseUrl": "https://api.anthropic.com/v1",
+      "authStyle": "header",
+      "authHeader": "x-api-key",
+      "docsUrl": "https://docs.anthropic.com",
+      "models": [
+        {
+          "id": "claude-sonnet-4-5",
+          "name": "Claude Sonnet 4.5",
+          "contextWindow": 200000,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 3, "outputPerMTok": 15 },
+          "capabilities": ["stream", "tools", "vision"]
+        },
+        {
+          "id": "claude-haiku-4-5",
+          "name": "Claude Haiku 4.5",
+          "contextWindow": 200000,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 1, "outputPerMTok": 5 },
+          "capabilities": ["stream", "tools", "vision"]
+        }
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Google Gemini",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "authStyle": "header",
+      "authHeader": "x-goog-api-key",
+      "docsUrl": "https://ai.google.dev/gemini-api/docs",
+      "models": [
+        {
+          "id": "gemini-2.5-pro",
+          "name": "Gemini 2.5 Pro",
+          "contextWindow": 1048576,
+          "maxOutputTokens": 65536,
+          "price": { "inputPerMTok": 1.25, "outputPerMTok": 10 },
+          "capabilities": ["stream", "tools", "vision", "json"]
+        },
+        {
+          "id": "gemini-2.5-flash",
+          "name": "Gemini 2.5 Flash",
+          "contextWindow": 1048576,
+          "maxOutputTokens": 65536,
+          "price": { "inputPerMTok": 0.3, "outputPerMTok": 2.5 },
+          "capabilities": ["stream", "tools", "vision", "json"]
+        }
+      ]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://api-docs.deepseek.com",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "name": "DeepSeek Chat",
+          "contextWindow": 65536,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.27, "outputPerMTok": 1.1 },
+          "capabilities": ["stream", "tools", "json"]
+        },
+        {
+          "id": "deepseek-reasoner",
+          "name": "DeepSeek Reasoner",
+          "contextWindow": 65536,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.55, "outputPerMTok": 2.19 },
+          "capabilities": ["stream", "json"]
+        }
+      ]
+    },
+    {
+      "id": "dashscope",
+      "name": "阿里云百炼（DashScope）",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://help.aliyun.com/zh/model-studio",
+      "models": [
+        {
+          "id": "qwen-max",
+          "name": "Qwen Max",
+          "contextWindow": 32768,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 1.6, "outputPerMTok": 6.4 },
+          "capabilities": ["stream", "tools", "json"]
+        },
+        {
+          "id": "qwen-plus",
+          "name": "Qwen Plus",
+          "contextWindow": 131072,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.4, "outputPerMTok": 1.2 },
+          "capabilities": ["stream", "tools", "json"]
+        }
+      ]
+    },
+    {
+      "id": "zhipu",
+      "name": "智谱 GLM",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "authStyle": "bearer",
+      "docsUrl": "https://open.bigmodel.cn/dev/api",
+      "models": [
+        {
+          "id": "glm-4-plus",
+          "name": "GLM-4 Plus",
+          "contextWindow": 131072,
+          "maxOutputTokens": 4096,
+          "price": { "inputPerMTok": 0.7, "outputPerMTok": 0.7 },
+          "capabilities": ["stream", "tools", "json"]
+        },
+        {
+          "id": "glm-4-flash",
+          "name": "GLM-4 Flash",
+          "contextWindow": 131072,
+          "maxOutputTokens": 4096,
+          "price": { "inputPerMTok": 0, "outputPerMTok": 0 },
+          "capabilities": ["stream", "json"]
+        }
+      ]
+    },
+    {
+      "id": "moonshot",
+      "name": "Moonshot（Kimi）",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://platform.moonshot.cn/docs",
+      "models": [
+        {
+          "id": "moonshot-v1-128k",
+          "name": "Moonshot 128k",
+          "contextWindow": 131072,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 1, "outputPerMTok": 3 },
+          "capabilities": ["stream", "tools"]
+        }
+      ]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "baseUrl": "https://api.minimax.chat/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://platform.minimaxi.com/document",
+      "models": [
+        {
+          "id": "abab6.5s-chat",
+          "name": "abab6.5s",
+          "contextWindow": 245760,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.7, "outputPerMTok": 0.7 },
+          "capabilities": ["stream", "tools", "json"]
+        }
+      ]
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://openrouter.ai/docs",
+      "models": [
+        {
+          "id": "openai/gpt-4o",
+          "name": "GPT-4o (via OpenRouter)",
+          "contextWindow": 128000,
+          "maxOutputTokens": 16384,
+          "price": { "inputPerMTok": 2.5, "outputPerMTok": 10 },
+          "capabilities": ["stream", "tools", "vision", "json"]
+        },
+        {
+          "id": "anthropic/claude-sonnet-4.5",
+          "name": "Claude Sonnet 4.5 (via OpenRouter)",
+          "contextWindow": 200000,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 3, "outputPerMTok": 15 },
+          "capabilities": ["stream", "tools", "vision"]
+        }
+      ]
+    },
+    {
+      "id": "siliconflow",
+      "name": "SiliconFlow（硅基流动）",
+      "baseUrl": "https://api.siliconflow.cn/v1",
+      "authStyle": "bearer",
+      "docsUrl": "https://docs.siliconflow.cn",
+      "models": [
+        {
+          "id": "deepseek-ai/DeepSeek-V3",
+          "name": "DeepSeek V3",
+          "contextWindow": 65536,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.27, "outputPerMTok": 1.1 },
+          "capabilities": ["stream", "tools", "json"]
+        },
+        {
+          "id": "Qwen/Qwen2.5-72B-Instruct",
+          "name": "Qwen2.5 72B Instruct",
+          "contextWindow": 32768,
+          "maxOutputTokens": 8192,
+          "price": { "inputPerMTok": 0.59, "outputPerMTok": 0.59 },
+          "capabilities": ["stream", "tools", "json"]
+        }
+      ]
+    },
+    {
+      "id": "coze",
+      "name": "Coze（扣子）",
+      "baseUrl": "https://api.coze.cn/v3",
+      "authStyle": "bearer",
+      "docsUrl": "https://www.coze.cn/docs",
+      "models": [
+        {
+          "id": "coze-bot",
+          "name": "Coze Bot（智能体）",
+          "contextWindow": 8192,
+          "maxOutputTokens": 4096,
+          "price": { "inputPerMTok": 0, "outputPerMTok": 0 },
+          "capabilities": ["stream", "tools"]
+        }
+      ]
+    },
+    {
+      "id": "custom",
+      "name": "自定义（Custom）",
+      "baseUrl": "",
+      "authStyle": "bearer",
+      "docsUrl": "https://github.com/tyq1997/daxe",
+      "models": [
+        {
+          "id": "custom-model",
+          "name": "自定义模型",
+          "contextWindow": 32768,
+          "maxOutputTokens": 4096,
+          "price": { "inputPerMTok": 0, "outputPerMTok": 0 },
+          "capabilities": ["stream"]
+        }
+      ]
+    }
+  ]
+}

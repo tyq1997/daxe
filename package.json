@@ -1,0 +1,54 @@
+{
+  "name": "daex",
+  "version": "0.2.38",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "pnpm -r --workspace-concurrency=4 run build",
+    "typecheck": "node scripts/typecheck.mjs",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "pnpm -r run test",
+    "verify": "node scripts/verify.mjs",
+    "renumber:migrations": "node scripts/renumber-migrations.mjs",
+    "db:migrate": "pnpm --filter @daex/server db:migrate",
+    "db:rollback": "pnpm --filter @daex/server db:rollback",
+    "db:seed": "pnpm --filter @daex/server db:seed",
+    "db:backup": "pnpm --filter @daex/server db:backup",
+    "db:migrate:pg": "pnpm --filter @daex/server db:migrate:pg",
+    "db:check:pg": "pnpm --filter @daex/server db:check:pg",
+    "scan:copy": "node apps/web/scripts/scan-visible-issue.ts"
+  },
+  "pnpm": {
+    "overrides": {
+      "esbuild": "^0.25.0",
+      "@honcho-ai/sdk>zod": "^4.6.7",
+      "minimatch": "^11.0.10",
+      "config-file-ts>glob": "^13.0.7",
+      "app-builder-lib>tar": "^8.1.2",
+      "cross-spawn": "^7.1.2",
+      "node-gyp>tar": "^8.1.2"
+    },
+    "onlyBuiltDependencies": [
+      "electron"
+    ]
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.13.0",
+    "@playwright/test": "1.65.2",
+    "@types/node": "^22.20.7",
+    "eslint": "^9.13.0",
+    "eslint-config-prettier": "^9.1.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.3",
+    "typescript-eslint": "^8.11.0"
+  },
+  "license": "AGPL-3.0-only"
+}

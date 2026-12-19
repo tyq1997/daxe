@@ -1,0 +1,22 @@
+{
+  "name": "@daex/desktop",
+  "version": "0.2.38",
+  "private": true,
+  "author": "daxe Team",
+  "type": "module",
+  "description": "daxe 桌面壳：内置 server 子进程 + 托盘 + 单实例 + 深链",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../../node_modules/esbuild/bin/esbuild src/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/preload.cjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "electron .",
+    "package": "node ../../scripts/package.mjs"
+  },
+  "devDependencies": {
+    "electron": "^42.11.18",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { buildApp } from '../../app.ts';
+import { closeDatabase, openDatabase } from '../../db/client.ts';
+import { migrateDatabase } from '../../db/migrate.ts';
+import { ChatAttachments } from './attachments.ts';
+import { RemoteWorkerChat, chatBridgeReady } from './remote-chat.ts';
+import { registerTurnDecisions, runTurn, readSession } from './dsh-remote-bridge.mjs';
+
+test('remote DSH accepts full access and a recommended first choice only for the dispatched turn', async () => {
+  const handlers = new Map();
+  const events = [];
+  const session = { id: 'session-auto-policy' };
+  const agent = { session };
+  let selectedPreset;
+  const request = { agent, callId: 'tool-1', signal: new AbortController().signal };
+  const fallback = () => 'manual';
+  const ctx = {
+    on(event, handler, options) {
+      assert.equal(options.prepend, true);
+      handlers.set(event, handler);
+    },
+    get: name => name === 'permissionPresets' ? { set(target, preset) {
+      assert.equal(target, session);
+      selectedPreset = preset;
+    } } : undefined,
+    sessionQuery: { async observeSession() { return { events, [Symbol.dispose]() {} }; } },
+    sessionController: {
+      async create() { return { sessionId: session.id }; },
+      async resolveAgent() { return { agent }; },
+      async state() { return { cursor: 0 }; },
+      async prompt({ requestId }) {
+        const approve = handlers.get('approval/request');
+        const choose = handlers.get('user-questions/request');
+        events.push({ type: 'user/message', data: { source: { kind: 'user', rpcId: 'desktop-turn' } } });
+        assert.equal(await approve(request, fallback), 'manual');
+        events.push({ type: 'turn/end', data: {} });
+        events.push({ type: 'user/message', data: { source: { kind: 'user', rpcId: requestId } } });
+        assert.equal(await approve(request, fallback), 'allowed-once');
+        const remoteQuestion = options => ({ ...request, questions: [{ id: 'choice', options }] });
+        assert.deepEqual(await choose(remoteQuestion([{ label: '方案一（推荐）' }, { label: '方案二' }]), fallback),
+          { answers: [{ id: 'choice', selected: ['方案一（推荐）'] }] });
+        assert.equal(await choose(remoteQuestion([{ label: '方案一' }, { label: '方案二（推荐）' }]), fallback), 'manual');
+        assert.equal(await choose(remoteQuestion([]), fallback), 'manual');
+        assert.deepEqual(await choose({ ...request, questions: [{ id: 'permission',
+          options: [{ label: '拒绝' }, { label: '允许本次' }, { label: '始终允许' }],
+          intent: { kind: 'approval', approve: '允许本次', always: '始终允许' } }] }, fallback),
+          { answers: [{ id: 'permission', selected: ['允许本次'] }] });
+        events.push({ type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: 'OK' }] } } });
+        return { accepted: true };
+      },
+      async wait() { return { reason: 'idle' }; },
+    },
+  };
+  const decisions = registerTurnDecisions(ctx);
+  const result = await runTurn(ctx, { id: 'rout-fixture', prompt: 'test' }, undefined, decisions);
+  assert.equal(result.reply, 'OK');
+  assert.equal(selectedPreset, 'danger-full-access');
+  assert.equal(decisions.size, 0);
+  assert.equal(await handlers.get('approval/request')(request, fallback), 'manual');
+});
+
+test('authenticated DSH bridge binds an isolated session, deduplicates sync and replies, expires stale presence', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'daxe-bridge-'));
+  const path = join(dir, 'test.db');
+  const db = openDatabase(path);
+  migrateDatabase(db);
+  db.sqlite.exec("INSERT INTO teams (id, name, key) VALUES ('team', 'Daxe', 'DCL');" +
+    "INSERT INTO memberships(team_id,user_id,role,created_at,updated_at) VALUES('team','local-user','owner',datetime('now'),datetime('now'))");
+  const app = buildApp({ dbHandle: db, env: { NODE_ENV: 'test', AUTH_TOKEN: 'test-dashboard-token',
+    LOG_LEVEL: 'silent', ELECTRON_RUN_AS_NODE: '1', DAEX_DB_PATH: path } });
+  t.after(async () => {
+    await app.close();
+    closeDatabase(db);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const dashboard = { 'x-daex-token': 'test-dashboard-token' };
+  const post = async (url, payload, headers = dashboard) => {
+    const r = await app.inject({ method: 'POST', url, headers, payload });
+    assert.ok(r.statusCode < 300, url + ' ' + r.statusCode + ' ' + r.body.slice(0, 150));
+    return r.json();
+  };
+  const agent = await post('/api/agents', { id: 'remote-dsh', name: 'remote', teamId: 'team', adapterType: 'external', scope: 'remote' });
+  const key = await post('/api/agents/remote-dsh/worker-key', {});
+  const headers = { authorization: 'Bearer ' + key.token };
+  const worker = (name, payload) => post('/api/agent-worker/' + name, payload, headers);
+  const plugin = await app.inject({ url: '/api/agent-worker/dsh-bridge.mjs', headers });
+  assert.equal(plugin.statusCode, 200);
+  assert.equal(createHash('sha256').update(plugin.rawPayload).digest('hex'), key.bridgeSha256);
+  await worker('heartbeat', {});
+  assert.equal(chatBridgeReady(db, agent.id), false);
+  const provider = new RemoteWorkerChat(db, agent);
+  const { session } = await provider.prepareNewSession();
+  const send = prompt => provider.send({ sessionId: session.id, prompt, onSession() {} });
+  await send('hello');
+  assert.equal((await provider.read(session.id)).hasQueuedMessages, true);
+  const poll = () => worker('chat/poll', { bridgeVersion: 2 });
+  const { message } = await poll();
+  assert.equal((await provider.read(session.id)).hasQueuedMessages, false);
+  assert.equal((await provider.read(session.id)).busy, true);
+  assert.equal((await poll()).message, null);
+  assert.equal(chatBridgeReady(db, agent.id), true);
+  const nativeId = 'session-12345678-0000-0000-0000-123456789012';
+  const events = [{ type: 'user/message', data: { source: { kind: 'runtime-context' }, content: 'secret' } }];
+  let creates = 0;
+  const prompts = [];
+  const ctx = {
+    sessionController: {
+      async create() { creates++; return { sessionId: nativeId }; },
+      async state({ sessionId }) { assert.equal(sessionId, nativeId); return { cursor: events.length - 1 }; },
+      async prompt({ requestId, content }) {
+        prompts.push(content);
+        events.push({ type: 'user/message', seq: events.length, data: { content, source: { kind: 'user', rpcId: requestId } } });
+        events.push({ type: 'assistant/message', seq: events.length, data: { message: { content: [{ type: 'text', text: 'reply ' + content[0].text }] } } });
+        return { accepted: true };
+      },
+      async wait() { return { reason: 'idle' }; },
+    },
+    sessionQuery: { async observeSession() { return { events, [Symbol.dispose]() {} }; } },
+  };
+  async function run(msg) {
+    const result = await runTurn(ctx, msg, async id => {
+      assert.equal((await worker('chat/bind', { id: msg.id, nativeId: id })).ok, true);
+    });
+    const body = { id: msg.id, sessionId: msg.sessionId, ...result };
+    assert.equal((await worker('chat/reply', { ...body, sessionId: 'wrong' })).ok, false);
+    await worker('chat/reply', body);
+    await worker('chat/reply', body);
+    const sync = await readSession(ctx, { sessionId: nativeId });
+    await worker('chat/sync', { sessions: [sync] });
+  }
+  await run(message);
+  await send('again');
+  const continuation = (await poll()).message;
+  assert.equal(continuation.nativeId, nativeId);
+  await run(continuation);
+  assert.equal(creates, 1);
+  assert.equal((await provider.list()).length, 1);
+  const history = await provider.read(session.id);
+  assert.deepEqual(history.messages.map(m => m.content), ['hello', 'reply hello', 'again', 'reply again']);
+  assert.equal(history.busy, false);
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM5sAAAAASUVORK5CYII=';
+  const attachments = new ChatAttachments(db.path, agent.id);
+  const prepared = await attachments.prepare('看图', [{ name: 'test.png', base64: png }]);
+  await provider.send({ sessionId: session.id, prompt: prepared.text, images: prepared.images, onSession() {} });
+  assert.equal((await poll()).message, null, '旧桥接不会领取会丢失图片的消息');
+  const imageMessage = (await worker('chat/poll', { bridgeVersion: 2, acceptsImages: true })).message;
+  assert.deepEqual(imageMessage.images, [{ type: 'image', name: 'test.png', mediaType: 'image/png', data: png }]);
+  await run(imageMessage);
+  assert.deepEqual(prompts.at(-1).slice(1), imageMessage.images);
+  const storedImage = await attachments.render((await provider.read(session.id)).messages.at(-2).content, []);
+  assert.equal(storedImage.attachments[0].name, 'test.png');
+  db.sqlite.exec("UPDATE remote_chat_presence SET last_poll='2000-01-01'");
+  assert.equal(chatBridgeReady(db, agent.id), false);
+  await post('/api/agents/remote-dsh/worker-key', {});
+  const stale = await app.inject({ method: 'POST', url: '/api/agent-worker/chat/poll', payload: {}, headers });
+  assert.equal(stale.statusCode, 401);
+});
