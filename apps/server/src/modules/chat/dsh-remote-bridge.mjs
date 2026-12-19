@@ -7,7 +7,7 @@ import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, 
 import { createServer } from 'node:http';
 
 export const name = 'daxe-remote-bridge';
-export const inject = { required: ['sessionController', 'sessionQuery'], optional: ['permissionPresets'] };
+export const inject = ['sessionController', 'sessionQuery'];
 const timeout = () => AbortSignal.timeout(15000);
 const readConfig = () => JSON.parse(readFileSync(new URL('./daxe-remote.json', import.meta.url), 'utf8'));
 const text = value => (typeof value === 'string' ? value : Array.isArray(value)
