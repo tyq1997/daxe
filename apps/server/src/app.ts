@@ -146,6 +146,7 @@ import { reviewCodexHook } from './modules/agent-memory/codex-hook.ts';
 import { nativeBridge } from './modules/agent-memory/native-bridge.ts';
 import { installClientMcpRouting } from './modules/agent-memory/native-install.ts';
 import { conversationSync } from './modules/agent-memory/conversation-sync.ts';
+import { BackgroundQueue } from './lib/background-queue.ts';
 import { identifyProject, projectCatalog } from './modules/agent-memory/conversation-projects.ts';
 import { AgentMemoryConnections } from './modules/agent-memory/connections.ts';
 import { registerAgentMemoryRoutes } from './modules/agent-memory/routes.ts';
@@ -381,6 +382,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ...(options.loggerStream ? { stream: options.loggerStream } : {}),
     },
   });
+  // TAN-11223：Honcho 同步、原生会话归档等低优先级任务共用单并发队列，
+  // 避免聊天流式输出或频繁切页时同时拉起多路同步争抢 SQLite 写锁。
+  const backgroundTasks = new BackgroundQueue();
 
   // TAN-11176：桌面官网认证模式只有一个云端会话刷新器，后台同步与认证路由共用。
   const centralAuthBaseUrl = env['DAEX_AUTH_API_BASE_URL']?.trim().replace(/\/+$/, '');
@@ -1553,6 +1557,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return rows.map(row => row.content);
       },
       log: message => app.log.info(message),
+      background: (key, task) => backgroundTasks.enqueue(key, task, { minIntervalMs: 5_000, coalesceLatest: true }),
     }, env, options.nativeMemoryHome);
     app.route<{ Params: { id: string }; Body: { confirm?: boolean; fingerprint?: string } }>({
       method: ['GET', 'POST'], url: '/api/agents/:id/memory/codex-hook',
@@ -1592,7 +1597,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     const start = () => {
-      synchronization = sync.run().catch(() => app.log.debug('会话记忆同步暂不可用'))
+      synchronization = backgroundTasks.enqueue('honcho:conversation-sync', () => sync.run(), { minIntervalMs: 5_000 })
+        .catch(() => app.log.debug('会话记忆同步暂不可用'))
         .finally(() => {
           if (!stopped) timer = setTimeout(start, sync.hasBacklog() ? 12_000 : 60_000).unref();
         });
@@ -1604,6 +1610,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       await bridge?.close();
       sync.stop();
       await synchronization;
+      await backgroundTasks.drain();
     });
   }
   registerMemoryRelayRoutes(app, { db: () => getRunHandle() });
@@ -2238,7 +2245,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       let userId: string;
       try { userId = agent.teamId ? authorizeAgentTeam(request, agent.teamId, 'team.read') : agentAccount(request); }
       catch { return; }
-      void archiveNativeConversation(agent, snapshot, userId)
+      // TAN-11223：原生会话回写按会话去重、节流，并入单并发后台队列，不阻塞聊天流。
+      void backgroundTasks.enqueue(
+        `honcho:archive:${agent.id}:${snapshot.session.id}`,
+        () => archiveNativeConversation(agent, snapshot, userId),
+        // 归档快照是整份覆盖写：同一会话只保留最新快照，执行中收到的新快照补跑一次。
+        { minIntervalMs: 10_000, coalesceLatest: true },
+      )
         .catch(() => request.log.debug('原生会话记忆暂未同步'));
     },
     memoryAvailable: (request, agent, supportsNativeMemory) => {

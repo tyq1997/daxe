@@ -1,4 +1,4 @@
-﻿import Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -35,6 +35,9 @@ export function openDatabase(path: string = resolveDbPath()): DbHandle {
   sqlite.pragma('foreign_keys = ON');
   sqlite.pragma('busy_timeout = 5000');
   sqlite.pragma('synchronous = NORMAL');
+  // TAN-11223：临时表放内存，并给页缓存留 16MB，减少后台同步期间临时 I/O 与页换出。
+  sqlite.pragma('temp_store = MEMORY');
+  sqlite.pragma('cache_size = -16000');
   const db = drizzle(sqlite, { schema });
   return { path, sqlite, db };
 }
@@ -42,4 +45,3 @@ export function openDatabase(path: string = resolveDbPath()): DbHandle {
 export function closeDatabase(handle: DbHandle): void {
   handle.sqlite.close();
 }
-

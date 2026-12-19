@@ -649,7 +649,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     deps.db().sqlite.prepare(
       `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
     ).run(now, now, agent.id);
-    const result = syncRemoteChatSessions(deps.db(), agent.id, parsed.sessions);
+    const result = await syncRemoteChatSessions(deps.db(), agent.id, parsed.sessions);
     return { ok: true, ...result };
   });
 

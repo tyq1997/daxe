@@ -709,3 +709,17 @@ test('开发/生产数据库路径规则', () => {
   assert.ok(resolveDbPath({ NODE_ENV: 'production' }).includes('.daex'));
   assert.equal(resolveDbPath({ DAEX_DB_PATH: 'C:/tmp/custom.db' }).endsWith('custom.db'), true);
 });
+
+test('SQLite 初始化性能 PRAGMA：WAL / NORMAL / busy_timeout / MEMORY 临时表 / 16MB 缓存', (t) => {
+  const handle = openDatabase(tempDb(t));
+  try {
+    assert.equal(String(handle.sqlite.pragma('journal_mode', { simple: true })).toLowerCase(), 'wal');
+    assert.equal(handle.sqlite.pragma('synchronous', { simple: true }), 1, 'synchronous=NORMAL');
+    assert.equal(handle.sqlite.pragma('busy_timeout', { simple: true }), 5000);
+    assert.equal(handle.sqlite.pragma('temp_store', { simple: true }), 2, 'temp_store=MEMORY');
+    assert.equal(handle.sqlite.pragma('cache_size', { simple: true }), -16000, 'cache_size=16MB');
+    assert.equal(handle.sqlite.pragma('foreign_keys', { simple: true }), 1, '外键约束保持开启');
+  } finally {
+    closeDatabase(handle);
+  }
+});

@@ -10,6 +10,7 @@ import {
   pollRemoteChatOutboxBatch,
   RemoteWorkerChat,
   renewRemoteChatOutbox,
+  syncRemoteChatSessions,
 } from './remote-chat.ts';
 import type { AgentRecord } from './native-sessions.ts';
 
@@ -107,4 +108,43 @@ test('pollRemoteChatOutboxBatch 支持跨会话并发领取并保持同会话串
   });
   assert.equal(claimed.length, 2);
   assert.deepEqual(claimed.map((m) => m.prompt), ['s1-msg1', 's3-msg1']);
+});
+
+test('远程会话批量同步按小批次提交，并在批次间让出事件循环', async (t) => {
+  const { db, agent } = setupDb(t);
+  const sessions = [{
+    sessionId: 'session-remote-bulk',
+    title: '批量同步',
+    messages: Array.from({ length: 120 }, (_, index) => ({
+      id: `m-${index}`,
+      role: index % 2 ? 'assistant' as const : 'user' as const,
+      content: `消息 ${index}`,
+    })),
+  }];
+  let yields = 0;
+  const result = await syncRemoteChatSessions(db, agent.id, sessions, {
+    batchSize: 40,
+    yieldFn: async () => {
+      yields += 1;
+    },
+  });
+  assert.equal(result.sessions, 1);
+  assert.equal(result.messages, 120);
+  assert.ok(yields >= 3, `120 条消息与会话 upsert 应拆成多批，实际让出 ${yields} 次`);
+  const messages = db.sqlite.prepare('SELECT count(*) AS n FROM remote_chat_messages WHERE agent_id=?')
+    .get(agent.id) as { n: number };
+  assert.equal(messages.n, 120);
+  const stored = db.sqlite.prepare('SELECT count(*) AS n FROM remote_chat_sessions WHERE agent_id=?')
+    .get(agent.id) as { n: number };
+  assert.equal(stored.n, 1);
+
+  // 重复同步同样数据应幂等，不产生重复消息。
+  const again = await syncRemoteChatSessions(db, agent.id, sessions, {
+    batchSize: 50,
+    yieldFn: async () => {},
+  });
+  assert.equal(again.messages, 0);
+  const after = db.sqlite.prepare('SELECT count(*) AS n FROM remote_chat_messages WHERE agent_id=?')
+    .get(agent.id) as { n: number };
+  assert.equal(after.n, 120);
 });

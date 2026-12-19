@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
+import { yieldToEventLoop } from '../../lib/background-queue.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
 import { createTeamStateRules } from '../workflow-states/resolver.ts';
 import { TERMINAL_STATES } from '../dispatcher/schemas.ts';
@@ -2644,7 +2645,10 @@ export class PatrolService {
     this.overlap.prune(new Set(orderedIssues.map(({ id }) => id)), teamId);
     const waiting: PatrolQueueEntry[] = [];
     this.record(patrolId, '依赖排序', this.orderingDetail(plan));
+    let scanned = 0;
     for (const issue of orderedIssues) {
+      // TAN-11223：大批量轮巡扫描每 25 个事项让出一次事件循环，避免长时间占用主线程。
+      if (++scanned % 25 === 0) await yieldToEventLoop();
       if (this.controller.signal.aborted || !selected.has(issue.projectId)) continue;
       let task = previous.get(issue.id);
       if (task && !this.ownsTask(config, task)) continue;

@@ -24,10 +24,14 @@ export interface ObservabilityOptions {
   backupStatusPath?: string;
   /** 数据目录（磁盘可用空间指标）。 */
   dataDir?: string;
+  /** 慢请求告警阈值（毫秒）；默认 500，false 关闭。 */
+  slowRequestThresholdMs?: number | false;
   now?: () => number;
 }
 
 const DEFAULT_RATE_LIMIT = { windowMs: 60_000, max: 600 };
+const DEFAULT_SLOW_REQUEST_THRESHOLD_MS = 500;
+const SLOW_REQUEST_PREFIXES = ['/api/chat', '/api/issues'] as const;
 
 interface Bucket {
   count: number;
@@ -41,6 +45,9 @@ export function registerObservability(
   const registry = options.registry ?? metrics;
   const now = options.now ?? Date.now;
   const rateLimit = options.rateLimit === false ? null : (options.rateLimit ?? DEFAULT_RATE_LIMIT);
+  const slowThresholdMs = options.slowRequestThresholdMs === false
+    ? null
+    : Math.max(1, options.slowRequestThresholdMs ?? DEFAULT_SLOW_REQUEST_THRESHOLD_MS);
   const buckets = new Map<string, Bucket>();
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
@@ -85,14 +92,31 @@ export function registerObservability(
       status,
     });
     const started = (request as unknown as { _startedAt?: number })._startedAt ?? now();
+    const durationMs = Math.max(0, now() - started);
     registry.observe(
       'daex_http_request_duration_seconds',
       'HTTP 请求耗时（秒）',
-      Math.max(0, (now() - started) / 1000),
+      durationMs / 1000,
       { route },
     );
     if (reply.statusCode >= 500) {
       registry.counter('daex_errors_total', '错误数', { code: '5xx', route });
+    }
+    if (slowThresholdMs !== null && durationMs > slowThresholdMs) {
+      // 只按路径前缀筛选，并优先记录 Fastify 路由模板（如 /api/chat/:id），
+      // 避免把路径参数、query、凭据或消息正文写进日志。
+      const path = (request.url ?? '/').split('?')[0] ?? '/';
+      if (SLOW_REQUEST_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) {
+        const routePattern = request.routeOptions?.url || route;
+        app.log.warn({
+          slowRequest: true,
+          method: request.method,
+          route: routePattern,
+          status: reply.statusCode,
+          durationMs: Math.round(durationMs),
+          thresholdMs: slowThresholdMs,
+        }, '慢请求告警');
+      }
     }
   });
 

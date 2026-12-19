@@ -23,6 +23,8 @@ type Dependencies = {
   context: (team: string, user: string, project: string, query: string, personal: boolean) => Promise<string[]>;
   personal: (user: string, query: string) => Promise<string[]>;
   log: (message: string) => void;
+  /** TAN-11223：把原生会话回写放进低优先级串行队列；未注入时直接执行。 */
+  background?: (key: string, task: () => Promise<void>) => Promise<unknown>;
 };
 
 function workBuddyAccount(root: string, db: DbHandle, agent: string, input: Recall) {
@@ -53,6 +55,7 @@ export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home = 
   const pending = new Map<string, { input: Recall; binding: string; time: number; delivered: boolean }>();
   let owner = 'local-user';
   let closed = false;
+  let writeSequence = 0;
   const writes = new Set<Promise<void>>();
   function registrations(client: Client) {
     return deps.db().sqlite.prepare(
@@ -141,7 +144,13 @@ export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home = 
           deps.log(client + ' 原生会话回写 · ' + snapshot.messages.length + ' 条');
         };
         // Stop may run before the native transcript is flushed. Release the client before reading it.
-        const finished = write().catch(() => deps.log(client + ' 原生会话回写未完成'));
+        // Every finished turn is a delta: use a unique key so same-session turns merge only by concurrency,
+        // never by dedupe. The single-flight queue still serializes the actual SQLite writes.
+        const scheduled = deps.background
+          ? deps.background(`honcho:bridge:${client}:${input.sessionId}:${++writeSequence}`, write)
+          : write();
+        const finished = Promise.resolve(scheduled).then(() => undefined)
+          .catch(() => deps.log(client + ' 原生会话回写未完成'));
         writes.add(finished);
         void finished.finally(() => writes.delete(finished));
         return '';

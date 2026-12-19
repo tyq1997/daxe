@@ -14,6 +14,8 @@ const text = value => (typeof value === 'string' ? value : Array.isArray(value)
   ? value.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '').trim();
 const clean = value => value.replace(/daxe_agent_[\w-]{24,}|Bearer\s+[\w.-]{20,}|"(?:key|mcpKey|channel)"\s*:\s*"[\w-]{43,}"/gi, '[已隐藏授权凭据]');
 const iso = time => new Date(time || Date.now()).toISOString();
+// TAN-11223：远程批量同步分批上传后让出事件循环，避免长时间连续占用远端正向桥。
+const yieldToEventLoop = () => new Promise(resolve => setImmediate(resolve));
 
 // One authenticated envelope travels unchanged over LAN and HTTPS. Separate
 // keys for the two directions prevent a request being accepted as a response.
@@ -503,6 +505,7 @@ export function apply(ctx) {
     const { items } = await ctx.sessionController.list({}, timeout());
     const visible = items.filter(s => s.origin !== 'subagent' && !s.blank).slice(0, 20);
     for (const [index, item] of visible.entries()) {
+      if (index > 0) await yieldToEventLoop();
       if (stopped || identity !== config || item.running || synced.has(item.sessionId) && synced.get(item.sessionId) === item.updatedAt) continue;
       try {
         const session = await readSession(ctx, item);
@@ -510,6 +513,7 @@ export function apply(ctx) {
         // A single unusually long session must not reject the rest of the list.
         for (let i = 0; i < session.messages.length; i += 6) {
           await post(config, 'chat/sync', { sessions: [{ ...session, messages: session.messages.slice(i, i + 6) }] });
+          await yieldToEventLoop();
         }
         synced.set(item.sessionId, item.updatedAt);
         if (index < 5 && config.channel && config.shareMemory === true) {

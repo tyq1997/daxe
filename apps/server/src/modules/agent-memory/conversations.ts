@@ -1,4 +1,5 @@
 import type { NativeChatSnapshot } from '@daex/adapters';
+import { runInBatches } from '../../lib/background-queue.ts';
 import { cleanConversationText, projectNotes, type Catalog } from './conversation-projects.ts';
 import { personalMemoryWorkspace, type HonchoMemory, type MemoryRecord, type MemoryScopeKey } from './honcho.ts';
 
@@ -22,10 +23,11 @@ export async function saveConversation(memory: HonchoMemory, scope: MemoryScopeK
   adapter: string, snapshot: NativeChatSnapshot, catalog: Catalog, imported = false, allowed = () => true) {
   const { userId } = scope;
   const store = async (target: MemoryScopeKey, records: MemoryRecord[]) => {
-    for (let i = 0; i < records.length; i += 12) {
+    // TAN-11223：每批 12 条回写，批次之间让出事件循环，长时间历史同步不再连续占用主线程。
+    await runInBatches(records, 12, async (batch) => {
       if (!allowed()) throw new Error('会话记忆同步已停止');
-      await memory.rememberRecords(target, author, records.slice(i, i + 12));
-    }
+      await memory.rememberRecords(target, author, batch);
+    });
   };
   // 旧导入的全文已经保存在个人索引里，只补项目归纳。
   const originals = imported ? [] : conversationRecords(adapter, snapshot);
@@ -38,4 +40,3 @@ export async function saveConversation(memory: HonchoMemory, scope: MemoryScopeK
   }
   await store(personal, originals.slice(0, -12));
 }
-

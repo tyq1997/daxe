@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { buildApp } from '../app.ts';
 import { MetricsRegistry, normalizeRoute } from '../lib/metrics.ts';
@@ -168,4 +171,70 @@ test('重复样本检测器本身有效（负例自检）', () => {
   const problems = duplicateMetricDiagnostics(broken);
   assert.ok(problems.some((item) => item.includes('duplicate sample')));
   assert.ok(problems.some((item) => item.includes('duplicate HELP')));
+});
+
+test('慢请求告警只记录路由模板与耗时，不泄露路径参数、凭据、查询串或消息正文', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'daex-slow-request-'));
+  const logs: string[] = [];
+  const token = 'slow-probe-dashboard-token';
+  const credential = 'slow-probe-credential-SECRET';
+  const prompt = 'slow-probe-SECRET-PROMPT-不要写进日志';
+  let clock = 0;
+  let step = 600;
+  const now = () => {
+    clock += step;
+    return clock;
+  };
+  const app = buildApp({
+    env: {
+      AUTH_TOKEN: token,
+      LOG_LEVEL: 'warn',
+      DAEX_DB_PATH: join(dir, 'test.db'),
+      DAEX_BOOTSTRAP_DEFAULT_TEAM: '0',
+    },
+    loggerStream: { write: (line: string) => logs.push(line) },
+    observability: { registry: new MetricsRegistry(), rateLimit: false, now },
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  // 探针路由直接返回 200；只用来触发 onResponse 耗时统计与慢请求告警。
+  app.post('/api/chat/__slow_probe__/:conversationId', async () => ({ ok: true }));
+  app.get('/api/issues/__slow_probe__/:issueId', async () => ({ ok: true }));
+  app.get('/api/projects/__slow_probe__', async () => ({ ok: true }));
+  const headers = { 'x-daex-token': token };
+
+  const chat = await app.inject({
+    method: 'POST',
+    url: `/api/chat/__slow_probe__/${credential}?apiKey=${credential}`,
+    headers: { ...headers, 'x-api-key': credential },
+    payload: { prompt, content: prompt, token: credential },
+  });
+  assert.equal(chat.statusCode, 200, chat.body);
+  const issue = await app.inject({
+    method: 'GET',
+    url: `/api/issues/__slow_probe__/${credential}?q=${encodeURIComponent(prompt)}`,
+    headers,
+  });
+  assert.equal(issue.statusCode, 200, issue.body);
+  // 非 /api/chat/* 与 /api/issues/* 的慢请求不应触发本告警。
+  const other = await app.inject({ method: 'GET', url: '/api/projects/__slow_probe__', headers });
+  assert.equal(other.statusCode, 200, other.body);
+  // 低于 500ms 阈值的请求不告警。
+  step = 100;
+  const fast = await app.inject({ method: 'GET', url: '/api/issues/__slow_probe__/7', headers });
+  assert.equal(fast.statusCode, 200, fast.body);
+
+  const warnLines = logs.join('').split('\n').filter((line) => line.includes('慢请求告警'));
+  assert.equal(warnLines.length, 2, warnLines.join('\n'));
+  assert.ok(warnLines.every((line) => line.includes('"slowRequest":true')));
+  assert.ok(warnLines.some((line) => line.includes('"route":"/api/chat/__slow_probe__/:conversationId"')));
+  assert.ok(warnLines.some((line) => line.includes('"route":"/api/issues/__slow_probe__/:issueId"')));
+  assert.ok(warnLines.every((line) => line.includes('"durationMs":600')));
+  const allLogs = logs.join('');
+  assert.ok(!allLogs.includes(credential), '日志不应包含路径参数或凭据');
+  assert.ok(!allLogs.includes(token), '日志不应包含鉴权 token');
+  assert.ok(!allLogs.includes(prompt), '日志不应包含消息正文');
+  assert.ok(!allLogs.includes('apiKey='), '日志不应包含原始 query');
 });

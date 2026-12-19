@@ -1,4 +1,5 @@
 import type { DbHandle } from '../../db/client.ts';
+import { yieldToEventLoop } from '../../lib/background-queue.ts';
 import { nativeChatProvider, type AgentRecord } from '../chat/native-sessions.ts';
 import type { MemoryAccess } from './connections.ts';
 import { fingerprint, importedSnapshot, projectCatalog, type Catalog } from './conversation-projects.ts';
@@ -29,8 +30,11 @@ export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory,
       WHERE scope_id=? AND kind='session' AND lower(platform)=? ORDER BY updated_at DESC`)
       .all(personal, agent.adapterType.toLowerCase()) as Source[];
     let budget = 48;
+    let scanned = 0;
     for (const row of rows) {
       if (closing) break;
+      // TAN-11223：本地历史导入每 20 条让出一次事件循环，避免大批量读库拖住前台请求。
+      if (++scanned % 20 === 0) await yieldToEventLoop();
       const key = fingerprint([agent.id, auth.scope, 'import', row.source_key]);
       const revision = fingerprint([version, row.revision]);
       if (done(key, revision) || (retry.get(key) ?? 0) > Date.now()) continue;
@@ -63,8 +67,10 @@ export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory,
       if (!provider) return;
       const sessions = await provider.list(true, undefined, true);
       let budget = 8;
+      let scanned = 0;
       for (const session of sessions) {
         if (closing) break;
+        if (++scanned % 4 === 0) await yieldToEventLoop();
         const binding = access(agent.id, team, session.id);
         if (!binding) continue;
         catalog ??= projectCatalog(db(), binding.scope);
@@ -84,6 +90,7 @@ export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory,
           for (let page = 0; pending && page < 3 && allowed(); page++) {
             const older = await provider.read(session.id, pending.next);
             await saveConversation(memory(), binding.scope, binding.sourceIdentity, agent.adapterType, older, catalog, false, allowed);
+            await yieldToEventLoop();
             pending.seen.add(pending.next);
             if (older.historyCursor && pending.seen.has(older.historyCursor)) throw new Error('重复的历史游标');
             pending = older.historyCursor ? { next: older.historyCursor, seen: pending.seen } : undefined;
@@ -100,10 +107,9 @@ export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory,
         }
       }
     };
-    await Promise.all([
-      native().catch(() => failed('原生会话目录暂未同步到记忆库')),
-      auth && catalog && version && imports(agent, auth, catalog, version),
-    ]);
+    // TAN-11223：同一智能体内部也串行执行，避免原生会话与本地历史两路同时写记忆库。
+    await native().catch(() => failed('原生会话目录暂未同步到记忆库'));
+    if (auth && catalog && version) await imports(agent, auth, catalog, version);
   }
 
   async function run() {
@@ -113,7 +119,12 @@ export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory,
       FROM agents a JOIN agent_memory_connections m ON m.agent_id=a.id AND (m.team_id=a.team_id OR a.team_id IS NULL)
       WHERE a.enabled=1 AND a.scope='local' AND a.device_id IS NULL AND a.owner_user_id=m.user_id
         AND m.state='connected' AND m.consent='granted' AND m.write_policy='read_write'`).all() as unknown as AgentRecord[];
-    await Promise.all(agents.map(agent => syncAgent(agent).catch(() => failed('智能体的会话同步暂不可用'))));
+    // TAN-11223：逐智能体串行同步，每处理完一个让出事件循环，前台接口优先响应。
+    for (const agent of agents) {
+      if (closing) break;
+      await syncAgent(agent).catch(() => failed('智能体的会话同步暂不可用'));
+      await yieldToEventLoop();
+    }
   }
   return { run, hasBacklog: () => !closing && backlog, stop: () => { closing = true; } };
 }

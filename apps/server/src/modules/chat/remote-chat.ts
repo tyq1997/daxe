@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { NativeChatMessage, NativeChatSettings, NativeChatSnapshot, NativeChatSummary, NativeChatTurn } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
+import { runInBatches } from '../../lib/background-queue.ts';
 import type { AgentRecord } from './native-sessions.ts';
 
 export function ensureRemoteChatTables(db: DbHandle): void {
@@ -178,11 +179,19 @@ export interface RemoteSyncSessionInput {
   }>;
 }
 
-export function syncRemoteChatSessions(
+export interface RemoteChatSyncOptions {
+  /** 每批落库的写操作数（默认 40，限制在 1～50）；批次间让出事件循环。 */
+  batchSize?: number;
+  /** 批次间让步函数，默认 setImmediate；测试可注入计数替身。 */
+  yieldFn?: () => Promise<void>;
+}
+
+export async function syncRemoteChatSessions(
   db: DbHandle,
   agentId: string,
   sessions: RemoteSyncSessionInput[],
-): { sessions: number; messages: number } {
+  options: RemoteChatSyncOptions = {},
+): Promise<{ sessions: number; messages: number }> {
   ensureRemoteChatTables(db);
   const now = new Date().toISOString();
   const upsertSession = db.sqlite.prepare(`
@@ -198,25 +207,34 @@ export function syncRemoteChatSessions(
     VALUES (?, ?, ?, ?, ?, ?)
   `);
   let msgCount = 0;
-  db.sqlite.transaction(() => {
-    for (const s of sessions) {
-      const link = db.sqlite.prepare('SELECT session_id FROM remote_chat_links WHERE agent_id=? AND native_id=?')
-        .get(agentId, s.sessionId) as { session_id: string } | undefined;
-      const sessionId = link?.session_id ?? s.sessionId;
-      upsertSession.run(agentId, sessionId, s.title.slice(0, 120) || '远程会话', (s.cwd ?? '').slice(0, 500), s.updatedAt || now);
-      for (const m of s.messages ?? []) {
-        const res = insertMsg.run(
-          messageKey(agentId, sessionId, m.id),
-          agentId,
-          sessionId,
-          m.role,
-          m.content.slice(0, 32_000),
-          m.createdAt || now,
-        );
-        msgCount += res.changes;
-      }
+  // TAN-11223：不再把所有会话/消息放进一个长事务；按 20～50 条写操作小批次提交，
+  // 批次之间 setImmediate 让出事件循环，前台读接口可以在批次间隙被响应。
+  const batchSize = Math.max(1, Math.min(50, Math.floor(options.batchSize ?? 40)));
+  const pending: Array<() => void> = [];
+  for (const s of sessions) {
+    const link = db.sqlite.prepare('SELECT session_id FROM remote_chat_links WHERE agent_id=? AND native_id=?')
+      .get(agentId, s.sessionId) as { session_id: string } | undefined;
+    const sessionId = link?.session_id ?? s.sessionId;
+    const title = s.title.slice(0, 120) || '远程会话';
+    const cwd = (s.cwd ?? '').slice(0, 500);
+    const updatedAt = s.updatedAt || now;
+    pending.push(() => {
+      upsertSession.run(agentId, sessionId, title, cwd, updatedAt);
+    });
+    for (const m of s.messages ?? []) {
+      const id = messageKey(agentId, sessionId, m.id);
+      const content = m.content.slice(0, 32_000);
+      const createdAt = m.createdAt || now;
+      pending.push(() => {
+        msgCount += insertMsg.run(id, agentId, sessionId, m.role, content, createdAt).changes;
+      });
     }
-  })();
+  }
+  await runInBatches(pending, batchSize, (batch) => {
+    db.sqlite.transaction(() => {
+      for (const write of batch) write();
+    })();
+  }, options.yieldFn);
   return { sessions: sessions.length, messages: msgCount };
 }
 
