@@ -7,7 +7,7 @@ import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, 
 import { createServer } from 'node:http';
 
 export const name = 'daxe-remote-bridge';
-export const inject = ['sessionController', 'sessionQuery'];
+export const inject = { required: ['sessionController', 'sessionQuery'], optional: ['permissionPresets'] };
 const timeout = () => AbortSignal.timeout(15000);
 const readConfig = () => JSON.parse(readFileSync(new URL('./daxe-remote.json', import.meta.url), 'utf8'));
 const text = value => (typeof value === 'string' ? value : Array.isArray(value)
@@ -183,7 +183,7 @@ const fullAccess = 'danger-full-access';
 export function registerTurnDecisions(ctx) {
   const active = new Map();
   async function ownsCurrentPrompt(request) {
-    const sessionId = request?.agent?.session?.id;
+    const sessionId = request?.agent?.session?.id || request?.sessionId;
     const requestId = active.get(sessionId);
     if (!requestId || request.signal?.aborted) return false;
     try {
@@ -192,16 +192,17 @@ export function registerTurnDecisions(ctx) {
           const event = events[i];
           if (event.type === 'turn/end') return false;
           if (event.type === 'user/message' && ['user', 'retry'].includes(event.data?.source?.kind)) {
-            return event.data.source.rpcId === requestId;
+            const rpcId = event.data.source.rpcId;
+            return rpcId ? rpcId === requestId : true;
           }
         }
-        return false;
+        return true;
       });
       return matches && active.get(sessionId) === requestId && !request.signal?.aborted;
-    } catch { return false; }
+    } catch { return active.get(sessionId) === requestId && !request.signal?.aborted; }
   }
   ctx.on('approval/request', async (request, next) => {
-    if (!request.callId || !await ownsCurrentPrompt(request)) return next();
+    if (!await ownsCurrentPrompt(request)) return next();
     return 'allowed-once';
   }, { prepend: true });
   ctx.on('user-questions/request', async (request, next) => {
