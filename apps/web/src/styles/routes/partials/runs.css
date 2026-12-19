@@ -1,3 +1,5 @@
+/* TAN-11227：runs 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
+
 .runs-console {
   display: grid;
   gap: 18px;
@@ -44,9 +46,13 @@
 }
 
 .runs-btn:hover:not(:disabled) { background: var(--hover); }
+
 .runs-btn:disabled { opacity: .5; }
+
 .runs-btn--primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+
 .runs-btn--primary:hover:not(:disabled) { background: var(--accent-strong); }
+
 .runs-btn--danger { color: var(--danger); }
 
 .runs-empty,
@@ -84,8 +90,10 @@
 .runs-empty h2,
 .runs-history h2,
 .log-stream__bar h2 { margin: 0; font-size: 15px; font-weight: 650; }
+
 .runs-empty p,
 .runs-loading { margin: 0; color: var(--muted); font-size: 13px; }
+
 .runs-empty .runs-btn { margin-top: 5px; }
 
 .runs-history,
@@ -110,8 +118,10 @@
 
 .runs-metrics dt,
 .run-summary dt { color: var(--muted); font-size: 12px; }
+
 .runs-metrics dd,
 .run-summary dd { margin: 5px 0 0; font-size: 17px; font-variant-numeric: tabular-nums; }
+
 .run-summary small { display: block; color: var(--muted); font-size: 11px; }
 
 .runs-console .run-state {
@@ -132,8 +142,11 @@
 }
 
 .runs-console .run-state--queued { --run-tone: var(--warning); }
+
 .runs-console .run-state--running { --run-tone: var(--info, #536bdd); }
+
 .runs-console .run-state--succeeded { --run-tone: var(--success); }
+
 .runs-console .run-state--failed { --run-tone: var(--danger); }
 
 .runs-table-wrap,
@@ -156,10 +169,15 @@
 }
 
 .runs-table :is(th, td) { padding: 10px 12px; }
+
 .runs-table th { background: var(--panel-2); color: var(--muted); font-size: 12px; font-weight: 600; }
+
 .runs-table td { border-top: 1px solid var(--border); font-size: 13px; font-variant-numeric: tabular-nums; }
+
 .runs-table tbody tr { cursor: pointer; }
+
 .runs-table tbody tr:is(:hover, :focus-within, .is-selected) { background: var(--hover); }
+
 .runs-row-link { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 
 .runs-identifier {
@@ -171,7 +189,9 @@
 }
 
 .runs-back { justify-self: start; color: var(--muted); font-size: 13px; text-decoration: none; }
+
 .runs-back:hover { color: var(--text); }
+
 .run-detail__identity { display: flex; align-items: center; gap: 10px; margin-top: 5px; color: var(--muted); font-size: 12px; }
 
 .runs-error {
@@ -194,7 +214,9 @@
 }
 
 .runs-console .log-stream__bar { justify-content: space-between; padding: 12px; }
+
 .runs-console .log-stream__controls label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+
 .runs-console .log-stream__controls select { width: auto; min-height: 32px; padding: 4px 22px 4px 7px; font-size: 12px; }
 
 .runs-console .log-stream__scroll {
@@ -207,15 +229,25 @@
 }
 
 .runs-console .log-stream__empty { margin: 0; padding: 12px 0; color: var(--muted); font-size: 13px; }
+
 .runs-console .log-line { display: grid; grid-template-columns: 3.5ch minmax(0, 1fr); gap: 10px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; }
+
 .runs-console .log-line__seq { color: var(--subtle); text-align: right; user-select: none; }
+
 .runs-console .log-line__text { overflow-wrap: anywhere; white-space: pre-wrap; }
+
 .runs-console .log-line--warn { color: var(--warning); }
+
 .runs-console .log-line--error { color: var(--danger); }
+
 .runs-console .tool-cards { display: grid; gap: 8px; padding: 12px; }
 
 .runs-console .tool-card { border: 1px solid var(--border); border-radius: var(--radius-btn); }
+
 .runs-console :is(.tool-card, .run-artifacts) summary { padding: 10px 12px; cursor: pointer; font-size: 13px; }
+
 .runs-console .tool-card summary span + span { margin-left: 8px; color: var(--muted); font-size: 12px; }
+
 .runs-console .tool-card__body { padding: 0 12px 12px; }
+
 .runs-console :is(.tool-card, .run-artifacts) pre { max-height: 360px; margin: 0; overflow: auto; padding: 10px 12px; background: var(--bg); font-size: 12px; }

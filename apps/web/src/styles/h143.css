@@ -54,28 +54,6 @@ body {
   background: var(--h143-bg);
 }
 
-.team-avatar {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, #7b6cf0, #5b4bd6);
-  color: #fff;
-  font-weight: 700;
-}
-
-.team-name {
-  color: var(--h143-text);
-  font-weight: 650;
-}
-
-.team-sub {
-  color: var(--h143-muted);
-  font-size: 11px;
-}
-
 .sidebar-nav {
   display: flex;
   flex-direction: column;
@@ -127,30 +105,12 @@ body {
   letter-spacing: 0.04em;
 }
 
-.sidebar-foot {
-  margin-top: auto;
-  border-top: 1px solid var(--h143-border);
-  padding-top: 10px;
-}
-
 /* ---------- Topbar ---------- */
 .topbar {
   height: 64px;
   background: var(--h143-surface);
   border-bottom: 1px solid var(--h143-border);
   padding: 0 20px;
-}
-
-.search-box {
-  background: var(--h143-surface);
-  border: 1px solid var(--h143-border);
-  border-radius: var(--radius-input);
-  height: 36px;
-}
-
-.search-box:focus-within {
-  border-color: var(--h143-purple);
-  box-shadow: 0 0 0 3px rgba(108, 92, 231, 0.14);
 }
 
 .icon-btn {

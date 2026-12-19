@@ -1,0 +1,238 @@
+/* TAN-11227：onboarding 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
+
+.onboarding__backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); }
+
+.onboarding__panel {
+  position: relative;
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  box-sizing: border-box;
+}
+
+@media (max-width: 1023px) {
+  .onboarding__panel { width: min(520px, calc(100vw - 20px)); max-height: calc(100dvh - 20px); }
+}
+
+.onboarding__header { display: flex; justify-content: space-between; align-items: center; }
+
+.onboarding__progress { font-size: 12px; color: var(--muted); }
+
+.onboarding__skip { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 12px; }
+
+.onboarding__dots { display: flex; gap: 6px; list-style: none; padding: 0; margin: 12px 0; }
+
+.onboarding__dots li { width: 28px; height: 4px; border-radius: 2px; background: var(--border); }
+
+.onboarding__dots li.is-done { background: var(--accent); opacity: 0.6; }
+
+.onboarding__dots li.is-active { background: var(--accent); }
+
+.onboarding__title { font-size: 18px; margin: 8px 0; }
+
+.onboarding__desc { font-size: 13px; color: var(--muted); line-height: 1.6; }
+
+.onboarding__error { font-size: 12px; color: var(--danger); }
+
+.onboarding__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+.onboarding__primary {
+  background: var(--accent);
+  color:var(--on-accent);
+  border: 0;
+  border-radius: 6px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.onboarding__primary:disabled { opacity: .45; cursor: not-allowed; }
+
+.wizard-scan-progress { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
+
+.wizard-scan-progress progress { accent-color: var(--accent); width: 100%; height: 8px; }
+
+.wizard-step--agent { display: flex; flex-direction: column; gap: 12px; }
+
+.wizard-field { display: flex; flex-direction: column; gap: 6px; }
+
+.wizard-field__label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wizard-field__required {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--warning);
+  border: 1px solid rgba(255, 184, 107, 0.45);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 18px;
+}
+
+.wizard-select-wrap { position: relative; }
+
+.wizard-select {
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 38px 10px 12px;
+  font-size: 14px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.wizard-select:hover { border-color: var(--accent); background: rgba(255, 255, 255, 0.04); }
+
+.wizard-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px rgba(88, 166, 255, 0.18);
+}
+
+.wizard-select:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.wizard-select__arrow {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.wizard-field__hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+
+.wizard-preset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.wizard-preset__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.wizard-preset__desc { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+
+.wizard-preset__detail { margin: 0; font-size: 11px; color: var(--warning); word-break: break-all; }
+
+.wizard-badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.wizard-badge.is-checking { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+
+.wizard-badge.is-installed { color: #7ee787; border-color: rgba(126, 231, 135, 0.5); background: rgba(126, 231, 135, 0.08); }
+
+.wizard-badge.is-missing { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: rgba(255, 154, 154, 0.08); }
+
+.wizard-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.wizard-button {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.wizard-button:hover { border-color: var(--accent); }
+
+.wizard-button.is-primary { background: var(--accent); border-color: var(--accent); color:var(--on-accent); }
+
+.wizard-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.wizard-button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.wizard-path-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+.wizard-path-row input { flex: 1 1 220px; min-width: 0; }
+
+.wizard-path-row .wizard-button { flex: none; white-space: nowrap; }
+
+.wizard-step .agent-editor__memory-import { border: 0; margin: 10px 0; padding: 0; min-width: 0; }
+
+.wizard-step .agent-editor__memory-import select, .wizard-step .agent-editor__memory-import textarea { width: 100%; }
+
+.wizard-batch-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wizard-batch-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  cursor: pointer;
+  transition: border-color .14s ease, background .14s ease;
+}
+
+.wizard-batch-item:hover:not(.is-disabled) {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+
+.wizard-batch-item.is-checked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.wizard-batch-item.is-disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.wizard-batch-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  text-align: left;
+}
+
+.wizard-batch-meta strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wizard-batch-meta small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* 从 input.css 补迁：共享 token 误判但仅该路由使用的规则。 */
+.wizard-step .agent-editor__memory-import input[type=checkbox] { width: auto; min-height: 0; }

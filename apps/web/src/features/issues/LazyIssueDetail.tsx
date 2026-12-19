@@ -1,8 +1,13 @@
 import { Suspense, createElement, lazy } from 'react';
+import { ensureRouteStyle } from '../../lib/route-style.ts';
 import type { IssueDetailProps } from './IssueDetail.tsx';
 
 const IssueDetailChunk = lazy(() =>
-  import('./IssueDetail.tsx').then((module) => ({ default: module.IssueDetail })),
+  Promise.all([
+    import('./IssueDetail.tsx'),
+    ensureRouteStyle('issue-detail'),
+    ensureRouteStyle('review'),
+  ]).then(([module]) => ({ default: module.IssueDetail })),
 );
 
 /**

@@ -4,7 +4,7 @@
 // 注意：这里用 esbuild CLI（stdio 继承）而不是 JS API：JS API 会以管道 spawn
 // 常驻 service，在受限沙箱/CI 里可能 EPERM；CLI + stdio:inherit 更稳。
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -28,6 +28,21 @@ run(bin('../../node_modules/.bin/tailwindcss'), [
   'dist/styles.css',
   '--minify',
 ]);
+
+// TAN-11227：重页面路由样式独立编译到 dist/styles/，由前端 ensureRouteStyle 按需挂载。
+const routeStyles = readdirSync(resolve(root, 'src/styles/routes'))
+  .filter((name) => name.endsWith('.css'))
+  .sort();
+mkdirSync(resolve(root, 'dist/styles'), { recursive: true });
+for (const name of routeStyles) {
+  run(bin('../../node_modules/.bin/tailwindcss'), [
+    '-i',
+    `src/styles/routes/${name}`,
+    '-o',
+    `dist/styles/${name}`,
+    '--minify',
+  ]);
+}
 
 run(process.execPath, [
   resolve(root, '../../node_modules/esbuild/bin/esbuild'),

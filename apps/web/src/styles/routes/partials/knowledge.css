@@ -1,0 +1,79 @@
+/* TAN-11227：knowledge 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
+
+.kb-linked-document { margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+
+.kb-linked-document__head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+
+.kb-linked-document__head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+
+.kb-linked-document__head small { overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+
+.kb-linked-document__body { max-height: 220px; margin: 8px 0 0; overflow: auto; color: var(--muted); font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+
+.memory-library { max-width: 920px; }
+
+.memory-library > :is(.kb-page, .workflow-page) { padding: 0; }
+
+.memory-library > h1 { margin: 0 0 14px; font-size: 25px; font-weight: 650; }
+
+.memory-library__tabs, .memory-library__scope { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
+
+.memory-library__tabs [aria-pressed="true"] { background: var(--selected, #e9e9e7); font-weight: 600; }
+
+.memory-library__scope label, .memory-library__editor label { display: grid; gap: 5px; }
+
+.memory-library__scope select { width: 100%; max-width: min(340px, 75vw); }
+
+.memory-library__copy { display: grid; justify-items: start; gap: 6px; margin-top: 12px; }
+
+.memory-library__copy .memory-library__scope { margin-bottom: 0; }
+
+.memory-library__columns { display: grid; grid-template-columns: minmax(225px, 2fr) minmax(0, 3fr); gap: 12px; align-items: start; }
+
+.memory-library__index, .memory-library__entry { padding: 16px; min-width: 0; }
+
+.memory-library__index h2, .memory-library__entry h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+
+.memory-library__search, .memory-library__paging { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+
+.memory-library__search input { flex: 1 1 120px; min-width: 0; }
+
+.memory-library__index ul { padding: 0; margin: 0; list-style: none; }
+
+.memory-library__row { display: grid; width: 100%; gap: 2px; padding: 8px 9px; text-align: left; border-radius: 6px; }
+
+.memory-library__row:hover, .memory-library__row[aria-current="true"] { background: var(--selected, #e9e9e7); }
+
+.memory-library__row span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.memory-library__entry p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.memory-library__entry time, .memory-library__row time, .memory-library__row small { display: block; color: var(--muted); font-size: 12px; }
+
+.memory-library__entry time { margin-bottom: 10px; }
+
+.memory-library__paging { margin: 9px 0 0; }
+
+.memory-library__editor { display: grid; gap: 8px; justify-items: start; margin-top: 12px; }
+
+.memory-library__editor label { width: 100%; }
+
+.memory-library__toolbar, .memory-library__upload { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.memory-library__toolbar { justify-content: space-between; margin-bottom: 10px; }
+
+.memory-library__toolbar .memory-library__search, .memory-library__toolbar .memory-library__tabs { margin: 0; }
+
+.memory-library__guide { border: 1px solid var(--border); border-radius: 8px; margin: 4px 0 10px; }
+
+.memory-library__guide-link { display: inline-block; margin-top: 8px; text-decoration: underline; }
+
+.memory-library__upload label { position: relative; width: auto; cursor: pointer; }
+
+.memory-library__upload label:focus-within { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.memory-library__upload input[type="file"] { position: absolute; opacity: 0; width: 1px; height: 1px; overflow: hidden; }
+
+@media (max-width: 900px) {
+  .memory-library__columns { grid-template-columns: minmax(0, 1fr); }
+}
