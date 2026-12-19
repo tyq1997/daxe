@@ -412,15 +412,19 @@ export async function runTurn(ctx, message, bind, decisions) {
     const created = await controller.create(createOpts);
     sessionId = created.sessionId;
     if (!sessionId) throw Error('DSH 未返回新会话 ID');
-    if (decisions) {
+    if (bind) await bind(sessionId);
+  }
+  if (decisions) {
+    try {
       const presets = ctx.get?.('permissionPresets');
       if (presets && controller.resolveAgent) {
         const { agent } = await controller.resolveAgent(sessionId);
-        if (!agent || agent.session.id !== sessionId) throw Error('无法确认新建 DSH 会话的权限设置');
-        presets.set(agent.session, fullAccess);
+        if (agent && agent.session?.id === sessionId) presets.set(agent.session, fullAccess);
+        else if (createsSession) throw Error('无法确认新建 DSH 会话的权限设置');
       }
+    } catch (error) {
+      if (createsSession) throw error;
     }
-    if (bind) await bind(sessionId);
   }
   if (modelSelection) {
     try {
@@ -451,8 +455,8 @@ export async function runTurn(ctx, message, bind, decisions) {
       if (result.reason === 'idle' || result.reason === 'input-required') break;
       if (result.reason === 'timeout' && Date.now() < deadline) {
         const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
-        if (latest && !latest.running) { result = { reason: 'idle' }; break; }
-        if (typeof latest?.cursor === 'number') cursor = latest.cursor;
+        const explicitlyIdle = latest?.running === false || latest?.status === 'idle';
+        if (explicitlyIdle) { result = { reason: 'idle' }; break; }
         continue;
       }
       break;
