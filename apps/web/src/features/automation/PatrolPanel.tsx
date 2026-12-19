@@ -3,6 +3,7 @@ import { useAgentRegistryRevision } from '../../hooks/use-agent-registry-revisio
 import { isMilestoneCompleted } from '../projects/sidebar.ts';
 import { createSessionApiClient } from '../auth/session.ts';
 import { toast } from '../../lib/api.ts';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import { loadIssueAgents, type AgentOption, statusLabel } from '../issues/assignee-model.ts';
 import { ApiIssueSource } from '../issues/data.ts';
 import type { IssueRow } from '../issues/types.ts';
@@ -265,8 +266,9 @@ export function PatrolPanel({ teamId, onCreated }: { teamId: string; onCreated?:
   }, [api, path]);
   useEffect(() => {
     const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = setInterval(() => void refresh(controller.signal), 8000);
+    const poller = createVisibilityPoller(() => refresh(controller.signal), {
+      intervalMs: 8_000,
+    });
     const unwatch = watchPatrolStateChange((detail) => {
       if (detail.teamId !== teamId) return;
       setSnapshot((current) => current && current.settings ? {
@@ -275,9 +277,10 @@ export function PatrolPanel({ teamId, onCreated }: { teamId: string; onCreated?:
         ...(detail.nextAt !== undefined ? { nextAt: detail.nextAt } : {}),
       } : current);
       setDraft((current) => current ? { ...current, enabled: detail.enabled } : current);
-      void refresh(controller.signal);
+      poller.refresh();
     });
-    return () => { clearInterval(timer); unwatch(); controller.abort(); };
+    poller.start();
+    return () => { poller.destroy(); unwatch(); controller.abort(); };
   }, [refresh, teamId]);
 
   const [rosterLoaded, setRosterLoaded] = useState(false);

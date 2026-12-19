@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, createKbApi, type Collection, type KbApi, type KbDocument, type KbSource } from './api.ts';
 import { WorkflowSymbol } from '../../components/icons/WorkflowSymbol.ts';
 import { createApiClient } from '../../lib/api.ts';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import { classifyWorkflowAccess, TeamAccessPrompt, type TeamAccessPromptProps } from '../../components/TeamAccessPrompt.tsx';
 import { CollectionList, SearchPanel, SourceStatusList, UploadDropzone } from './components.tsx';
 import { loadScopedOverrides, saveScopedOverride, visibleCollections, type KbPermissions, type Scope } from './scope.ts';
@@ -154,9 +155,9 @@ function Documents({
     setSources([]);
     setSourceError('');
     if (!activeName) return;
-    void refreshSources();
-    const timer = setInterval(() => void refreshSources(), pollMs);
-    return () => { sourceRequest.current++; clearInterval(timer); };
+    const poller = createVisibilityPoller(refreshSources, { intervalMs: pollMs });
+    poller.start();
+    return () => { sourceRequest.current++; poller.destroy(); };
   }, [activeName, refreshSources, pollMs]);
 
   // 可见集合变化（权限变化/删除）后，activeId 若已不可见则重置到第一个可见项。

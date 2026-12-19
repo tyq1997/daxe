@@ -37,6 +37,7 @@ import {
   viewContextKey,
 } from './views.ts';
 import { ApiIssueSource, type IssueSource } from './data.ts';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import {
   extractIssueParam,
   fetchIssueByReference,
@@ -502,23 +503,23 @@ export function IssueListView({
   useEffect(() => {
     if (source || state !== 'ready') return;
     const abort = new AbortController();
-    let refreshing = false;
-    const refresh = () => {
-      if (document.hidden || refreshing) return;
-      refreshing = true;
-      void controller.current.refreshIssues(abort.signal).catch(() => undefined).finally(() => { refreshing = false; });
-    };
-    const timer = window.setInterval(refresh, 8000);
-    window.addEventListener('focus', refresh);
-    // TAN-11178：后台 worker 拉到手机端变更后广播，立即刷新而不是等下一轮轮询。
-    window.addEventListener('daex:sync-changes', refresh);
-    document.addEventListener('visibilitychange', refresh);
+    // TAN-11220：同步通知/焦点优先触发刷新，30s 轮询仅作低频兜底；隐藏时暂停。
+    const poller = createVisibilityPoller(
+      () => controller.current.refreshIssues(abort.signal).catch(() => undefined),
+      { intervalMs: 30_000, runOnStart: false },
+    );
+    const wake = () => poller.request();
+    const refreshNow = () => poller.refresh();
+    window.addEventListener('focus', wake);
+    // TAN-11178：后台 worker 拉到手机端变更后广播，立即刷新而不是等下一轮轮询；
+    // poller 的单飞约束保证通知密集时也不会并发叠加。
+    window.addEventListener('daex:sync-changes', refreshNow);
+    poller.start();
     return () => {
+      poller.destroy();
       abort.abort();
-      window.clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener('daex:sync-changes', refresh);
-      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', wake);
+      window.removeEventListener('daex:sync-changes', refreshNow);
     };
   }, [source, state, contextKey]);
 

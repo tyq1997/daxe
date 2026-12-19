@@ -8,7 +8,8 @@ import { buildCapacityProps, PatrolTasks } from '../src/features/automation/Patr
 import type { PatrolCapacityRow, PatrolQuotaStatus, PatrolSnapshot } from '../src/features/automation/patrol-api.ts';
 
 function setupDom(t: TestContext) {
-  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+  // 模拟可见页面；jsdom 默认 prerender 会被 TAN-11220 的可见性轮询按设计暂停。
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { window } = dom;
   const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
   for (const [name, value] of Object.entries(globals)) {

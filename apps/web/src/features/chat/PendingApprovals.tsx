@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { ApprovalCard, type ApprovalDecision } from './ApprovalCard.tsx';
+import { useVisibilityInterval } from '../../lib/visibility-poll.ts';
 
 export { createApprovalsSource, toAssessment } from './approvals-source.ts';
 export type { ApprovalsSource, ConfirmationItem } from './approvals-source.ts';
@@ -20,21 +21,35 @@ export function PendingApprovals({
   const [items, setItems] = useState<ConfirmationItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [decided, setDecided] = useState<Record<string, ApprovalDecision>>({});
+  // TAN-11220：没有待审批项时退避到 10s，有待审批项或窗口重新聚焦时恢复 pollMs。
+  const [idle, setIdle] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const api = source ?? createApprovalsSource();
-      setItems(await api.list());
+      const next = await api.list();
+      setItems(next);
+      setIdle(next.length === 0);
     } catch {
       // 轮询失败不打断对话
     }
   }, [source]);
 
+  const poller = useVisibilityInterval(load, idle ? Math.max(pollMs, 10_000) : pollMs);
+
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), pollMs);
-    return () => clearInterval(timer);
-  }, [load, pollMs]);
+    const wake = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setIdle(false);
+      poller.request();
+    };
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+  }, [poller]);
 
   if (items.length === 0) return null;
   const item = items[0]!;

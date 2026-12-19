@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createSessionApiClient } from '../auth/session.ts';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import { formatPatrolDate, patrolPath, processingTime, type PatrolTask } from './patrol-api.ts';
 import { patrolTaskStatusLabel } from './patrol-labels.ts';
 
@@ -20,9 +21,9 @@ export function usePatrolIssueStatus(teamKeys: string) {
       ));
       if (!controller.signal.aborted) setStatus(new Map(rows.flat().map((task) => [task.issueId, task])));
     };
-    void refresh();
-    const timer = setInterval(() => void refresh(), 8000);
-    return () => { clearInterval(timer); controller.abort(); };
+    const poller = createVisibilityPoller(refresh, { intervalMs: 8_000 });
+    poller.start();
+    return () => { poller.destroy(); controller.abort(); };
   }, [teamKeys]);
   return status;
 }

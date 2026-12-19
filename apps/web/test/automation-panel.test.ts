@@ -23,7 +23,9 @@ test('新建轮巡换项目并仅选一个执行智能体时不携带上次的�
 });
 
 test('自动化默认打开团队轮巡，切换轮巡视图保留配置草稿且不会请求旧调度接口', async (t) => {
-  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+  // 这些用例模拟用户可见的页面；jsdom 默认 visibilityState=prerender，
+  // 会让 TAN-11220 的可见性轮询按设计暂停。
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { window } = dom;
   const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
   for (const [name, value] of Object.entries(globals)) {
@@ -142,7 +144,7 @@ test('自动化默认打开团队轮巡，切换轮巡视图保留配置草稿�
 });
 
 test('TAN-11163：并发与设备负载视图区分有效上限 0 与未知，并展示新鲜度与排队理由', async (t) => {
-  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { window } = dom;
   const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
   for (const [name, value] of Object.entries(globals)) {
@@ -249,7 +251,7 @@ test('TAN-11163：并发与设备负载视图区分有效上限 0 与未知，�
 });
 
 test('新建轮巡成功后弹出成功反馈并自动跳转到轮巡任务界面', async (t) => {
-  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { window } = dom;
   const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
   for (const [name, value] of Object.entries(globals)) {

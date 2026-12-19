@@ -40,6 +40,7 @@ import { mountAdminUsers } from './features/admin/AdminUsers.ts';
 import { mountAdminMessages } from './features/admin/AdminMessages.ts';
 import { FeedbackForm, FeedbackInbox } from './features/admin/Feedback.tsx';
 import { initLanguage, language, saveLanguage, t } from './lib/language.ts';
+import { createVisibilityPoller } from './lib/visibility-poll.ts';
 import { loadIssueAgents } from './features/issues/assignee-model.ts';
 import { watchAgentRegistry } from './lib/agent-registry-events.ts';
 import { mountConnectionSettings } from './features/settings/connection/index.ts';
@@ -2203,11 +2204,16 @@ function setWorkspaceTeams(teams: SidebarTeamItem[]): void {
   }
 }
 window.addEventListener(AUTH_CHANGED_EVENT, renderAuthSlot);
-window.addEventListener('daex:inbox-updated', () => { void refreshInboxBadge(); });
-window.addEventListener('hashchange', () => { void refreshInboxBadge(); });
-window.addEventListener('focus', () => { if (authIsLoggedIn()) void refreshInboxBadge(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && authIsLoggedIn()) void refreshInboxBadge(); });
-window.setInterval(() => { if (authIsLoggedIn()) void refreshInboxBadge(); }, 15_000);
+// TAN-11220：收件箱已有 SSE（daex:inbox-updated）；轮询降为 30s 兜底，隐藏时暂停，
+// 事件/焦点/回前台统一交给 poller 管理（单飞 + 冷却抖动）。
+const inboxBadgePoller = createVisibilityPoller(refreshInboxBadge, {
+  intervalMs: 30_000,
+  runOnStart: false,
+});
+inboxBadgePoller.start();
+window.addEventListener('daex:inbox-updated', () => { inboxBadgePoller.refresh(); });
+window.addEventListener('hashchange', () => { inboxBadgePoller.refresh(); });
+window.addEventListener('focus', () => { inboxBadgePoller.request(); });
 
 async function refreshInboxBadge(): Promise<void> {
   const badge = document.querySelector<HTMLElement>('#topbar-inbox-badge');
@@ -2269,10 +2275,8 @@ function startAutoSyncStatusWatcher(): void {
       // 未登录/服务未就绪时不打扰用户；下一轮再试。
     }
   };
-  void tick();
-  window.setInterval(() => {
-    void tick();
-  }, 5_000);
+  const poller = createVisibilityPoller(tick, { intervalMs: 5_000 });
+  poller.start();
 }
 
 startAutoSyncStatusWatcher();

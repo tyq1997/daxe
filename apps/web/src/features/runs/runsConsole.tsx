@@ -2,6 +2,7 @@ import { mountReact } from '../../lib/mount-react.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Root } from 'react-dom/client';
 import { defaultToken } from '../../lib/api.ts';
+import { useVisibilityInterval } from '../../lib/visibility-poll.ts';
 import { createRunApi, type RunEvent, type RunView } from './api.ts';
 import { RunList } from './RunList.tsx';
 import { RunDetail } from './RunDetail.tsx';
@@ -53,12 +54,16 @@ export function RunsConsole({ runId, api: apiProp, onOpenRun }: RunsConsoleProps
       });
   }, [api]);
 
+  const listPoller = useVisibilityInterval(() => loadList(), 5_000, {
+    enabled: !runId,
+    runOnStart: false,
+  });
+
   useEffect(() => {
     if (runId) return;
-    loadList(true);
-    const timer = window.setInterval(() => loadList(), 5000);
-    return () => window.clearInterval(timer);
-  }, [runId, loadList]);
+    setListLoading(true);
+    listPoller.refresh();
+  }, [listPoller, runId]);
 
   useEffect(() => {
     if (!runId) return;

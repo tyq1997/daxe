@@ -1,5 +1,6 @@
 import { createElement, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement } from 'react';
 import { createApiClient } from '../../lib/api.ts';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import { classifyWorkflowAccess, type WorkflowAccess } from '../../components/TeamAccessPrompt.tsx';
 import { describeApproval } from './logic.ts';
 
@@ -192,9 +193,9 @@ export function usePendingApprovals(pollMs = 5000, enabled = true) {
 
   useEffect(() => {
     if (!enabled || requiredAccess) return;
-    void refresh();
-    const timer = setInterval(() => void refresh(), pollMs);
-    return () => { latest.current++; clearInterval(timer); };
+    const poller = createVisibilityPoller(refresh, { intervalMs: pollMs });
+    poller.start();
+    return () => { latest.current++; poller.destroy(); };
   }, [enabled, requiredAccess, pollMs, refresh]);
 
   return { tickets, refresh, error, requiredAccess, loading };

@@ -1,6 +1,7 @@
 /** 设备管理面板（M8-1）：配对码、设备列表（在线/延迟/版本）、吊销。 */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import {
   createDevicesApi,
   deviceLatencyLabel,
@@ -38,10 +39,13 @@ export function DevicesPanel({ api, pollMs = 5_000 }: DevicesPanelProps): JSX.El
   }, [client]);
 
   useEffect(() => {
-    void refresh();
-    if (!pollMs || pollMs <= 0) return;
-    const timer = setInterval(() => void refresh(), pollMs);
-    return () => clearInterval(timer);
+    if (!pollMs || pollMs <= 0) {
+      void refresh();
+      return;
+    }
+    const poller = createVisibilityPoller(refresh, { intervalMs: pollMs });
+    poller.start();
+    return () => poller.destroy();
   }, [refresh, pollMs]);
 
   const createPairing = async (): Promise<void> => {
