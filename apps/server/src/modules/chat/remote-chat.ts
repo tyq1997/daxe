@@ -375,9 +375,10 @@ export async function waitForRemoteChatOutbox(
         accepted = true;
         lastUpdatedAt = row.updatedAt;
         options.onAccepted?.();
+        options.onProgress?.({ kind: 'tool', detail: 'remote-accepted' });
       } else if (row.updatedAt !== lastUpdatedAt) {
         lastUpdatedAt = row.updatedAt;
-        options.onProgress?.({ kind: 'status', detail: 'remote-heartbeat' });
+        options.onProgress?.({ kind: 'tool', detail: 'remote-running' });
       }
     } else if (row.status === 'done') {
       if (!accepted) options.onAccepted?.();
