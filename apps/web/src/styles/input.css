@@ -2476,6 +2476,8 @@ button.secondary:hover,
   color: var(--subtle);
   font-size: 11.5px;
   text-align: center;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 24px;
 }
 
 .chat-message {
@@ -2483,6 +2485,18 @@ button.secondary:hover,
   flex-direction: column;
   align-items: flex-start;
   margin: 6px 0;
+  /* TAN-11222：远离视口的历史消息跳过布局/绘制，保留 DOM 以支持 Ctrl+F 与无障碍。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
+.chat-message--user { contain-intrinsic-size: auto 80px; }
+
+.chat-message--tool { contain-intrinsic-size: auto 120px; }
+
+.chat-message[data-status="streaming"] {
+  /* 流式输出与底部跟随始终参与布局，避免估算高度滞后。 */
+  content-visibility: visible;
 }
 
 .chat-message--user {

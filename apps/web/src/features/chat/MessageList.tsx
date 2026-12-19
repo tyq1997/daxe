@@ -193,16 +193,23 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           const day = days[index] ?? '';
           const previous = index > 0 ? (days[index - 1] ?? null) : null;
           return (
-            <MessageRow
+            <div
               key={message.id}
-              message={message}
-              showDate={day !== previous}
-              day={day}
-              copied={copiedId === message.id}
-              onCopy={copy}
-              onRetry={onRetry}
-              references={references}
-            />
+              className={`message-row message-row--${message.role}${message.status === 'streaming' ? ' is-streaming' : ''}`}
+              data-message-row={message.id}
+              data-role={message.role}
+              data-status={message.status}
+            >
+              <MessageRow
+                message={message}
+                showDate={day !== previous}
+                day={day}
+                copied={copiedId === message.id}
+                onCopy={copy}
+                onRetry={onRetry}
+                references={references}
+              />
+            </div>
           );
         })}
       </div>

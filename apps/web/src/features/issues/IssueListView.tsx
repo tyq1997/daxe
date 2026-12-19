@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { useVirtualWindow } from './virtual-window.ts';
 import { avatarColor, initials } from './assignee-model.ts';
 import {
   ALL_COLUMNS,
@@ -80,7 +80,7 @@ export interface IssueListViewProps {
   issuesApi?: ReturnType<typeof createIssueApi>;
   /** TAN-11011：测试可注入标签组 API；缺省走真实 /api/label-groups。 */
   groupApi?: ReturnType<typeof createLabelGroupApi>;
-  /** 关闭虚拟滚动（jsdom 无布局测量时用）。 */
+  /** 大列表默认启用轻量窗口化；显式 false 可回退为全量渲染（小列表/jsdom 回归用）。 */
   virtualize?: boolean;
   /** TAN-11004：团队状态配置（列名、标签、分组顺序）。 */
   states?: readonly WorkflowState[] | null;
@@ -148,22 +148,10 @@ function toControllerRow(row: IssueRow): ControllerIssueRow {
 }
 
 const ROW_HEIGHT = { compact: 32, comfortable: 42 } as const;
-
-/** 关闭虚拟化时的行条目：按固定行高铺满（测试/小屏）。 */
-function flatItems(
-  virtualizer: { getVirtualItems(): Array<{ index: number; size: number; start: number }> },
-  count: number,
-) {
-  void virtualizer;
-  return Array.from({ length: count }, (_, index) => ({
-    index,
-    size: 42,
-    start: index * 42,
-    key: index,
-  }));
-}
 const GROUP_HEADER_HEIGHT = 36;
-const OVERSCAN = 8;
+const OVERSCAN = 15;
+/** 超过这个行数才启用虚拟滚动；小列表全量挂载没有任何收益。 */
+const VIRTUALIZE_THRESHOLD = 80;
 
 export function IssueListView({
   source,
@@ -172,7 +160,7 @@ export function IssueListView({
   labelsApi: injectedLabels,
   issuesApi: injectedIssues,
   groupApi: injectedGroups,
-  virtualize = false,
+  virtualize = true,
   teamId = null,
   states: statesProp,
 }: IssueListViewProps): JSX.Element {
@@ -686,15 +674,93 @@ export function IssueListView({
   const groups = useMemo(() => groupIssues(sorted, view.groupBy, states), [sorted, view.groupBy, states]);
   const rows = useMemo(() => flattenGroups(groups), [groups]);
 
-  const virtualizer = useVirtualizer({
-    // virtualize=false 时禁用（jsdom 无布局测量，测试需要真实渲染行）
-    enabled: virtualize && rows.length > 200,
-    count: rows.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: (index) =>
-      rows[index]?.kind === 'group' ? GROUP_HEADER_HEIGHT : ROW_HEIGHT[view.density],
+  const rowHeights = useMemo(
+    () =>
+      rows.map((row) =>
+        row.kind === 'group' ? GROUP_HEADER_HEIGHT : ROW_HEIGHT[view.density],
+      ),
+    [rows, view.density],
+  );
+  const virtualized = virtualize && rows.length > VIRTUALIZE_THRESHOLD;
+  const { items: windowItems, totalSize, scrollToIndex } = useVirtualWindow(scrollRef, {
+    rowHeights,
+    enabled: virtualized,
     overscan: OVERSCAN,
   });
+  const renderedItems = useMemo(() => {
+    if (virtualized) return windowItems;
+    let start = 0;
+    return rowHeights.map((size, index) => {
+      const item = { index, start, size };
+      start += size;
+      return item;
+    });
+  }, [virtualized, windowItems, rowHeights]);
+
+  // 筛选/排序/分组/密度变化后回到列表顶部，避免旧 scrollTop 落在新列表高度之外。
+  const listQueryKey = `${view.sortBy}\u0000${view.groupBy}\u0000${view.density}\u0000${JSON.stringify(view.filters)}`;
+  const previousQueryKey = useRef(listQueryKey);
+  useEffect(() => {
+    if (previousQueryKey.current === listQueryKey) return;
+    previousQueryKey.current = listQueryKey;
+    scrollToIndex(0, 'start');
+  }, [listQueryKey, scrollToIndex]);
+
+  // 深链打开不在首屏的事项时，先把目标行滚入虚拟窗口，关闭详情后仍能回到原行。
+  const selectedIssueRowId = selectedIssue?.id ?? null;
+  useEffect(() => {
+    if (!selectedIssueRowId) return;
+    const index = rows.findIndex(
+      (row) => row.kind === 'issue' && row.issue.id === selectedIssueRowId,
+    );
+    if (index >= 0) scrollToIndex(index);
+  }, [selectedIssueRowId, scrollToIndex]);
+
+  // 仅渲染窗口内的行，键盘上下移动跨出窗口后等目标行挂载再聚焦。
+  const pendingFocusIndex = useRef<number | null>(null);
+  useEffect(() => {
+    const index = pendingFocusIndex.current;
+    if (index === null) return;
+    const target = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-index="${index}"] .issue-item`,
+    );
+    if (!target) return;
+    pendingFocusIndex.current = null;
+    target.focus({ preventScroll: true });
+  });
+
+  const focusListRow = (index: number): void => {
+    const container = scrollRef.current;
+    if (!container) return;
+    scrollToIndex(index);
+    const existing = container.querySelector<HTMLElement>(
+      `[data-index="${index}"] .issue-item`,
+    );
+    if (existing) {
+      pendingFocusIndex.current = null;
+      existing.focus({ preventScroll: true });
+    } else {
+      pendingFocusIndex.current = index;
+    }
+  };
+
+  const onListKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const target = event.target as HTMLElement;
+    if (!target.classList.contains('issue-item')) return;
+    const currentAttr = target.closest<HTMLElement>('[data-index]')?.getAttribute('data-index');
+    if (currentAttr == null) return;
+    const current = Number(currentAttr);
+    if (!Number.isInteger(current)) return;
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    let next = current + step;
+    // 分组标题行不可聚焦，方向键直接落到下一条事项。
+    while (next >= 0 && next < rows.length && rows[next]?.kind !== 'issue') next += step;
+    if (next < 0 || next >= rows.length) return;
+    event.preventDefault();
+    focusListRow(next);
+  };
 
   const chips = toChips(view.filters);
   const activeFilters = hasActiveFilters(view.filters);
@@ -1073,12 +1139,20 @@ export function IssueListView({
       {state === 'ready' && !boardMode && rows.length > 0 && (
         <>
         <div className="issue-list-header" aria-hidden="true"><span>ID</span><span>状态</span><span>标题</span><span>标签</span><span>优先级</span><span>负责人</span><span>更新时间</span></div>
-        <div className={`issue-scroll${labelEditorFor ? ' is-label-editing' : ''}`} ref={scrollRef} data-testid="issue-scroll">
-          <div style={{ height: virtualize && virtualizer.getVirtualItems().length > 0 ? virtualizer.getTotalSize() : rows.length * 42, position: 'relative' }}>
-            {(virtualize && virtualizer.getVirtualItems().length > 0
-              ? virtualizer.getVirtualItems()
-              : flatItems(virtualizer, rows.length)
-            ).map(
+        <div
+          className={`issue-scroll${labelEditorFor ? ' is-label-editing' : ''}`}
+          ref={scrollRef}
+          data-testid="issue-scroll"
+          data-virtualized={virtualized ? 'true' : 'false'}
+          data-rendered-rows={renderedItems.length}
+          onKeyDown={onListKeyDown}
+        >
+          <div
+            className="issue-list-content"
+            data-testid="issue-list-content"
+            style={{ height: totalSize, position: 'relative' }}
+          >
+            {renderedItems.map(
               (item) => {
                 const row = rows[item.index];
                 if (!row) return null;
@@ -1090,6 +1164,7 @@ export function IssueListView({
                       row.kind !== 'group' && labelEditorFor === row.issue.id ? 'is-label-editing' : '',
                     ].filter(Boolean).join(' ')}
                     data-index={item.index}
+                    data-row-kind={row.kind}
                     style={{
                       position: 'absolute',
                       top: 0,
