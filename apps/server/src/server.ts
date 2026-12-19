@@ -9,7 +9,7 @@ const inheritedKeys = applyInheritedDshEnv(process.env);
 const env = { ...process.env };
 // This credential is consumed only by the MCP listener for this launch.
 delete process.env['DAEX_DESKTOP_CODEX_MCP_TOKEN'];
-const app = buildApp({ config, env });
+const app = buildApp({ config, env, nativeCatalogPrewarm: true });
 if (inheritedKeys.length) {
   app.log.info({ keys: inheritedKeys }, 'inherited model credentials from DSH');
 }

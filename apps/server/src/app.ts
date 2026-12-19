@@ -264,6 +264,8 @@ export interface BuildAppOptions {
       args: Record<string, unknown>;
     }) => { decision: 'allow' | 'confirm'; confirmationId?: string | null; reason?: string | null };
   };
+  /** 服务启动后低优先级预热本机智能体模型目录（单测默认关闭）。 */
+  nativeCatalogPrewarm?: boolean | { delayMs?: number };
   /** AND-15/16 云端会话：测试可注入时钟、事件广播与订阅限流参数。 */
   chatCloud?: {
     now?: () => number;
@@ -2232,6 +2234,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerNativeChatRoutes(app, {
     workBuddyLogin,
     db: getIssueHandle, isDesktopRequest, env, visibleAgentIds: requestAgentIds,
+    ...(options.nativeCatalogPrewarm ? {
+      prewarmCatalogs: true,
+      ...(typeof options.nativeCatalogPrewarm === 'object' ? { prewarmDelayMs: options.nativeCatalogPrewarm.delayMs } : {}),
+    } : {}),
     projectContext: async (request, agent, prompt) => {
       const userId = agent.teamId ? authorizeAgentTeam(request, agent.teamId, 'team.read') : agentAccount(request);
       const teamId = agent.teamId ?? personalMemoryWorkspace(userId);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -55,6 +55,8 @@ export interface ChatProvider {
   settings?(sessionId?: string, selectedModel?: string | null): Promise<NativeChatSettings>;
   list(all?: boolean, currentSessionId?: string, includeArchived?: boolean): Promise<NativeChatSummary[]>;
   sidebar?(currentSessionId?: string, groupId?: string): ReturnType<DshChatHistory['sidebar']>;
+  /** Cheap filesystem/state validator so externally changed sidebars bypass the short list TTL. */
+  listRevision?(): string;
   read(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot>;
   send(input: NativeChatTurn): Promise<void>;
 }
@@ -82,6 +84,7 @@ class DshChat implements ChatProvider {
   private readonly env: NodeJS.ProcessEnv;
   private readonly binary: string | null;
   private readonly options: ReturnType<typeof parseDshRunArgs>['options'];
+  private readonly sidebarStatePath: string;
 
   constructor(
     agent: AgentRecord,
@@ -119,20 +122,30 @@ class DshChat implements ChatProvider {
       };
     }
     this.native = new DshChatHistory(join(home, 'sessions'), acceptCwd, join(home, 'storages', 'session_projcache', 'sessions'));
+    this.sidebarStatePath = join(home, 'storages', 'workspace.json');
   }
 
   list(all = false, currentSessionId?: string): Promise<NativeChatSummary[]> {
     return this.native.list(all, currentSessionId);
   }
 
-  private async readPersisted(id: string, cursor?: string): Promise<NativeChatSnapshot> {
-    const native = await this.native.read(id, cursor);
+  listRevision(): string {
+    try {
+      const info = statSync(this.sidebarStatePath);
+      return `${info.mtimeMs}:${info.size}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  private async readPersisted(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot> {
+    const native = await this.native.read(id, cursor, latestLimit);
     if (!native) throw appError('NOT_FOUND', '当前 DSH 目录中没有找到已授权的原会话');
     return native;
   }
 
-  async read(id: string, cursor?: string): Promise<NativeChatSnapshot> {
-    const snapshot = await this.readPersisted(id, cursor);
+  async read(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot> {
+    const snapshot = await this.readPersisted(id, cursor, latestLimit);
     if (cursor) return snapshot;
     const bridge = await this.desktop.find(snapshot.session);
     return bridge ? { ...snapshot, desktopSync: true, busy: bridge.state.running,

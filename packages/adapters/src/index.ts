@@ -9,6 +9,11 @@ export * from './openclaw.ts';
 export { canLaunchDsh, DshAdapter, hasDshCliIdentity, mergeDshEnv } from './dsh.ts';
 export { resolveBinPath } from './gemini.ts';
 export { DshChatHistory, readDshCompressedHistory } from './dsh-chat-history.ts';
+export {
+  BoundedLru, fileSignature, iterateJsonlBackwards, iterateJsonlForwards, jsonlReadStats,
+  JSONL_TAIL_CHUNK_BYTES, JSONL_TAIL_THRESHOLD_BYTES, resetJsonlReadStats,
+  type JsonlLine,
+} from './session-tail.ts';
 export { CodexAdapter } from './codex.ts';
 export * from './codex-chat.ts';
 export { workBuddyAcpSession, workBuddyCliAuth } from './workbuddy-acp.ts';

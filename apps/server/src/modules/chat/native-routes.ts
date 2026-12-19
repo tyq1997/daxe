@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { CodexWriterBusyError, DshWriterBusyError, type NativeChatSnapshot } from '@daex/adapters';
+import { CodexWriterBusyError, DshWriterBusyError, type NativeChatSettings, type NativeChatSnapshot } from '@daex/adapters';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
@@ -13,6 +13,7 @@ import { launchWorkBuddyDesktopTask } from './workbuddy-desktop-launch.ts';
 import { detectWorkBuddyDesktop } from '../agents/workbuddy-detection.ts';
 import { ChatAttachments, Upload } from './attachments.ts';
 import { parseJson } from '../agents/view.ts';
+import { SwrCache } from './model-catalog-cache.ts';
 
 const INJECTED_MEMORY_TAIL = /\n*<project-memory\b[\s\S]*?<\/project-memory>\s*$/i;
 const PATROL_SESSION_TITLE_PATTERN =
@@ -138,6 +139,11 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   memory?: (request: FastifyRequest, agent: AgentRecord, teamId: string | undefined, write: boolean, supportsNativeMemory: boolean) => {
     url: string; token: string; tools: string[]; writable: boolean; teamMemory: boolean; automaticWrite?: boolean; close(): void;
   } | undefined;
+  /** 模型目录长 TTL 缓存（默认 5 分钟，stale-while-revalidate）。 */
+  settingsCache?: SwrCache<NativeChatSettings>;
+  /** 服务启动后低优先级预热本机智能体模型目录（仅生产入口启用）。 */
+  prewarmCatalogs?: boolean;
+  prewarmDelayMs?: number;
 }): void {
   const prefix = '/api/chat/native/:agentId';
   const active = new Set<string>();
@@ -210,11 +216,19 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   const listInflight = new Map<string, Promise<unknown>>();
   const readCache = new Map<string, { at: number; snapshot: Awaited<ReturnType<NonNullable<ReturnType<typeof nativeChatProvider>>['read']>> }>();
   const readInflight = new Map<string, Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof nativeChatProvider>>['read']>>>>();
-  const invalidateAgentCache = (agentId: string, sessionId?: string) => {
+  const SETTINGS_CACHE_TTL_MS = 5 * 60_000;
+  const settingsCache = deps.settingsCache ?? new SwrCache<NativeChatSettings>({ ttlMs: SETTINGS_CACHE_TTL_MS, max: 256 });
+  const settingsCacheKey = (agent: AgentRecord, provider: NonNullable<ReturnType<typeof nativeChatProvider>>, sessionId?: string) =>
+    `${agent.id}|${provider.settingsScope === 'session' ? sessionId ?? '' : '*'}`;
+  const invalidateListCache = (agentId: string) => {
     for (const k of listCache.keys()) if (k.startsWith(agentId + '|')) listCache.delete(k);
+  };
+  const invalidateAgentCache = (agentId: string, sessionId?: string) => {
+    invalidateListCache(agentId);
     for (const k of readCache.keys()) {
       if (sessionId ? k.startsWith(`${agentId}|${sessionId}|`) : k.startsWith(`${agentId}|`)) readCache.delete(k);
     }
+    settingsCache.deleteIf((k) => sessionId ? k === `${agentId}|${sessionId}` : k.startsWith(`${agentId}|`));
   };
 
   app.get(`${prefix}/sessions`, async (request, reply) => {
@@ -236,7 +250,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         : '此智能体目前没有可用的会话接入。',
     };
     try {
-      const listKey = `${agent.id}|${query.data.groupId ?? ''}|${query.data.includeArchived ?? ''}|${query.data.currentSessionId ?? ''}`;
+      const listKey = `${agent.id}|${query.data.groupId ?? ''}|${query.data.includeArchived ?? ''}|${query.data.currentSessionId ?? ''}`
+        + `|${provider.listRevision?.() ?? ''}|${agent.version ?? ''}|${agent.updatedAt ?? ''}|${agent.enabled}|${agent.health ?? ''}`
+        + `|${agent.command ?? ''}|${agent.args ?? ''}|${agent.cwd ?? ''}`;
       const cached = listCache.get(listKey);
       if (cached && Date.now() - cached.at < LIST_CACHE_TTL_MS) {
         return cached.value;
@@ -381,7 +397,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     if (active.has(key)) throw appError('CONFLICT', '新会话正在准备中');
     active.add(key);
     try {
-      return reply.header('cache-control', 'no-store').status(201).send(await provider.prepareNewSession());
+      const prepared = await provider.prepareNewSession();
+      settingsCache.set(settingsCacheKey(agent, provider, prepared.session.id), prepared.settings);
+      return reply.header('cache-control', 'no-store').status(201).send(prepared);
     } catch (error) {
       return reply.status(502).send({ error: { message: errorMessage(error) } });
     } finally {
@@ -391,15 +409,47 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
 
   app.get(`${prefix}/settings`, async (request, reply) => {
     const { agent } = source(request);
-    const provider = nativeChatProvider(deps.db(), agent, deps.env, { forceDshProbe: true });
     const query = z.object({ sessionId: Id.optional() }).safeParse(request.query);
     if (!query.success) throw appError('VALIDATION_ERROR', '无效的会话 ID');
+    const sessionId = query.data.sessionId;
+    // A warm catalog must be answered before constructing the provider:
+    // nativeChatProvider({ forceDshProbe }) runs synchronous CLI probes that
+    // would otherwise defeat the sub-10ms cache-hit path.
+    const candidateKeys = sessionId ? [`${agent.id}|${sessionId}`, `${agent.id}|*`] : [`${agent.id}|*`];
+    let cachedKey: string | undefined;
+    for (const key of candidateKeys) {
+      if (settingsCache.peek(key)) { cachedKey = key; break; }
+    }
+    const unavailableHealth = agent.health === 'missing' || agent.health === 'unauthenticated';
+    if (cachedKey && agent.enabled && !unavailableHealth) {
+      const hit = settingsCache.peek(cachedKey)!;
+      if (hit.stale) {
+        // Return the stale value now; do the expensive ACP/CLI refresh after
+        // the response has had a chance to flush.
+        const refreshKey = cachedKey;
+        setTimeout(() => {
+          void (async () => {
+            try {
+              const provider = nativeChatProvider(deps.db(), agent, deps.env, { forceDshProbe: true });
+              if (!provider?.settings) return;
+              await settingsCache.get(refreshKey, () => provider.settings!(sessionId));
+            } catch { /* keep the stale value usable until a later refresh succeeds */ }
+          })();
+        }, 10).unref?.();
+      }
+      return reply.header('cache-control', 'no-store').send(hit.value);
+    }
+    const provider = nativeChatProvider(deps.db(), agent, deps.env, { forceDshProbe: true });
     if (!provider?.settings) throw appError('CONFLICT', '当前执行方式沿用智能体的模型设置');
     if (agent.adapterType === 'dsh' && !provider.canCreate) {
       throw appError('CONFLICT', '请先启用并连接此智能体');
     }
     try {
-      const settings = await provider.settings(query.data.sessionId);
+      const key = settingsCacheKey(agent, provider, sessionId);
+      // Stale-while-revalidate: a warm catalog is returned immediately even if
+      // it is past the 5 minute fresh window; one background refresh updates
+      // it for the next request (and failures keep the old value usable).
+      const settings = (await settingsCache.get(key, () => provider.settings!(sessionId))).value;
       return reply.header('cache-control', 'no-store').send(settings);
     } catch (error) {
       if (error instanceof DshWriterBusyError) return reply.status(409).send({ error: { code: error.code, message: error.message } });
@@ -421,7 +471,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     if (active.has(key)) throw appError('CONFLICT', '请等待当前操作完成后再切换模型');
     active.add(key);
     try {
-      return reply.header('cache-control', 'no-store').send(await provider.settings(sessionId, model));
+      const updated = await provider.settings(sessionId, model);
+      settingsCache.set(settingsCacheKey(agent, provider, sessionId), updated);
+      return reply.header('cache-control', 'no-store').send(updated);
     } catch (error) {
       if (error instanceof DshWriterBusyError) return reply.status(409).send({ error: { code: error.code, message: error.message } });
       return reply.status(502).send({ error: { message: errorMessage(error) } });
@@ -542,6 +594,10 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       ...(requestedCwd && !sessionId ? { cwd: requestedCwd } : {}),
     });
     if (!provider || !agent.enabled || (['dsh', 'antigravity'].includes(agent.adapterType) && !provider.canCreate)) {
+      // The forced capability probe above may have just discovered that the
+      // local CLI can no longer start. Do not keep serving canSend=true from
+      // the short list TTL in that case.
+      invalidateListCache(agent.id);
       throw appError('CONFLICT', '请先启用并连接此智能体');
     }
     if ((model || effort) && !provider.settings) {
@@ -656,6 +712,42 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       if (!raw.destroyed && !raw.writableEnded) raw.end();
     }
   });
+
+  if (deps.prewarmCatalogs) {
+    const delayMs = deps.prewarmDelayMs ?? 1500;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const rows = deps.db().sqlite.prepare(
+            `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
+                    device_id AS deviceId, scope, health, last_heartbeat_at AS lastHeartbeatAt,
+                    team_id AS teamId, env, enabled, version, updated_at AS updatedAt, model_ref AS modelRef
+             FROM agents WHERE enabled = 1 AND (scope IS NULL OR scope = '' OR scope = 'local')
+               AND (device_id IS NULL OR device_id = '')
+               AND adapter_type IN ('codex','dsh','antigravity')
+             ORDER BY updated_at DESC LIMIT 32`).all() as AgentRecord[];
+          for (const agent of rows) {
+            if (agent.health === 'missing' || agent.health === 'unauthenticated') continue;
+            try {
+              const provider = nativeChatProvider(deps.db(), agent, deps.env);
+              if (!provider?.settings) continue;
+              if (provider.settingsScope === 'session') {
+                const sessions = await provider.list(false).catch(() => []);
+                const target = [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+                if (!target) continue;
+                await settingsCache.get(settingsCacheKey(agent, provider, target.id), () => provider.settings!(target.id));
+              } else {
+                await settingsCache.get(settingsCacheKey(agent, provider), () => provider.settings!(undefined));
+              }
+            } catch { /* Low-priority warmup is best effort. */ }
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+        } catch { /* Low-priority warmup is best effort. */ }
+      })();
+    }, delayMs);
+    timer.unref?.();
+    app.addHook('onClose', async () => { clearTimeout(timer); });
+  }
 
   registerChatWorktreeRoutes(app, {
     prefix,

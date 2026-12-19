@@ -1,7 +1,7 @@
-import { open, realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, sep } from 'node:path';
+import { iterateJsonlBackwards, JSONL_TAIL_CHUNK_BYTES } from './session-tail.ts';
 
-const MAX_TAIL_BYTES = 2 * 1024 * 1024;
 const RECENT_ACTIVITY_MS = 15 * 60_000;
 
 /** Codex instances use separate app servers but write the same turn lifecycle to their rollout. */
@@ -11,29 +11,21 @@ export async function hasActiveCodexTurn(file: string, sessionsDir: string, onMo
     const [root, path] = await Promise.all([realpath(sessionsDir), realpath(file)]);
     const within = relative(root, path);
     if (!within || within === '..' || within.startsWith('..' + sep) || isAbsolute(within)) return false;
-    const handle = await open(path, 'r');
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || !stat.size) return false;
-      if (stat.mtimeMs <= Date.now()) onModified?.(stat.mtimeMs);
-      if (Date.now() - stat.mtimeMs > RECENT_ACTIVITY_MS) return false;
-      const start = Math.max(0, stat.size - MAX_TAIL_BYTES);
-      const tail = Buffer.alloc(stat.size - start);
-      const { bytesRead } = await handle.read(tail, 0, tail.length, start);
-      const lines = tail.subarray(0, bytesRead).toString('utf8').split(/\r?\n/);
-      // Skip the first line when the bounded window starts inside a record.
-      for (let index = lines.length - 1; index >= (start ? 1 : 0); index--) {
-        const line = lines[index]!;
-        if (!/"(?:task_started|task_complete|turn_aborted)"/.test(line)) continue;
-        try {
-          const entry = JSON.parse(line) as { type?: string; payload?: { type?: string; turn_id?: string } };
-          if (entry.type !== 'event_msg' || !entry.payload?.turn_id) continue;
-          if (entry.payload.type === 'task_started') return true;
-          if (entry.payload.type === 'task_complete' || entry.payload.type === 'turn_aborted') return false;
-        } catch { /* Ignore a partial line at the end of a running append. */ }
-      }
-    } finally {
-      await handle.close();
+    const info = await stat(path);
+    if (!info.isFile() || !info.size) return false;
+    if (info.mtimeMs <= Date.now()) onModified?.(info.mtimeMs);
+    if (Date.now() - info.mtimeMs > RECENT_ACTIVITY_MS) return false;
+    // Read only bounded chunks from the end; expand backwards until the newest
+    // turn lifecycle record is found. Complete lines only, so a line split at a
+    // chunk boundary is never counted.
+    for await (const line of iterateJsonlBackwards(path, { chunkBytes: JSONL_TAIL_CHUNK_BYTES })) {
+      if (!/"(?:task_started|task_complete|turn_aborted)"/.test(line.text)) continue;
+      try {
+        const entry = JSON.parse(line.text) as { type?: string; payload?: { type?: string; turn_id?: string } };
+        if (entry.type !== 'event_msg' || !entry.payload?.turn_id) continue;
+        if (entry.payload.type === 'task_started') return true;
+        if (entry.payload.type === 'task_complete' || entry.payload.type === 'turn_aborted') return false;
+      } catch { /* Ignore a partial line at the end of a running append. */ }
     }
   } catch { /* Rollout is inaccessible or was rotated while the list was being refreshed. */ }
   return false;

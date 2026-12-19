@@ -1,11 +1,12 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   AntigravityAdapter, antigravityAcpTurn, type AgentRunInput, type AntigravityAdapterOptions, type NativeChatMessage, type NativeChatSnapshot,
   type NativeChatSummary, type NativeChatTurn,
+  BoundedLru, fileSignature, iterateJsonlBackwards, iterateJsonlForwards,
 } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
@@ -24,56 +25,166 @@ export function antigravityWorktreeBusy(db: string, agentId: string, cwd: string
   return started !== undefined && started >= Date.parse(since) ? false : undefined;
 }
 const UUID_RE = /^[a-f0-9-]{36}$/i;
+const BRAIN_CACHE_MAX = 128;
+const BRAIN_TAIL_CHUNK_BYTES = 64 * 1024;
+const BRAIN_FOLDERS = ['antigravity', 'antigravity-cli'] as const;
 
-function readNativeBrainTranscript(id: string, defaultCwd: string): { summary: NativeChatSummary; messages: NativeChatMessage[] } | undefined {
-  if (!UUID_RE.test(id)) return undefined;
-  const home = homedir();
-  for (const folder of ['antigravity', 'antigravity-cli']) {
-    const file = join(home, '.gemini', folder, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
-    if (!existsSync(file)) continue;
-    try {
-      const stat = statSync(file);
-      const raw = readFileSync(file, 'utf8');
-      const messages: NativeChatMessage[] = [];
-      let title = '';
-      for (const line of raw.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        let row: Record<string, unknown>;
-        try { row = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-        if (row['type'] === 'USER_INPUT' && row['source'] === 'USER_EXPLICIT' && typeof row['content'] === 'string') {
-          const text = (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row['content'])?.[1] ?? row['content']).trim();
-          if (!text) continue;
-          if (!title) title = text.split(/\r?\n/, 1)[0]!.slice(0, 80);
-          messages.push({ id: randomUUID(), role: 'user', content: text, status: 'done', createdAt: stat.mtime.toISOString() });
-        } else if (row['type'] === 'PLANNER_RESPONSE' && row['status'] === 'DONE' && row['source'] === 'MODEL' && typeof row['content'] === 'string') {
-          const text = row['content'].trim();
-          if (!text) continue;
-          messages.push({ id: randomUUID(), role: 'assistant', content: text, status: 'done', createdAt: stat.mtime.toISOString() });
-        }
+type BrainFile = { path: string; signature: string; mtimeIso: string };
+type BrainTailMessage = { message: NativeChatMessage; start: number };
+type BrainRecentEntry = {
+  signature: string;
+  messages: BrainTailMessage[];
+  exhausted: boolean;
+};
+type BrainScan = {
+  messages: BrainTailMessage[];
+  exhausted: boolean;
+  earliestLineStart?: number;
+};
+
+const brainSummaryCache = new BoundedLru<string, { signature: string; title?: string; hasMessage: boolean }>(BRAIN_CACHE_MAX);
+// Recent-page snapshots survive beyond the server's short TTL as long as the
+// transcript's (mtimeMs, size) signature is unchanged.
+const brainRecentCache = new BoundedLru<string, BrainRecentEntry>(BRAIN_CACHE_MAX);
+
+function brainFilePath(folder: string, id: string, home: string): string {
+  return join(home, '.gemini', folder, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+function brainRowMessage(id: string, row: Record<string, unknown>, start: number, mtimeIso: string):
+  { message: NativeChatMessage; title?: string } | null {
+  if (row['type'] === 'USER_INPUT' && row['source'] === 'USER_EXPLICIT' && typeof row['content'] === 'string') {
+    const text = (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row['content'])?.[1] ?? row['content']).trim();
+    if (!text) return null;
+    return {
+      message: { id: `${id}:${start}`, role: 'user', content: text, status: 'done', createdAt: mtimeIso },
+      title: text.split(/\r?\n/, 1)[0]!.slice(0, 80),
+    };
+  }
+  if (row['type'] === 'PLANNER_RESPONSE' && row['status'] === 'DONE' && row['source'] === 'MODEL' && typeof row['content'] === 'string') {
+    const text = row['content'].trim();
+    if (!text) return null;
+    return { message: { id: `${id}:${start}`, role: 'assistant', content: text, status: 'done', createdAt: mtimeIso } };
+  }
+  return null;
+}
+
+async function readNativeBrainSummary(id: string, file: string, defaultCwd: string): Promise<NativeChatSummary | undefined> {
+  const info = await stat(file).catch(() => undefined);
+  if (!info?.isFile()) return undefined;
+  const signature = fileSignature(info);
+  const cached = brainSummaryCache.get(file);
+  if (cached?.signature === signature) {
+    return cached.hasMessage
+      ? { id, title: cached.title || 'Antigravity 会话', cwd: defaultCwd, updatedAt: info.mtime.toISOString() }
+      : undefined;
+  }
+  const mtimeIso = info.mtime.toISOString();
+  let title: string | undefined;
+  let hasMessage = false;
+  try {
+    for await (const line of iterateJsonlForwards(file, { chunkBytes: BRAIN_TAIL_CHUNK_BYTES })) {
+      if (!line.text.trim()) continue;
+      let row: Record<string, unknown>;
+      try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { continue; }
+      const parsed = brainRowMessage(id, row, line.start, mtimeIso);
+      if (!parsed) continue;
+      hasMessage = true;
+      if (parsed.title !== undefined) {
+        title = parsed.title;
+        break;
       }
-      if (!messages.length) continue;
-      return {
-        summary: { id, title: title || 'Antigravity 会话', cwd: defaultCwd, updatedAt: stat.mtime.toISOString() },
-        messages,
-      };
-    } catch { /* ignore unreadable transcript */ }
+    }
+  } catch { return undefined; }
+  const summary = hasMessage
+    ? { id, title: title || 'Antigravity 会话', cwd: defaultCwd, updatedAt: mtimeIso }
+    : undefined;
+  brainSummaryCache.set(file, { signature, ...(title ? { title } : {}), hasMessage });
+  return summary;
+}
+
+async function resolveBrainFile(id: string, defaultCwd: string, home: string):
+  Promise<{ file: BrainFile; summary: NativeChatSummary } | undefined> {
+  for (const folder of BRAIN_FOLDERS) {
+    const path = brainFilePath(folder, id, home);
+    const info = await stat(path).catch(() => undefined);
+    if (!info?.isFile()) continue;
+    const summary = await readNativeBrainSummary(id, path, defaultCwd);
+    if (summary) {
+      return { file: { path, signature: fileSignature(info), mtimeIso: info.mtime.toISOString() }, summary };
+    }
   }
   return undefined;
 }
 
-function listNativeBrainSummaries(defaultCwd: string): NativeChatSummary[] {
-  const home = homedir();
-  const seen = new Map<string, NativeChatSummary>();
-  for (const folder of ['antigravity', 'antigravity-cli']) {
-    const root = join(home, '.gemini', folder, 'brain');
-    if (!existsSync(root)) continue;
-    let entries: string[] = [];
-    try { entries = readdirSync(root); } catch { continue; }
-    for (const id of entries) {
-      if (!UUID_RE.test(id) || seen.has(id)) continue;
-      const parsed = readNativeBrainTranscript(id, defaultCwd);
-      if (parsed) seen.set(id, parsed.summary);
+async function scanBrainTail(file: string, id: string, limit: number, endOffset: number | undefined, mtimeIso: string): Promise<BrainScan> {
+  const messages: BrainTailMessage[] = [];
+  const want = Math.max(1, Math.floor(limit));
+  let earliestLineStart: number | undefined;
+  let reachedStart = false;
+  for await (const line of iterateJsonlBackwards(file, { endOffset, chunkBytes: BRAIN_TAIL_CHUNK_BYTES })) {
+    earliestLineStart = line.start;
+    if (line.start === 0) reachedStart = true;
+    if (!line.text.trim()) continue;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { continue; }
+    const parsed = brainRowMessage(id, row, line.start, mtimeIso);
+    if (!parsed) continue;
+    messages.push({ message: parsed.message, start: line.start });
+    if (messages.length >= want) break;
+  }
+  return {
+    messages, exhausted: reachedStart || messages.length < want,
+    ...(earliestLineStart !== undefined ? { earliestLineStart } : {}),
+  };
+}
+
+async function ensureBrainTail(file: string, id: string, entry: BrainRecentEntry, want: number, mtimeIso: string): Promise<void> {
+  while (entry.messages.length < want && !entry.exhausted) {
+    const need = want - entry.messages.length;
+    const endOffset = entry.messages.length ? entry.messages[0]!.start : (await stat(file)).size;
+    const scan = await scanBrainTail(file, id, need, endOffset, mtimeIso);
+    const older = scan.messages.slice().reverse();
+    if (older.length) entry.messages = [...older, ...entry.messages];
+    if (scan.exhausted || older.length === 0) entry.exhausted = true;
+  }
+}
+
+async function readNativeBrainTranscript(id: string, defaultCwd: string, home = homedir()):
+  Promise<{ summary: NativeChatSummary; messages: NativeChatMessage[] } | undefined> {
+  if (!UUID_RE.test(id)) return undefined;
+  const resolved = await resolveBrainFile(id, defaultCwd, home);
+  if (!resolved) return undefined;
+  const messages: NativeChatMessage[] = [];
+  try {
+    for await (const line of iterateJsonlForwards(resolved.file.path, { chunkBytes: BRAIN_TAIL_CHUNK_BYTES })) {
+      if (!line.text.trim()) continue;
+      let row: Record<string, unknown>;
+      try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { continue; }
+      const parsed = brainRowMessage(id, row, line.start, resolved.file.mtimeIso);
+      if (parsed) messages.push(parsed.message);
     }
+  } catch { return undefined; }
+  if (!messages.length) return undefined;
+  return { summary: resolved.summary, messages };
+}
+
+export async function listNativeBrainSummaries(defaultCwd: string, home = homedir()): Promise<NativeChatSummary[]> {
+  const ids: string[] = [];
+  const seenIds = new Set<string>();
+  for (const folder of BRAIN_FOLDERS) {
+    let entries: string[] = [];
+    try { entries = await readdir(join(home, '.gemini', folder, 'brain')); } catch { continue; }
+    for (const id of entries) {
+      if (!UUID_RE.test(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
+      ids.push(id);
+    }
+  }
+  const seen = new Map<string, NativeChatSummary>();
+  for (const id of ids) {
+    const resolved = await resolveBrainFile(id, defaultCwd, home);
+    if (resolved) seen.set(id, resolved.summary);
   }
   return [...seen.values()];
 }
@@ -89,10 +200,11 @@ export class AntigravityChat {
   private readonly cwd: string;
   private readonly acceptCwd: (path: string) => boolean;
   private readonly options: AntigravityAdapterOptions;
+  private readonly home: string;
 
   constructor(
     db: DbHandle, agentId: string, cwd: string, acceptCwd: (path: string) => boolean,
-    options: AntigravityAdapterOptions, canCreate: boolean,
+    options: AntigravityAdapterOptions, canCreate: boolean, home = homedir(),
   ) {
     this.db = db;
     this.agentId = agentId;
@@ -100,6 +212,7 @@ export class AntigravityChat {
     this.acceptCwd = acceptCwd;
     this.options = options;
     this.canCreate = canCreate;
+    this.home = home;
     this.detail = canCreate
       ? '读取本机 Antigravity 已有历史会话，并可通过本机 CLI 创建和继续会话（新会话保存在 Daxe，不同步写入 Antigravity 桌面端加密侧栏）。'
       : '检查本机 Antigravity CLI 的安装和登录状态。';
@@ -110,7 +223,7 @@ export class AntigravityChat {
       WHERE agent_id=? ORDER BY updated_at DESC,id DESC`).all(this.agentId) as NativeChatSummary[];
     const merged = new Map<string, NativeChatSummary>();
     for (const row of rows) merged.set(row.id, row);
-    for (const nativeRow of listNativeBrainSummaries(this.cwd)) {
+    for (const nativeRow of await listNativeBrainSummaries(this.cwd, this.home)) {
       if (!merged.has(nativeRow.id)) merged.set(nativeRow.id, nativeRow);
     }
     const allowed = [...merged.values()]
@@ -123,7 +236,7 @@ export class AntigravityChat {
     return this.db.path + ':' + id;
   }
 
-  async read(id: string): Promise<NativeChatSnapshot> {
+  async read(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot> {
     const row = this.db.sqlite.prepare(`SELECT id,title,cwd,updated_at AS updatedAt,messages
       FROM native_agent_chat WHERE id=? AND agent_id=?`).get(id, this.agentId) as SavedChat | undefined;
     if (row) {
@@ -131,11 +244,48 @@ export class AntigravityChat {
       const { messages, ...session } = row;
       return { session, messages: JSON.parse(messages) as NativeChatMessage[], busy: pending.has(this.key(id)) };
     }
-    const nativeChat = readNativeBrainTranscript(id, this.cwd);
-    if (!nativeChat || !this.acceptCwd(nativeChat.summary.cwd)) {
+    if (!UUID_RE.test(id)) throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
+    const busy = pending.has(this.key(id));
+    if (typeof latestLimit !== 'number' && !cursor) {
+      const nativeChat = await readNativeBrainTranscript(id, this.cwd, this.home);
+      if (!nativeChat || !this.acceptCwd(nativeChat.summary.cwd)) {
+        throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
+      }
+      return { session: nativeChat.summary, messages: nativeChat.messages, busy };
+    }
+    const resolved = await resolveBrainFile(id, this.cwd, this.home);
+    if (!resolved || !this.acceptCwd(resolved.summary.cwd)) {
       throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
     }
-    return { session: nativeChat.summary, messages: nativeChat.messages, busy: pending.has(this.key(id)) };
+    const limit = Math.max(1, Math.min(200, Math.floor(latestLimit ?? 40) || 40));
+    if (cursor) {
+      const parsed = /^o:(\d+)$/.exec(cursor);
+      if (!parsed || !Number.isSafeInteger(Number(parsed[1])) || Number(parsed[1]) <= 0) {
+        throw appError('VALIDATION_ERROR', '无效的历史记录分页游标');
+      }
+      const scan = await scanBrainTail(resolved.file.path, id, limit + 1, Number(parsed[1]), resolved.file.mtimeIso);
+      const page = scan.messages.slice(0, limit).reverse();
+      return {
+        session: resolved.summary,
+        messages: page.map((item) => item.message),
+        busy,
+        ...(scan.messages.length > limit && page.length ? { historyCursor: `o:${page[0]!.start}` } : {}),
+      };
+    }
+    let entry = brainRecentCache.get(resolved.file.path);
+    if (entry?.signature !== resolved.file.signature) {
+      entry = { signature: resolved.file.signature, messages: [], exhausted: false };
+      brainRecentCache.set(resolved.file.path, entry);
+    }
+    await ensureBrainTail(resolved.file.path, id, entry, limit + 1, resolved.file.mtimeIso);
+    const total = entry.messages.length;
+    const page = entry.messages.slice(Math.max(0, total - limit));
+    return {
+      session: resolved.summary,
+      messages: page.map((item) => item.message),
+      busy,
+      ...(total > limit && page.length ? { historyCursor: `o:${page[0]!.start}` } : {}),
+    };
   }
 
   settings() {

@@ -5,10 +5,15 @@ import { createInterface } from 'node:readline';
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
 import { StringDecoder } from 'node:string_decoder';
 import type { NativeChatMessage, NativeChatSnapshot, NativeChatSummary } from './codex-chat.ts';
+import {
+  BoundedLru, fileSignature, iterateJsonlBackwards,
+} from './session-tail.ts';
 
 const DSH_ID = /^(?:session-[a-z0-9_-]{8,150}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 const PEEK_BYTES = 32 * 1024;
 const MAX_BYTES = 32 * 1024 * 1024;
+const TAIL_THRESHOLD_BYTES = 128 * 1024;
+const TAIL_CHUNK_BYTES = 64 * 1024;
 // DSH keeps older generations alongside the current log after migration.
 const LOG_NAMES = ['session.v4.jsonl', 'session.v3.jsonl', 'session.v2.jsonl', 'session.v1.jsonl', 'session.jsonl']
   .flatMap((name) => [`${name}.zstd`, name]);
@@ -32,6 +37,7 @@ type Row = Record<string, unknown>;
 type SessionHeader = Row & { cwd: string };
 type SessionFile = { id: string; path: string; size: number; mtimeMs: number; revision: string };
 type CachedLog = { revision: string; header: SessionHeader; summary?: NativeChatSummary };
+type CachedProjection = { signature: string; value: SessionProjection | null };
 type SessionProjection = {
   fields: Pick<NativeChatSummary, 'updatedAt'> & Partial<Pick<NativeChatSummary, 'title'>>;
   blank: boolean;
@@ -39,7 +45,10 @@ type SessionProjection = {
 type SidebarWorkspace = { id: string; label: string; authorizedPath: boolean; members: Set<string> };
 type SidebarState = { archived: Set<string>; pinned: Set<string>; workspaces: SidebarWorkspace[]; current?: string };
 type SessionListEntry = { summary: NativeChatSummary; createdAt: number; section: number; subagentParent?: string };
-const logCache = new Map<string, CachedLog>();
+/** DSH read statistics: lets a warm cache prove it performed no content reads. */
+export const dshHistoryReadStats = { headerReads: 0, fullScans: 0, tailScans: 0 };
+const logCache = new BoundedLru<string, CachedLog>(128);
+const projectionCache = new BoundedLru<string, CachedProjection>(256);
 
 function record(value: unknown): Row {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
@@ -194,7 +203,7 @@ function eventTime(value: unknown): number | undefined {
   return Number.isFinite(new Date(time).getTime()) ? time : undefined;
 }
 
-async function projectedSummary(
+async function readProjectedSummary(
   root: string,
   file: SessionFile,
   header: SessionHeader,
@@ -258,7 +267,61 @@ async function projectedSummary(
   } catch { return null; }
 }
 
+async function projectedSummary(
+  root: string,
+  file: SessionFile,
+  header: SessionHeader,
+): Promise<SessionProjection | null> {
+  const path = join(root, file.id + '.json');
+  try {
+    const projection = await lstat(path);
+    if (!projection.isFile()) return null;
+    // Projections are rewritten independently and tests/Desktop may reset the
+    // log-style mtime; ctime/ino catch a same-size in-place replacement.
+    const signature = `${fileSignature(projection)}:${projection.ctimeMs}:${projection.ino}`;
+    const cached = projectionCache.get(path);
+    if (cached?.signature === signature) return cached.value;
+    const value = await readProjectedSummary(root, file, header);
+    projectionCache.set(path, { signature, value });
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function dialogueRole(row: Row): 'user' | 'assistant' | null {
+  const role = row['type'] === 'user/message' ? 'user' : row['type'] === 'assistant/message' ? 'assistant' : null;
+  if (!role) return null;
+  const source = record(record(row['data'])['source'])['kind'];
+  // DSH records model-facing context as user-role events with separate source metadata.
+  if (role === 'user' && typeof source === 'string' && INJECTED_CONTEXT_SOURCES.has(source)) return null;
+  return role;
+}
+
+function dialogueMessage(row: Row, role: 'user' | 'assistant', messageIndex: number, createdAt: number): NativeChatMessage | null {
+  const payload = record(row['data']);
+  const message = role === 'user' ? payload : record(payload['message']);
+  const content = Array.isArray(message['content'])
+    ? message['content'].flatMap((item) => {
+        const part = record(item);
+        return part['type'] === 'text' && typeof part['text'] === 'string' ? [part['text']] : [];
+      }).join('\n')
+    : typeof message['content'] === 'string' ? message['content'] : '';
+  if (!content) return null;
+  return {
+    id: String(row['seq'] ?? messageIndex), role, content, status: 'done',
+    createdAt: new Date(eventTime(row['time']) ?? createdAt).toISOString(),
+  };
+}
+
+function turnEndInterrupted(row: Row): boolean {
+  const reason = record(record(row['data'])['reason']);
+  const kind = typeof reason['kind'] === 'string' ? reason['kind'].toLowerCase() : '';
+  return ['interrupted', 'aborted', 'cancelled', 'canceled', 'error', 'timeout'].includes(kind);
+}
+
 async function transcript(file: SessionFile, header: SessionHeader, includeMessages: boolean): Promise<NativeChatSnapshot> {
+  dshHistoryReadStats.fullScans += 1;
   const createdAt = eventTime(header['createdAt']) ?? file.mtimeMs;
   const messages: NativeChatMessage[] = [];
   let messageIndex = 0;
@@ -276,28 +339,16 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
     }
     if (row['type'] === 'turn/end') {
       turnOpen = false;
-      const reason = record(payload['reason']);
-      const kind = typeof reason['kind'] === 'string' ? reason['kind'].toLowerCase() : '';
-      interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled', 'error', 'timeout'].includes(kind);
+      interrupted = turnEndInterrupted(row);
       continue;
     }
-    const role = row['type'] === 'user/message' ? 'user' : row['type'] === 'assistant/message' ? 'assistant' : null;
+    const role = dialogueRole(row);
     if (!role) continue;
-    const source = record(payload['source'])['kind'];
-    // DSH records model-facing context as user-role events with separate source metadata.
-    if (role === 'user' && typeof source === 'string' && INJECTED_CONTEXT_SOURCES.has(source)) continue;
     turnOpen = true;
     interrupted = false;
-    const message = role === 'user' ? payload : record(payload['message']);
-    const content = Array.isArray(message['content'])
-      ? message['content'].flatMap((item) => {
-          const part = record(item);
-          return part['type'] === 'text' && typeof part['text'] === 'string' ? [part['text']] : [];
-        }).join('\n')
-      : typeof message['content'] === 'string' ? message['content'] : '';
-    if (!content) continue;
-    messages.push({ id: String(row['seq'] ?? messageIndex), role, content, status: 'done',
-      createdAt: new Date(eventTime(row['time']) ?? createdAt).toISOString() });
+    const message = dialogueMessage(row, role, messageIndex, createdAt);
+    if (!message) continue;
+    messages.push(message);
     messageIndex += 1;
     if (messages.length > 200) messages.shift();
   }
@@ -312,32 +363,162 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
 }
 
 /** Read-only DSH persistence snapshots. The DSH host keeps exclusive ownership of all writes. */
-const DSH_TRANSCRIPT_CACHE_MAX = 80;
+const DSH_TRANSCRIPT_CACHE_MAX = 128;
 const DSH_PAGE_SIZE = 40;
-const transcriptCache = new Map<string, NativeChatSnapshot>();
+const DSH_MAX_MESSAGES = 200;
+const DSH_CURSOR_PREFIX = 'o:';
+type CachedTranscript = { signature: string; header: SessionHeader; snapshot: NativeChatSnapshot };
+type TailMessage = { message: NativeChatMessage; start: number };
+type TailCacheEntry = {
+  signature: string;
+  header: SessionHeader;
+  createdAt: number;
+  messages: TailMessage[];
+  exhausted: boolean;
+  title?: string;
+  interrupted?: boolean;
+  stateSeen: boolean;
+};
+type TailScan = {
+  messages: TailMessage[];
+  title?: string;
+  interrupted?: boolean;
+  stateSeen: boolean;
+  exhausted: boolean;
+  earliestLineStart?: number;
+  fallback: boolean;
+};
+const transcriptCache = new BoundedLru<string, CachedTranscript>(DSH_TRANSCRIPT_CACHE_MAX);
+const tailCache = new BoundedLru<string, TailCacheEntry>(DSH_TRANSCRIPT_CACHE_MAX);
 
-function getCachedTranscript(key: string): NativeChatSnapshot | undefined {
-  const hit = transcriptCache.get(key);
-  if (!hit) return undefined;
-  transcriptCache.delete(key);
-  transcriptCache.set(key, hit);
-  return hit;
+class TailNeedsFullScan extends Error {}
+
+function byteCursor(start: number): string {
+  return `${DSH_CURSOR_PREFIX}${start}`;
 }
 
-function setCachedTranscript(key: string, value: NativeChatSnapshot): void {
-  if (transcriptCache.size >= DSH_TRANSCRIPT_CACHE_MAX) {
-    const oldest = transcriptCache.keys().next().value;
-    if (oldest) transcriptCache.delete(oldest);
+/** Scan only a bounded tail window, newest row first. */
+async function scanTail(path: string, header: SessionHeader, limit: number, endOffset: number | undefined, createdAt: number): Promise<TailScan> {
+  const messages: TailMessage[] = [];
+  let title: string | undefined;
+  let interrupted: boolean | undefined;
+  let stateSeen = false;
+  let earliestLineStart: number | undefined;
+  let reachedStart = false;
+  let fallback = false;
+  const want = Math.max(1, Math.floor(limit));
+  for await (const line of iterateJsonlBackwards(path, { endOffset, chunkBytes: TAIL_CHUNK_BYTES })) {
+    earliestLineStart = line.start;
+    if (line.start === 0) reachedStart = true;
+    if (!line.text.trim()) continue;
+    let row: Row;
+    try { row = record(JSON.parse(line.text)); } catch { continue; }
+    const type = row['type'];
+    if (type === 'session/title' && title === undefined) {
+      const payload = record(row['data']);
+      if (typeof payload['title'] === 'string') title = cleanSessionTitle(payload['title']);
+    }
+    if (!stateSeen) {
+      if (type === 'turn/start' || type === 'step/start') {
+        stateSeen = true;
+        interrupted = true;
+      } else if (type === 'turn/end') {
+        stateSeen = true;
+        interrupted = turnEndInterrupted(row);
+      }
+    }
+    const role = dialogueRole(row);
+    if (!role) continue;
+    if (!stateSeen) {
+      stateSeen = true;
+      // The full scan sets turnOpen=true after any dialogue row, so a tail
+      // ending in a message (without a following turn/end) is an open turn.
+      interrupted = true;
+    }
+    const message = dialogueMessage(row, role, 0, createdAt);
+    if (!message) continue;
+    // The legacy fallback ID depends on the number of earlier messages. Rather
+    // than scan the whole file just to compute it, use the full-scan path.
+    if (row['seq'] === undefined || row['seq'] === null) {
+      fallback = true;
+      break;
+    }
+    messages.push({ message, start: line.start });
+    if (messages.length >= want) break;
   }
-  transcriptCache.set(key, value);
+  return {
+    messages,
+    ...(title !== undefined ? { title } : {}),
+    ...(interrupted !== undefined ? { interrupted } : {}),
+    stateSeen,
+    exhausted: reachedStart || messages.length < want,
+    ...(earliestLineStart !== undefined ? { earliestLineStart } : {}),
+    fallback,
+  };
 }
 
-function sliceSnapshot(snapshot: NativeChatSnapshot, cursor?: string): NativeChatSnapshot {
+function cachedLogTitle(file: SessionFile): string | undefined {
+  const cached = logCache.get(file.path);
+  if (cached?.revision === fileSignature(file) && cached.summary) return cached.summary.title;
+  return undefined;
+}
+
+/** Find the newest session/title row strictly before [endOffset]. */
+async function findTitleBefore(path: string, endOffset: number): Promise<string | undefined> {
+  if (endOffset <= 0) return undefined;
+  for await (const line of iterateJsonlBackwards(path, { endOffset, chunkBytes: TAIL_CHUNK_BYTES })) {
+    if (!line.text.includes('session/title')) continue;
+    try {
+      const row = record(JSON.parse(line.text));
+      if (row['type'] !== 'session/title') continue;
+      const payload = record(row['data']);
+      if (typeof payload['title'] === 'string') return cleanSessionTitle(payload['title']);
+    } catch { /* ignore a partial trailing row */ }
+  }
+  return undefined;
+}
+
+async function ensureTailMessages(file: SessionFile, entry: TailCacheEntry, want: number): Promise<void> {
+  while (entry.messages.length < want && !entry.exhausted) {
+    const need = want - entry.messages.length;
+    const endOffset = entry.messages.length ? entry.messages[0]!.start : file.size;
+    const scan = await scanTail(file.path, entry.header, need, endOffset, entry.createdAt);
+    if (scan.fallback) throw new TailNeedsFullScan();
+    dshHistoryReadStats.tailScans += 1;
+    // scan.messages is newest-first; the window being read is older than the
+    // cached messages, so reverse it and prepend.
+    const older = scan.messages.slice().reverse();
+    if (older.length) entry.messages = [...older, ...entry.messages];
+    if (entry.title === undefined && scan.title !== undefined) entry.title = scan.title;
+    if (!entry.stateSeen && scan.stateSeen) {
+      entry.stateSeen = true;
+      entry.interrupted = scan.interrupted;
+    }
+    if (scan.exhausted || older.length === 0) entry.exhausted = true;
+  }
+}
+
+function resolveTailTitle(entry: TailCacheEntry, scannedTitle?: string): string {
+  if (entry.title === undefined) entry.title = scannedTitle ?? '';
+  return cleanSessionTitle(entry.title).slice(0, 160) || '未命名';
+}
+
+function tailSession(file: SessionFile, entry: TailCacheEntry): NativeChatSnapshot {
+  return {
+    session: { id: file.id, title: resolveTailTitle(entry), cwd: entry.header.cwd,
+      updatedAt: new Date(entry.createdAt).toISOString() },
+    messages: [], busy: false,
+    ...(entry.stateSeen && entry.interrupted ? { interrupted: true } : {}),
+  };
+}
+
+function sliceSnapshot(snapshot: NativeChatSnapshot, cursor?: string, limit = DSH_PAGE_SIZE): NativeChatSnapshot {
+  const pageSize = Math.max(1, Math.min(DSH_MAX_MESSAGES, Math.floor(limit) || DSH_PAGE_SIZE));
   const total = snapshot.messages.length;
-  if (total <= DSH_PAGE_SIZE && !cursor) return snapshot;
+  if (total <= pageSize && !cursor) return snapshot;
   const parsedEnd = cursor && /^\d+$/.test(cursor) ? Number(cursor) : total;
   const end = Math.max(0, Math.min(total, parsedEnd));
-  const start = Math.max(0, end - DSH_PAGE_SIZE);
+  const start = Math.max(0, end - pageSize);
   return {
     ...snapshot,
     messages: snapshot.messages.slice(start, end),
@@ -372,8 +553,8 @@ export class DshChatHistory {
           const path = join(workspace, id, name);
           const file = await lstat(path).catch(() => null);
           if (file?.isFile()) {
-            const { size, mtimeMs, ctimeMs, ino } = file;
-            return { id, path, size, mtimeMs, revision: `${ino}:${size}:${mtimeMs}:${ctimeMs}` };
+            const { size, mtimeMs } = file;
+            return { id, path, size, mtimeMs, revision: fileSignature(file) };
           }
         }
         return null;
@@ -383,6 +564,7 @@ export class DshChatHistory {
   }
 
   private async header(file: SessionFile): Promise<SessionHeader | null> {
+    dshHistoryReadStats.headerReads += 1;
     const header = rows(await readUpTo(file, PEEK_BYTES), file.path.endsWith('.zstd')).next().value;
     if (!header || header['type'] !== 'session' || header['id'] !== file.id ||
         typeof header['cwd'] !== 'string' || !this.acceptCwd(header['cwd'])) return null;
@@ -392,13 +574,18 @@ export class DshChatHistory {
     return { ...header, isSeeded, cwd: header['cwd'] };
   }
 
+  private async cachedHeader(file: SessionFile): Promise<SessionHeader | null> {
+    const cached = logCache.get(file.path);
+    if (cached?.revision === file.revision && this.acceptCwd(cached.header.cwd)) return cached.header;
+    return this.header(file);
+  }
+
   private async summary(file: SessionFile, sidebar?: SidebarState): Promise<SessionListEntry | null> {
     let cached = logCache.get(file.path);
     if (cached?.revision !== file.revision) {
       const header = await this.header(file);
       if (!header) return null;
       cached = { revision: file.revision, header };
-      if (logCache.size >= 2048) logCache.delete(logCache.keys().next().value!);
       logCache.set(file.path, cached);
     } else if (!this.acceptCwd(cached.header.cwd)) {
       return null;
@@ -503,21 +690,113 @@ export class DshChatHistory {
     return flattenSessionLineage(sessions);
   }
 
-  async read(id: string, cursor?: string): Promise<NativeChatSnapshot | null> {
+  private async tailEntry(file: SessionFile, signature: string): Promise<TailCacheEntry | null> {
+    let entry = tailCache.get(file.path);
+    if (entry?.signature === signature) {
+      // The caches are module-wide, so an entry warmed under one agent's
+      // allowed-dir predicate must still be checked for the current caller.
+      return this.acceptCwd(entry.header.cwd) ? entry : null;
+    }
+    const header = await this.cachedHeader(file);
+    if (!header) return null;
+    const title = cachedLogTitle(file);
+    entry = {
+      signature, header, createdAt: eventTime(header['createdAt']) ?? file.mtimeMs,
+      messages: [], exhausted: false, stateSeen: false,
+      ...(title !== undefined ? { title } : {}),
+    };
+    tailCache.set(file.path, entry);
+    return entry;
+  }
+
+  private async mergeProjection(file: SessionFile, header: SessionHeader, snapshot: NativeChatSnapshot): Promise<NativeChatSnapshot> {
+    const projection = this.projections && await projectedSummary(this.projections, file, header);
+    return projection ? { ...snapshot, session: { ...snapshot.session, ...projection.fields } } : snapshot;
+  }
+
+  private async readTailCursor(
+    file: SessionFile, signature: string, limit: number, cursor: string,
+  ): Promise<NativeChatSnapshot | null> {
+    const parsed = /^o:(\d+)$/.exec(cursor);
+    const offset = parsed ? Number(parsed[1]) : 0;
+    if (!Number.isSafeInteger(offset) || offset <= 0) return null;
+    const existing = tailCache.get(file.path);
+    const entry = existing?.signature === signature && this.acceptCwd(existing.header.cwd) ? existing : undefined;
+    const header = entry?.header ?? await this.cachedHeader(file);
+    if (!header) return null;
+    const createdAt = eventTime(header['createdAt']) ?? file.mtimeMs;
+    const scan = await scanTail(file.path, header, limit + 1, offset, createdAt);
+    if (scan.fallback) throw new TailNeedsFullScan();
+    dshHistoryReadStats.tailScans += 1;
+    const page = scan.messages.slice(0, limit).reverse();
+    // Pagination returns an older slice of the same transcript snapshot: the
+    // title/interrupted flags must still describe the newest state of the file,
+    // never a title event that merely appeared near this older cursor.
+    let title: string | undefined = entry?.title ?? cachedLogTitle(file);
+    if (title === undefined) {
+      title = (await findTitleBefore(file.path, file.size)) ?? '';
+    }
+    if (entry && entry.title === undefined) entry.title = title;
+    const interrupted = entry?.stateSeen ? entry.interrupted
+      : (await scanTail(file.path, header, 1, undefined, createdAt)).interrupted;
+    const snapshot: NativeChatSnapshot = {
+      session: { id: file.id, title: cleanSessionTitle(title).slice(0, 160) || '未命名',
+        cwd: header.cwd, updatedAt: new Date(createdAt).toISOString() },
+      messages: page.map((item) => item.message),
+      busy: false,
+      ...(interrupted ? { interrupted: true } : {}),
+      ...(scan.messages.length > limit && page.length ? { historyCursor: byteCursor(page[0]!.start) } : {}),
+    };
+    return this.mergeProjection(file, header, snapshot);
+  }
+
+  private async readTailRecent(file: SessionFile, signature: string, limit: number): Promise<NativeChatSnapshot | null> {
+    const entry = await this.tailEntry(file, signature);
+    if (!entry) return null;
+    await ensureTailMessages(file, entry, limit + 1);
+    if (entry.title === undefined) {
+      entry.title = entry.exhausted ? ''
+        : (await findTitleBefore(file.path, entry.messages[0]?.start ?? file.size)) ?? '';
+    }
+    const total = entry.messages.length;
+    const page = entry.messages.slice(Math.max(0, total - limit));
+    const snapshot = tailSession(file, entry);
+    snapshot.messages = page.map((item) => item.message);
+    if (total > limit && page.length) snapshot.historyCursor = byteCursor(page[0]!.start);
+    return this.mergeProjection(file, entry.header, snapshot);
+  }
+
+  async read(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot | null> {
     const files = await this.files(id);
     if (files.length !== 1) return null;
     const file = files[0]!;
-    const header = await this.header(file);
-    if (!header) return null;
-    const cacheKey = `${file.path}|${file.mtimeMs}`;
-    let snapshot = getCachedTranscript(cacheKey);
-    if (!snapshot) {
-      snapshot = await transcript(file, header, true);
-      setCachedTranscript(cacheKey, snapshot);
+    const signature = fileSignature(file);
+    const limit = Math.max(1, Math.min(DSH_MAX_MESSAGES, Math.floor(latestLimit ?? DSH_PAGE_SIZE) || DSH_PAGE_SIZE));
+    const byteCursorValue = cursor?.startsWith(DSH_CURSOR_PREFIX);
+    const tail = !file.path.endsWith('.zstd') && file.size > TAIL_THRESHOLD_BYTES && (!cursor || byteCursorValue);
+    if (tail) {
+      try {
+        return byteCursorValue
+          ? await this.readTailCursor(file, signature, limit, cursor!)
+          : await this.readTailRecent(file, signature, limit);
+      } catch (error) {
+        if (!(error instanceof TailNeedsFullScan)) throw error;
+        tailCache.delete(file.path);
+        cursor = undefined;
+      }
     }
-    const projection = this.projections && await projectedSummary(this.projections, file, header);
-    const merged = projection ? { ...snapshot, session: { ...snapshot.session, ...projection.fields } } : snapshot;
-    return sliceSnapshot(merged, cursor);
+    let cached = transcriptCache.get(file.path);
+    if (cached?.signature !== signature) {
+      const header = await this.cachedHeader(file);
+      if (!header) return null;
+      const snapshot = await transcript(file, header, true);
+      cached = { signature, header, snapshot };
+      transcriptCache.set(file.path, cached);
+    } else if (!this.acceptCwd(cached.header.cwd)) {
+      return null;
+    }
+    const merged = await this.mergeProjection(file, cached.header, cached.snapshot);
+    return sliceSnapshot(merged, cursor, limit);
   }
 }
 
