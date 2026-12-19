@@ -217,10 +217,10 @@ export class PatrolCapacity {
           duplicate,
         };
       }
-      if (r.device === 'local' && r.workload === 'light') {
+      if (!r.automatic || (r.device === 'local' && r.workload === 'light')) {
         const conservativeReason = freshness === 'stale' ? '本机采样已过期，保守启动' : '本机探测失败，保守启动';
-        // 手动模式下并发以人工上限为准：探测不到资源只是「指标未知」，
-        // 不能因此把并发压到 1 路，否则用户设置的额度会被检测结果推翻。
+        // 手动模式下并发以人工上限为准（含远端无硬件指标的外部智能体）：探测不到资源只是「指标未知」，
+        // 不能因此返回上限未知或把并发压到 0/1 路，否则用户设置的额度会被检测结果推翻。
         const conservative: [number, string][] = r.automatic ? [[1 - used, conservativeReason]] : [];
         const limits: [number, string][] = [
           ...hardLimits,

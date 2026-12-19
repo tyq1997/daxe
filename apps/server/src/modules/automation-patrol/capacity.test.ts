@@ -603,3 +603,24 @@ test('手动档位忽略资源折算：8 核 4GiB 可用时仍按人工上限放
   manual.release(third, 'local', true, undefined, 1001);
   closeDatabase(db);
 });
+
+test('手动档位下的远端外部智能体无硬件采样时，仍按人工上限放行而不是上限未知', () => {
+  const db = openDatabase(':memory:');
+  migrateDatabase(db);
+  const noMetrics: Metrics = () => undefined;
+  const capacity = new PatrolCapacity(db.sqlite, noMetrics);
+  const req = (issue: string): Request => ({
+    team: 'team', issue, agent: 'remote-dsh', account: 'remote-dsh', device: 'unknown-remote',
+    role: 'execute', workload: 'code', automatic: false, teamLimit: 15, deviceLimit: 14,
+  });
+  const before = capacity.view(req('i1'), 1000);
+  assert.equal(before.effectiveLimit, 14);
+  assert.equal(before.deviceLimit, 14);
+  const token = capacity.acquire(req('i1'), 1000);
+  assert.ok(token);
+  const after = capacity.view(req('i2'), 1001);
+  assert.equal(after.used, 1);
+  assert.equal(after.effectiveLimit, 14);
+  capacity.release(token, 'unknown-remote', true, undefined, 1002);
+  closeDatabase(db);
+});
