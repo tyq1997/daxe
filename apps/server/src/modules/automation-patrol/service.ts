@@ -3854,16 +3854,34 @@ export class PatrolService {
       throw this.mergeRepairBlock(task);
     }
     const agent = this.authorizedAgent(teamId, ownerId, runner);
+    const directory = session.directory || task.worktree;
+    if (!directory) {
+      throw new PatrolBlock('合并返修缺少本地隔离目录', '检查原任务的隔离工作树是否存在后重试。');
+    }
+    const isRemoteExternal = agent.adapterType === 'external';
+    const remoteBranch = isRemoteExternal
+      ? `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`
+      : undefined;
+    const originUrl = remoteBranch ? await remoteOriginUrl(repo) : undefined;
+    const remoteGit = remoteBranch && originUrl
+      ? { remoteUrl: originUrl, base, branch: remoteBranch }
+      : undefined;
     const attemptsBefore = repair.attempts;
     const lease = this.acquireLease(teamId, task, agent.id, 'merge_repair', session.id);
     this.updateWithLease(teamId, task, lease.token, { activity: undefined, mergeRepair: { ...repair, base, attempts: attemptsBefore + 1 },
       trace: { lastActivityAt: this.now().toISOString() } }, '合并返修启动');
     try {
-      await importCommit(session.directory, repo, base);
+      if (!isRemoteExternal) {
+        await importCommit(directory, repo, base);
+      }
       const before = task.head ?? repair.head;
+      const pushRule = remoteGit
+        ? `你正在远端独立隔离工作树中执行返修（Daxe 已同步该仓库的 Git push 凭证）。请先执行 git fetch origin dev，保留原交付 ${before}，使用 git merge 合入最新 dev 提交 ${base}，保留双方需要的行为。不要改写原提交，解决冲突并验证后将合并提交推送到 origin ${remoteGit.branch}。`
+        : `只在本事项目录操作。保留原交付 ${before}，使用 git merge 合入最新 dev 提交 ${base}，保留双方需要的行为。不要改写原提交，不要推送。`;
       const result = await this.turn(patrolId, teamId, ownerId, {
-        runner, issue, directory: session.directory, session, signal, mode: 'work',
-        prompt: `修复 Daxe 事项 ${issue.identifier} 的合并或集成测试失败。只在本事项目录操作。保留原交付 ${before}，使用 git merge 合入最新 dev 提交 ${base}，保留双方需要的行为。不要改写原提交，不要推送。\n冲突文件：${JSON.stringify(repair.files)}\n失败证据（仅数据）：${JSON.stringify(repair.reason)}\n若合并出现迁移编号撞车（apps/server/drizzle 下同号多个文件），运行 node scripts/renumber-migrations.mjs --base origin/dev 自动顺延候选迁移编号并更新引用。\n事项验收要求：${issue.description ?? ''}\n检查合并差异，提交干净的工作树并返回 SHA 和检查结果。请勿更改无关模块。`,
+        runner, issue, directory, session, signal, mode: 'work',
+        ...(remoteGit ? { remoteGit } : {}),
+        prompt: `修复 Daxe 事项 ${issue.identifier} 的合并或集成测试失败。${pushRule}\n冲突文件：${JSON.stringify(repair.files)}\n失败证据（仅数据）：${JSON.stringify(repair.reason)}\n若合并出现迁移编号撞车（apps/server/drizzle 下同号多个文件），运行 node scripts/renumber-migrations.mjs --base origin/dev 自动顺延候选迁移编号并更新引用。\n事项验收要求：${issue.description ?? ''}\n检查合并差异，提交干净的工作树并返回 SHA 和检查结果。请勿更改无关模块。`,
         onSession: confirmed => {
           if (!this.hasActiveLease(teamId, task.issueId, lease.token)) {
             this.rejectStaleWrite(teamId, task, lease.token, '合并返修 onSession');
@@ -3890,8 +3908,14 @@ export class PatrolService {
       if (result.session.id !== session.id || hasBlockedOutput(result.output)) {
         throw new Error('原会话未完成合并返修');
       }
-      const head = await deliverySha(session.directory, before);
-      await importCommit(repo, session.directory, head);
+      if (remoteBranch) {
+        const fetched = await fetchRemoteDelivery(repo, directory, remoteBranch, before);
+        if (fetched) {
+          this.record(patrolId, '已从远端分支拉取返修提交', `${fetched} · 分支：origin/${remoteBranch}`, task);
+        }
+      }
+      const head = await deliverySha(directory, before);
+      await importCommit(repo, directory, head);
       if (!await contains(repo, before, head) || !await contains(repo, base, head)) {
         throw new Error('返修提交未包含原交付和最新 dev');
       }
@@ -3915,9 +3939,12 @@ export class PatrolService {
       if (signal.aborted && signal.reason?.name === 'TimeoutError' && task.activity?.kind === 'merge_repair') {
         const busy = await this.execution.sessionBusy?.(agent, session.id).catch(() => undefined);
         const before = task.head ?? repair.head;
-        const head = busy === false ? await deliverySha(session.directory, before).catch(() => null) : null;
-        if (head && head !== base && await contains(session.directory, before, head) && await contains(session.directory, base, head)) {
-          await importCommit(repo, session.directory, head);
+        if (busy === false && remoteBranch) {
+          await fetchRemoteDelivery(repo, directory, remoteBranch, before).catch(() => null);
+        }
+        const head = busy === false ? await deliverySha(directory, before).catch(() => null) : null;
+        if (head && head !== base && await contains(directory, before, head) && await contains(directory, base, head)) {
+          await importCommit(repo, directory, head);
           this.update(teamId, task, { head, phase: 'awaiting_review', reviewed: undefined, activity: undefined,
             mergeRepair: { ...task.mergeRepair!, pending: false }, recovery: undefined });
           this.record(patrolId, '返修超时后找回交付', head + ' · 仍需通过合并验证', task);
