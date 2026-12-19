@@ -1,8 +1,19 @@
-import { createHash } from 'node:crypto';
 import { Honcho } from '@honcho-ai/sdk';
 import { z } from 'zod';
 import { AppError, appError } from '../../http/errors.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
+import {
+  COMMON_MEMORY_WORKSPACE,
+  memoryDigest as digest,
+  memorySessionId,
+  personalMemoryWorkspace,
+  type MemoryBackend,
+  type MemoryRecord,
+  type MemoryScopeKey,
+} from './backend.ts';
+
+export { COMMON_MEMORY_WORKSPACE, personalMemoryWorkspace };
+export type { MemoryScopeKey, MemoryRecord };
 
 const ScopeRef = {
   projectId: z.string().trim().min(1).max(128).nullish(),
@@ -17,33 +28,11 @@ export const MemorySave = z.object({
   content: z.string().trim().min(1).max(4000),
   ...ScopeRef,
 }).strict();
-export const COMMON_MEMORY_WORKSPACE = 'daxe-installation-common';
-// 本机个人账号沿用原安装的记忆分区，已有导入索引和 Honcho 消息无需复制。
-export const personalMemoryWorkspace = (ownerId: string) =>
-  ownerId === 'local-user' ? COMMON_MEMORY_WORKSPACE : 'daxe-personal-' + digest(ownerId);
 export const MemoryDestination = z.enum(['team', 'common', 'personal']);
 
 export type HonchoFailureKind = 'timeout' | 'permission' | 'unavailable';
 
-/**
- * TAN-11076：长期记忆的分区键。团队决定 Honcho workspace（跨团队拒绝），
- * 用户 + 项目决定 workspace 内的 session（同一用户跨设备共享，不同项目隔离）。
- * connection 只作来源与回执，不参与分区，避免记忆覆盖 C01 的原会话标识。
- */
-export interface MemoryScopeKey {
-  userId: string;
-  teamId: string;
-  projectId?: string | null;
-  shared?: boolean;
-}
-
-export interface MemoryRecord {
-  key: string;
-  title: string;
-  content: string;
-}
-
-export class HonchoMemory {
+export class HonchoMemory implements MemoryBackend {
   private readonly pendingRecords = new Map<string, Promise<void>>();
   private readonly recentRecords = new Map<string, number>();
   readonly injectContext: boolean;
@@ -258,10 +247,7 @@ export class HonchoMemory {
   }
 
   private sessionId(scope?: MemoryScopeKey): string {
-    if (scope && (scope.shared || scope.teamId === COMMON_MEMORY_WORKSPACE)) return `daxe-team-memory-${digest(`${scope.teamId}|${scope.projectId ?? ''}`)}`;
-    return scope
-      ? `daxe-memory-${digest(`${scope.teamId}|${scope.userId}|${scope.projectId ?? ''}`)}`
-      : 'daxe-shared-memory';
+    return memorySessionId(scope);
   }
 
   /** TAN-11026：真实探测团队工作区连通性，供 Agent 记忆连接的「检测」使用。 */
@@ -353,10 +339,6 @@ export function mapHonchoError(error: unknown): AppError {
     return appError('FORBIDDEN', 'Honcho 凭据无效或无权访问该工作区', { kind });
   }
   return new AppError('INTERNAL', 'Honcho 请求失败，请检查服务连接和凭据', 502, { kind });
-}
-
-function digest(value: string): string {
-  return createHash('sha256').update(value).digest('hex').slice(0, 24);
 }
 
 export function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {

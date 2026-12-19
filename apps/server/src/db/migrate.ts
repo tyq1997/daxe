@@ -6,6 +6,7 @@ import { closeDatabase, openDatabase, type DbHandle } from './client.ts';
 import { indexStatements } from './indexes.ts';
 import { installFts } from './fts.ts';
 import { backupDatabaseSync } from '../scripts/backup.ts';
+import { installMemoryTables } from '../modules/agent-memory/sqlite-memory.ts';
 
 const DEFAULT_MIGRATIONS_DIR = resolve(import.meta.dirname, '../../drizzle');
 const DOWN_DIR_NAME = 'down';
@@ -117,6 +118,8 @@ export function migrateDatabase(
 
   // FTS5 全文索引（TAN-9835）：幂等安装表/触发器并回填现有数据。
   installFts(sqlite);
+  // TAN-11224：内置 SQLite 记忆层（4 张表），与迁移 0098 共用幂等 DDL。
+  installMemoryTables(sqlite);
   if (cacheable) migratedInProcess.add(cacheKey);
   return ran;
 }

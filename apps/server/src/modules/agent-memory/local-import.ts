@@ -1,7 +1,7 @@
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
-import type { HonchoMemory, MemoryScopeKey } from './honcho.ts';
+import type { MemoryBackend, MemoryScopeKey } from './backend.ts';
 import { discoverLocalMemory, fingerprint, type LocalMemoryKind } from './local-sources.ts';
 
 export const kindLabels = { session: '会话', skill: '技能', plugin: '插件', note: '记忆文档' };
@@ -27,7 +27,7 @@ interface Stored {
   platform: string;
   kind: LocalMemoryKind;
 }
-type ImportIndex = Pick<HonchoMemory, 'indexImport' | 'removeImportRevision'>;
+type ImportIndex = Pick<MemoryBackend, 'indexImport' | 'removeImportRevision'>;
 
 export class LocalMemoryImports {
   private readonly database: () => DbHandle;

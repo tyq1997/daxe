@@ -43,6 +43,10 @@ const REQUIRED_TABLES = [
   'issue_counters',
   'keys',
   'legacy_migration_ledger',
+  'memory_derivations',
+  'memory_embeddings',
+  'memory_entries',
+  'memory_fts',
   'provider_settings',
   'issues',
   'kb_chunks',
@@ -216,6 +220,7 @@ test('空库迁移成功、重复执行幂等、WAL 与全部表存在', (t) => 
       '0095_native_reply_health.sql',
       '0096_device_mcp_evidence.sql',
       '0097_bug_feedback.sql',
+      '0098_memory_backend.sql',
     ]);
 
     const second = migrateDatabase(handle);
@@ -485,6 +490,7 @@ test('0032 放开状态 CHECK：旧库升级保留事项/关联/FTS，且可写�
       '0095_native_reply_health.sql',
       '0096_device_mcp_evidence.sql',
       '0097_bug_feedback.sql',
+      '0098_memory_backend.sql',
     ]);
     assert.deepEqual(migrateDatabase(handle, fullDir), []);
     const platformColumns = (handle.sqlite.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>)
@@ -634,6 +640,7 @@ test('0038/0039 旧库升级：桥接凭据到期格式归一，到期前/到期
       '0095_native_reply_health.sql',
       '0096_device_mcp_evidence.sql',
       '0097_bug_feedback.sql',
+      '0098_memory_backend.sql',
     ]);
     const row = handle.sqlite.prepare(
       'SELECT expires_at AS expiresAt FROM mcp_worker_credentials WHERE id = ?',
