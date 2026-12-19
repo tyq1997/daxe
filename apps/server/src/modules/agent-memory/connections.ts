@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DbHandle } from '../../db/client.ts';
 import { AppError, appError } from '../../http/errors.ts';
-import { personalMemoryWorkspace, type HonchoMemory, type MemoryScopeKey } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
+import { personalMemoryWorkspace, type MemoryScopeKey } from './honcho.ts';
 
 /**
  * TAN-11026/11076：每个 Agent 与「统一 Honcho 服务 + 团队工作区映射」之间的绑定。
@@ -142,9 +143,9 @@ export function bindRegisteredAgent(db: DbHandle, agentId: string) {
 
 export class AgentMemoryConnections {
   private readonly db: () => DbHandle;
-  private readonly memory: () => HonchoMemory;
+  private readonly memory: () => MemoryBackend;
 
-  constructor(db: () => DbHandle, memory: () => HonchoMemory) {
+  constructor(db: () => DbHandle, memory: () => MemoryBackend) {
     this.db = db;
     this.memory = memory;
   }

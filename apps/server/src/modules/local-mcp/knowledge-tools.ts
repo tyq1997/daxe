@@ -13,7 +13,8 @@ import { resolveRole } from '../authz/policy.ts';
 import { can } from '../teams/roles.ts';
 import { resolveTeamReference } from '../teams/reference.ts';
 import type { DispatcherService } from '../dispatcher/service.ts';
-import { personalMemoryWorkspace, type HonchoMemory } from '../agent-memory/honcho.ts';
+import { personalMemoryWorkspace } from '../agent-memory/honcho.ts';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import type { MemoryAccess } from '../agent-memory/connections.ts';
 import { DAXE_MCP_GUIDE } from '../agent-memory/mcp-guide.ts';
 import { LibraryToolFields, resolveLibraryToolScope } from '../agent-memory/library-scope.ts';
@@ -37,7 +38,7 @@ export interface KnowledgeToolDeps {
   db: () => DbHandle;
   dispatcher: () => DispatcherService;
   /** 懒加载：app.ts 中 HonchoMemory 在 MCP 路由注册之后才创建。 */
-  memory: () => HonchoMemory;
+  memory: () => MemoryBackend;
   /**
    * TAN-11026：Agent 身份经官方 MCP 访问团队记忆前校验绑定/停用状态，
    * 返回该 Agent 的独立来源身份；用户作用域凭据返回 null（由团队授权控制）。

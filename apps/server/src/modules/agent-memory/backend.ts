@@ -66,6 +66,8 @@ export interface MemoryBackendStatus {
   workspace: string;
   injectContext: boolean;
   engine?: MemoryBackendEngine;
+  /** 给设置页/健康检查展示的可读结论，例如「内置轻量记忆引擎 · 在线」。 */
+  message?: string;
 }
 
 export interface MemoryBackendCheck {
@@ -73,6 +75,7 @@ export interface MemoryBackendCheck {
   workspace: string;
   engine?: MemoryBackendEngine;
   entries?: number;
+  message?: string;
 }
 
 /**

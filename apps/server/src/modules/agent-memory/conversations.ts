@@ -1,7 +1,8 @@
 import type { NativeChatSnapshot } from '@daex/adapters';
 import { runInBatches } from '../../lib/background-queue.ts';
 import { cleanConversationText, projectNotes, type Catalog } from './conversation-projects.ts';
-import { personalMemoryWorkspace, type HonchoMemory, type MemoryRecord, type MemoryScopeKey } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
+import { personalMemoryWorkspace, type MemoryRecord, type MemoryScopeKey } from './honcho.ts';
 
 export function conversationRecords(adapter: string, snapshot: NativeChatSnapshot): MemoryRecord[] {
   const { session, messages } = snapshot;
@@ -19,7 +20,7 @@ export function conversationRecords(adapter: string, snapshot: NativeChatSnapsho
   });
 }
 
-export async function saveConversation(memory: HonchoMemory, scope: MemoryScopeKey, author: string,
+export async function saveConversation(memory: MemoryBackend, scope: MemoryScopeKey, author: string,
   adapter: string, snapshot: NativeChatSnapshot, catalog: Catalog, imported = false, allowed = () => true) {
   const { userId } = scope;
   const store = async (target: MemoryScopeKey, records: MemoryRecord[]) => {

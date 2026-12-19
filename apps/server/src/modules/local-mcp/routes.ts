@@ -6,7 +6,7 @@ import { appError, AppError } from '../../http/errors.ts';
 import { AuthError } from '../auth/service.ts';
 import type { DbHandle } from '../../db/client.ts';
 import type { DispatcherService } from '../dispatcher/service.ts';
-import type { HonchoMemory } from '../agent-memory/honcho.ts';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import type { MemoryAccess } from '../agent-memory/connections.ts';
 import { registerBusinessTools, type BusinessToolDeps } from './business-tools.ts';
 import { registerDispatchPlanTools } from './dispatch-plan-tools.ts';
@@ -41,7 +41,7 @@ export interface LocalMcpOptions {
   delegation?: () => McpDelegation;
   patrol?: BusinessToolDeps['patrol'];
   onConnect?: (identity: McpIdentity) => void;
-  memory?: () => HonchoMemory;
+  memory?: () => MemoryBackend;
   /** TAN-11026：官方 MCP 的团队记忆工具按 Agent 绑定状态放行，并取独立来源身份。 */
   agentMemory?: (identity: McpIdentity, options?: { write?: boolean }) => MemoryAccess | null;
   verifyUser: (accessToken: string) => LocalMcpActor;

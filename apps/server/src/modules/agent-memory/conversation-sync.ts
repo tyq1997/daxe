@@ -4,13 +4,14 @@ import { nativeChatProvider, type AgentRecord } from '../chat/native-sessions.ts
 import type { MemoryAccess } from './connections.ts';
 import { fingerprint, importedSnapshot, projectCatalog, type Catalog } from './conversation-projects.ts';
 import { saveConversation } from './conversations.ts';
-import { personalMemoryWorkspace, type HonchoMemory } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
+import { personalMemoryWorkspace } from './honcho.ts';
 
 type Access = (agentId: string, teamId: string, sessionId: string) => MemoryAccess | undefined;
 type Source = { source_key: string; revision: string; platform: string; title: string };
 type Pending = { next: string; seen: Set<string> };
 
-export function conversationSync(db: () => DbHandle, memory: () => HonchoMemory, env: NodeJS.ProcessEnv,
+export function conversationSync(db: () => DbHandle, memory: () => MemoryBackend, env: NodeJS.ProcessEnv,
   access: Access, failed: (message: string) => void) {
   let closing = false;
   let backlog = false;

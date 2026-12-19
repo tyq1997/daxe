@@ -6,6 +6,7 @@ import { findAgentPlatform } from '@daex/core';
 import { and, desc, eq, inArray, isNull, or, ne } from 'drizzle-orm';
 import type { DbHandle } from '../../db/client.ts';
 import { agents, runs } from '../../db/schema.ts';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import { HonchoMemory } from '../agent-memory/honcho.ts';
 import type { AgentCapabilityChecks } from './capability-checks.ts';
 import { getActiveMcpPatrol } from '../agent-connections/mcp-patrol.ts';
@@ -612,6 +613,8 @@ export function deriveAgentStatus(
 
 export interface AgentStatusServiceOptions extends AgentStatusThresholds {
   capabilities?: AgentCapabilityChecks;
+  /** TAN-11226：当前有效记忆后端；缺省保持旧 env Honcho 判定。 */
+  memory?: () => MemoryBackend;
   now?: () => Date;
   checkLocalCli?: boolean;
   /** 心跳超过该值则对账僵尸 run（默认 120s）。 */
@@ -952,6 +955,9 @@ export class AgentStatusService {
     const bindings = this.options.capabilities?.connections;
     const binding = bindings?.view(row.id);
     const check = binding?.lastCheck;
+    const memoryBackend = row.teamId ? this.options.memory?.()?.status(row.teamId) : undefined;
+    const builtinMemory = memoryBackend?.engine === 'sqlite-fts5';
+    const builtinMemoryOnline = memoryBackend?.message ?? '内置轻量记忆引擎 · 在线';
     let memoryCheckedAt = conn?.probedAt ?? null;
     let memoryStatus: HealthDimensionStatus = 'unknown';
     let memoryDetail: string | null = null;
@@ -966,7 +972,12 @@ export class AgentStatusService {
         try {
           bindings.assertAllowed({ id: row.id, teamId: binding.teamId });
           const age = now - Date.parse(check?.at ?? '');
-          if (check && age >= 0 && age < 600_000) {
+          if (builtinMemory && !(check && age >= 0 && age < 600_000 && check.status !== 'ok')) {
+            // 内置 SQLite 引擎在本进程内可立即验证，无需等 Honcho 连通探测。
+            memoryStatus = 'ok';
+            memoryDetail = builtinMemoryOnline;
+            memoryCheckedAt = new Date(now).toISOString();
+          } else if (check && age >= 0 && age < 600_000) {
             memoryStatus = check.status === 'ok' ? 'ok' : 'fail';
             memoryDetail = {
               ok: scope + '记忆查询验证通过' + (binding.writePolicy === 'read_only' ? '（只读）' : ''),
@@ -992,7 +1003,11 @@ export class AgentStatusService {
     } else if (conn && ['unavailable', 'error', 'failed'].includes(conn.honcho)) {
       memoryStatus = 'fail';
       memoryDetail = '记忆同步连接异常';
-    } else if (binding?.configured ?? new HonchoMemory(process.env).status(row.teamId).configured) {
+    } else if (builtinMemory) {
+      memoryStatus = 'ok';
+      memoryDetail = builtinMemoryOnline;
+    } else if (binding?.configured ?? this.options.memory?.().status(row.teamId).configured ??
+        new HonchoMemory(process.env).status(row.teamId).configured) {
       memoryStatus = 'warn';
       memoryDetail = 'Honcho 已配置，待实测连通';
     } else {

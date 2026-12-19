@@ -75,6 +75,12 @@ const api = {
   getLocalMemoryState: (): Promise<LocalMemoryInstallState> => ipcRenderer.invoke('daex:local-memory-state'),
   retryLocalMemoryInstall: (): Promise<LocalMemoryInstallState> => ipcRenderer.invoke('daex:local-memory-retry'),
   restartAppForMemory: (): Promise<void> => ipcRenderer.invoke('daex:local-memory-restart'),
+  /** TAN-11226：仅当用户在记忆引擎设置里显式选择本机 Honcho 时才启动 WSL。 */
+  enableLocalHoncho: (): Promise<LocalMemoryInstallState> => ipcRenderer.invoke('daex:local-honcho-enable'),
+  disableLocalHoncho: (): Promise<LocalMemoryInstallState> => ipcRenderer.invoke('daex:local-honcho-disable'),
+  /** 迁移完成后可选地执行 `wsl --shutdown`，释放旧 Honcho 的 Vmmem 内存。 */
+  shutdownWslMemory: (): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('daex:local-honcho-shutdown-wsl'),
   onLocalMemoryStatus: (listener: (state: LocalMemoryInstallState) => void): (() => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, state: LocalMemoryInstallState) => listener(state);
     ipcRenderer.on('daex:local-memory-status', wrapped);

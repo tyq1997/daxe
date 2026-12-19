@@ -1,6 +1,6 @@
 import type { DbHandle } from '../../db/client.ts';
 import { checkStatusOf, type AgentMemoryConnections } from '../agent-memory/connections.ts';
-import type { HonchoMemory } from '../agent-memory/honcho.ts';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import { PatrolExecution } from '../automation-patrol/execution.ts';
 import type { AgentView } from './schemas.ts';
 
@@ -20,7 +20,7 @@ export class AgentCapabilityChecks {
   constructor(
     db: DbHandle, env: NodeJS.ProcessEnv,
     readonly connections: AgentMemoryConnections,
-    private readonly memory: HonchoMemory,
+    private readonly memory: MemoryBackend,
     execution = new PatrolExecution(db, env),
   ) {
     this.execution = execution;
@@ -84,7 +84,11 @@ export class AgentCapabilityChecks {
       if (this.stopped) return;
       // 等待期间可能撤回同意、解绑或更换团队。
       this.connections.assertAllowed({ id, teamId });
-      this.connections.recordCheck(id, status, status === 'ok' ? view.workspace : null);
+      this.connections.recordCheck(
+        id,
+        status,
+        status === 'ok' ? (this.memory.status(teamId).message ?? view.workspace) : null,
+      );
     } catch { /* 连接失效或已停用时不恢复授权，也不覆盖上一次检查。 */ }
   }
 }

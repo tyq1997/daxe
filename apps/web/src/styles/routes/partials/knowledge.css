@@ -74,6 +74,28 @@
 
 .memory-library__upload input[type="file"] { position: absolute; opacity: 0; width: 1px; height: 1px; overflow: hidden; }
 
+.memory-engine-card { margin: 0 0 16px; padding: 12px 14px; }
+
+.memory-engine-card > summary { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; cursor: pointer; }
+
+.memory-engine-card fieldset { display: grid; gap: 8px; margin: 10px 0 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+
+.memory-engine-card legend { padding: 0 4px; font-weight: 600; }
+
+.memory-engine-card fieldset > label { display: grid; gap: 4px; }
+
+.memory-engine-card fieldset > label:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 6px; }
+
+.memory-engine-card input[type="url"], .memory-engine-card input[type="number"], .memory-engine-card input[type="password"], .memory-engine-card input:not([type]) { width: 100%; max-width: 540px; }
+
+.memory-engine-card__mode label { display: flex; align-items: center; gap: 6px; }
+
+.memory-engine-card__actions, .memory-engine-card__local { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+.memory-engine-card__local p { margin: 0; }
+
+.memory-engine-card progress { display: block; margin-top: 6px; }
+
 @media (max-width: 900px) {
   .memory-library__columns { grid-template-columns: minmax(0, 1fr); }
 }

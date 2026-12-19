@@ -15,7 +15,9 @@ import type { DispatchSessionService } from '../dispatcher/session.ts';
 import { canWorkerDelegate, type McpAuthService, type McpIdentity } from '../mcp-auth/service.ts';
 import { validateMcpTransport } from '../mcp-auth/transport.ts';
 import { checkStatusOf, type AgentMemoryConnections, type MemoryAccess } from './connections.ts';
-import { personalMemoryWorkspace, MemoryDestination, MemorySave, MemorySearch, parseInput, type HonchoMemory } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
+import { personalMemoryWorkspace, MemoryDestination, MemorySave, MemorySearch, parseInput } from './honcho.ts';
+import type { MemoryEngine } from './memory-engine.ts';
 import { extractTextFromBuffer } from '../kb/extract.ts';
 import { DAXE_MCP_GUIDE } from './mcp-guide.ts';
 import { DAXE_DELEGATION_GUIDE } from '@daex/core/mcp-guide';
@@ -48,7 +50,9 @@ interface Options {
   dispatcher: () => DispatcherService;
   delegation?: () => McpDelegation;
   onMcpConnect?: (identity: McpIdentity) => void;
-  memory: HonchoMemory;
+  memory: MemoryBackend;
+  /** TAN-11226：记忆引擎配置/迁移路由（GET/PUT engine-config、migrate-from-honcho）。 */
+  engine: MemoryEngine;
   auth: () => McpAuthService;
   /** TAN-11026：Agent 级团队记忆绑定、检测与停用/重连门禁。 */
   connections: AgentMemoryConnections;
@@ -111,6 +115,44 @@ const ConsentInput = z.object({
 }).strict();
 const RetentionInput = z.object({ retentionDays: z.number().int().min(1).max(3650) }).strict();
 const DeleteInput = z.object({ reason: z.string().trim().max(500).optional() }).strict();
+const OptionalHttpUrl = z.string().trim().max(2048).refine((value) => {
+  if (value === '') return true;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}, '请输入 http(s) URL');
+const EngineConfigFields = {
+  embedding: z.object({
+    baseUrl: OptionalHttpUrl.optional(),
+    model: z.string().trim().max(200).optional(),
+    apiKey: z.string().max(4096).nullable().optional(),
+  }).strict().optional(),
+  deriver: z.object({
+    enabled: z.boolean().optional(),
+    batchThreshold: z.number().int().min(1).max(1000).optional(),
+    cooldownMs: z.number().int().min(0).max(24 * 60 * 60 * 1000).optional(),
+    baseUrl: OptionalHttpUrl.optional(),
+    model: z.string().trim().max(200).optional(),
+    apiKey: z.string().max(4096).nullable().optional(),
+  }).strict().optional(),
+  honcho: z.object({
+    baseUrl: OptionalHttpUrl.optional(),
+    workspacePrefix: z.string().trim().max(32).regex(/^[a-zA-Z0-9_-]+$/, '工作区前缀只能包含字母、数字、- 与 _').optional(),
+    apiKey: z.string().max(4096).nullable().optional(),
+  }).strict().optional(),
+};
+const EngineConfigInput = z.object({
+  teamId: Id,
+  backend: z.enum(['builtin', 'honcho']).optional(),
+  ...EngineConfigFields,
+}).strict();
+const MigrationInput = z.object({
+  teamId: Id,
+  batchSize: z.number().int().min(1).max(1000).optional(),
+}).strict();
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const workerRoot = '/api/agent-worker';
 
@@ -248,7 +290,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     deps.connections.ensure(agent.id);
     try {
       const result = await deps.memory.check(agent.teamId);
-      deps.connections.recordCheck(agent.id, 'ok', result.workspace);
+      deps.connections.recordCheck(agent.id, 'ok', result.message ?? result.workspace);
       return { ...result, connection: deps.connections.view(agent.id) };
     } catch (error) {
       // 保留原始 403/504/502 与错误码，让超时和权限问题可区分。
@@ -313,6 +355,22 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     const { teamId } = parseInput(Team, request.query);
     deps.authorizeTeam(request, teamId, 'team.read');
     return deps.memory.status(teamId);
+  });
+  // TAN-11226：记忆引擎配置（安装级单例配置；密钥只以掩码返回）。
+  app.get('/api/agent-memory/engine-config', async (request) => {
+    const { teamId } = parseInput(Team, request.query);
+    deps.authorizeTeam(request, teamId, 'team.read');
+    return deps.engine.configView();
+  });
+  app.put('/api/agent-memory/engine-config', async (request) => {
+    const { teamId, ...patch } = parseInput(EngineConfigInput, request.body ?? {});
+    deps.authorizeTeam(request, teamId, 'settings.update');
+    return deps.engine.updateConfig(patch);
+  });
+  app.post('/api/agent-memory/migrate-from-honcho', async (request) => {
+    const { teamId, batchSize } = parseInput(MigrationInput, request.body ?? {});
+    deps.authorizeTeam(request, teamId, 'settings.update');
+    return deps.engine.migrateFromHoncho(teamId, batchSize ? { batchSize } : {});
   });
   app.get('/api/agent-memory/library/guide', async () => DAXE_MCP_GUIDE);
   const libraryScope = (

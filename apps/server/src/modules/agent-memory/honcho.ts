@@ -61,7 +61,12 @@ export class HonchoMemory implements MemoryBackend {
     } catch {
       // Invalid base URL is shown as unconfigured.
     }
-    return { configured, workspace: this.workspace(teamId), injectContext: this.injectContext };
+    return {
+      configured,
+      workspace: this.workspace(teamId),
+      injectContext: this.injectContext,
+      engine: 'honcho' as const,
+    };
   }
 
   async search(teamId: string, query: string, limit = 5, scope?: MemoryScopeKey) {
@@ -251,10 +256,10 @@ export class HonchoMemory implements MemoryBackend {
   }
 
   /** TAN-11026：真实探测团队工作区连通性，供 Agent 记忆连接的「检测」使用。 */
-  async check(teamId: string): Promise<{ ok: true; workspace: string }> {
+  async check(teamId: string): Promise<{ ok: true; workspace: string; engine?: 'honcho' }> {
     return this.request(teamId, async (client) => {
       await client.search('daxe-memory-connection-check', { limit: 1 });
-      return { ok: true as const, workspace: this.workspace(teamId) };
+      return { ok: true as const, workspace: this.workspace(teamId), engine: 'honcho' as const };
     });
   }
 

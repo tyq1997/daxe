@@ -13,7 +13,9 @@ import {
   RuntimeAccessError,
   type RuntimeAccess,
 } from '@daex/core';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import { HonchoMemory } from '../agent-memory/honcho.ts';
+import type { AgentCapabilityChecks } from './capability-checks.ts';
 import type { WorkBuddyLogin } from '../chat/workbuddy-cli-login.ts';
 import {
   buildCozeProfile,
@@ -50,7 +52,9 @@ import { AgentStatusService, type AgentHealthMatrix, type HealthDimensionKey } f
 export const ACTIVE_RUN_STATUSES = ['queued', 'running', 'awaiting_approval'] as const;
 
 export interface AgentServiceDeps {
-  capabilities?: import('./capability-checks.ts').AgentCapabilityChecks;
+  capabilities?: AgentCapabilityChecks;
+  /** TAN-11226：记忆后端状态（default builtin SQLite / 可选 Honcho）。 */
+  memory?: () => MemoryBackend;
   workBuddyLogin?: Pick<WorkBuddyLogin, 'status'>;
   /** 测试注入；默认用 @daex/adapters 的 detectCli（异步、5s 超时）。 */
   detect?: (command: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<DetectResult>;
@@ -71,6 +75,12 @@ export class AgentService {
     this.deps = deps;
     this.detect =
       deps.detect ?? ((command, args, env) => detectCli({ command, args, env, timeoutMs: 5_000 }));
+  }
+
+  private memoryConfigured(teamId: string): boolean {
+    const memory = this.deps.memory?.();
+    if (memory) return memory.status(teamId).configured;
+    return new HonchoMemory(process.env).status(teamId).configured;
   }
 
   /**
@@ -733,7 +743,7 @@ export class AgentService {
     );
 
     const honchoConfigured = row.teamId
-      ? new HonchoMemory(process.env).status(row.teamId).configured
+      ? this.memoryConfigured(row.teamId)
       : false;
     // Honcho 只有配置校验（API Key/Base URL），没有实连证据时不能声称就绪。
     items.push(
@@ -873,7 +883,7 @@ export class AgentService {
     const row = this.requireRow(id);
     const view = toAgentView(row);
     const honchoConfigured = view.teamId
-      ? new HonchoMemory(process.env).status(view.teamId).configured
+      ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
@@ -889,7 +899,7 @@ export class AgentService {
     const row = this.requireRow(id);
     const view = toAgentView(row);
     const honchoConfigured = view.teamId
-      ? new HonchoMemory(process.env).status(view.teamId).configured
+      ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
@@ -905,7 +915,7 @@ export class AgentService {
     const row = this.requireRow(id);
     const view = toAgentView(row);
     const honchoConfigured = view.teamId
-      ? new HonchoMemory(process.env).status(view.teamId).configured
+      ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
@@ -956,7 +966,7 @@ export class AgentService {
       schedule = null;
     }
     const honchoConfigured = view.teamId
-      ? new HonchoMemory(process.env).status(view.teamId).configured
+      ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
@@ -1050,7 +1060,7 @@ export class AgentService {
     const row = this.requireRow(id);
     const view = toAgentView(row);
     const honchoConfigured = view.teamId
-      ? new HonchoMemory(process.env).status(view.teamId).configured
+      ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),

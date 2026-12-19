@@ -32,6 +32,42 @@ export interface LocalMemoryInstallState {
 
 const IGNORED_WSL_DISTROS = new Set(['docker-desktop', 'docker-desktop-data']);
 
+/**
+ * TAN-11226：默认启动不再拉起/安装 WSL2 Honcho。
+ * 只有用户在设置页显式切换为本地 Honcho（优选项标记 optedIn=true）时才在下次启动拉起；
+ * 全新安装（optedIn=false）、非 Windows、显式禁用或已配置外置 Honcho URL 时一律返回 false。
+ */
+export function shouldAutoStartLocalHoncho(input: {
+  platform?: NodeJS.Platform;
+  testMode?: boolean;
+  envBaseUrl?: string;
+  optedIn?: boolean;
+  disabled?: boolean;
+}): boolean {
+  if ((input.platform ?? process.platform) !== 'win32') return false;
+  if (input.testMode) return false;
+  if (input.envBaseUrl?.trim()) return false;
+  if (input.disabled) return false;
+  return input.optedIn === true;
+}
+
+/** 迁移完成后的可选动作：停止 WSL，释放旧本机 Honcho 占用的 Vmmem 内存。 */
+export async function shutdownWslMemory(): Promise<{ ok: boolean; message: string }> {
+  if (process.platform !== 'win32') {
+    return { ok: false, message: '仅 Windows 支持 WSL 内存释放' };
+  }
+  const wsl = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe');
+  if (!existsSync(wsl)) {
+    return { ok: false, message: '未找到 wsl.exe' };
+  }
+  try {
+    await run(wsl, ['--shutdown'], { timeout: 30_000, windowsHide: true });
+    return { ok: true, message: '已执行 wsl --shutdown，旧本机 Honcho 占用的 Vmmem 内存已释放' };
+  } catch (error) {
+    return { ok: false, message: `停止 WSL 失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
 /** 选择用于本机 Honcho 记忆的 WSL 发行版：优先显式覆盖与标准 Ubuntu，其次匹配其他 Ubuntu / 非 Docker 发行版。 */
 export function selectWslDistro(installed: readonly string[], override?: string): string | undefined {
   const candidates = installed

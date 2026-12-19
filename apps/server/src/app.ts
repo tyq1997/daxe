@@ -145,7 +145,9 @@ import {
   createOpenClawWebSocketTransport,
   type OpenClawGatewayTransport,
 } from '@daex/adapters';
-import { HonchoMemory, personalMemoryWorkspace, type MemoryRecord } from './modules/agent-memory/honcho.ts';
+import { personalMemoryWorkspace, type MemoryRecord } from './modules/agent-memory/honcho.ts';
+import { MemoryEngine } from './modules/agent-memory/memory-engine.ts';
+import type { HonchoMigrationSourceFactory } from './modules/agent-memory/migrate.ts';
 import { saveConversation } from './modules/agent-memory/conversations.ts';
 import { reviewCodexHook } from './modules/agent-memory/codex-hook.ts';
 import { nativeBridge } from './modules/agent-memory/native-bridge.ts';
@@ -286,6 +288,12 @@ export interface BuildAppOptions {
     convertLegacyAutoVacuum?: boolean;
     now?: () => number;
     yieldFn?: () => Promise<void>;
+  };
+  /** TAN-11226：记忆引擎注入（迁移源/fetch/时钟），缺省走真实 Honcho SDK 与系统 fetch。 */
+  memoryEngine?: {
+    fetchImpl?: typeof fetch;
+    honchoSource?: HonchoMigrationSourceFactory;
+    now?: () => Date;
   };
   /** AND-15/16 云端会话：测试可注入时钟、事件广播与订阅限流参数。 */
   chatCloud?: {
@@ -2565,7 +2573,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       migrateDatabase(agentHandle);
       const localBuddy = env['ELECTRON_RUN_AS_NODE'] === '1' && env['LOCALAPPDATA'] && process.platform === 'win32';
       capabilities = new AgentCapabilityChecks(agentHandle, env, memoryConnections, agentMemory);
-      agentService = new AgentService(agentHandle, { capabilities, vault: getSecretVault, workBuddyLogin: localBuddy ? workBuddyLogin : undefined });
+      agentService = new AgentService(agentHandle, {
+        capabilities,
+        memory: () => agentMemory,
+        vault: getSecretVault,
+        workBuddyLogin: localBuddy ? workBuddyLogin : undefined,
+      });
       // Upgrade existing registrations without making desktop startup wait for the ACP process.
       if (localBuddy && env['NODE_ENV'] !== 'test') {
         for (const agent of agentService.list()) {
@@ -2847,6 +2860,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   });
   registerAgentRoutes(app, {
     service: getAgentService,
+    memory: () => agentMemory,
     onAgentCreated: agent => seedAgentDelegationMemory(agent.id),
     authorizeRegistration: (request, input) => {
       if (config.authEnabled && request.headers['x-daex-token'] === config.authToken) return;
@@ -2986,7 +3000,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!statusService) {
       getAgentService();
       if (!agentHandle) throw new Error('DB_NOT_READY');
-      statusService = new AgentStatusService(agentHandle, { capabilities, checkLocalCli: env['ELECTRON_RUN_AS_NODE'] === '1' });
+      statusService = new AgentStatusService(agentHandle, {
+        capabilities,
+        memory: () => agentMemory,
+        checkLocalCli: env['ELECTRON_RUN_AS_NODE'] === '1',
+      });
       statusService.reconcile();
     }
     return statusService;
@@ -3218,9 +3236,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     return runHandle;
   };
-  const agentMemory = new HonchoMemory(env, teamId => Boolean(getRunHandle().sqlite.prepare(
-    'SELECT 1 FROM agent_memory_local_sources WHERE scope_id = ? AND uploaded > 0 LIMIT 1',
-  ).get(teamId)));
+  // TAN-11226：默认内置 SQLite 混合引擎；外置/云端 Honcho 与旧本机 Honcho 作可选后端。
+  const agentMemory = new MemoryEngine({
+    db: getRunHandle,
+    env,
+    vault: getSecretVault,
+    hasLocalImports: teamId => Boolean(getRunHandle().sqlite.prepare(
+      'SELECT 1 FROM agent_memory_local_sources WHERE scope_id = ? AND uploaded > 0 LIMIT 1',
+    ).get(teamId)),
+    ...(options.memoryEngine?.fetchImpl ? { fetchImpl: options.memoryEngine.fetchImpl } : {}),
+    ...(options.memoryEngine?.honchoSource ? { honchoSource: options.memoryEngine.honchoSource } : {}),
+    ...(options.memoryEngine?.now ? { now: options.memoryEngine.now } : {}),
+  });
+  app.addHook('onClose', async () => {
+    agentMemory.close();
+  });
   // TAN-11004：run 与派单共用同一套团队状态规则，避免目标状态口径不一致。
   const teamStateRules = () => createTeamStateRules(getRunHandle());
   let runService: RunService | undefined;
@@ -3903,6 +3933,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     db: getRunHandle,
     dispatcher: getDispatcherService,
     memory: agentMemory,
+    engine: agentMemory,
     connections: memoryConnections,
     access: workerAccess,
     sessions: getDispatchSessionService(),

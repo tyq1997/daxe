@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
-import type { HonchoMemory } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -157,7 +157,7 @@ export function registerLocalMemoryRelay(db: DbHandle, input: {
 
 export async function syncLocalMemoryRelaysOnce(deps: {
   db: () => DbHandle;
-  memory: () => HonchoMemory;
+  memory: () => MemoryBackend;
   fetchImpl?: typeof fetch;
 }): Promise<number> {
   const db = deps.db();

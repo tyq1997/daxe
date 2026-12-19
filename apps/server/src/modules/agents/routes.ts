@@ -18,6 +18,7 @@ import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { TeamError } from '../teams/service.ts';
 import { resolvePlatformId } from '@daex/core';
+import type { MemoryBackend } from '../agent-memory/backend.ts';
 import { HonchoMemory } from '../agent-memory/honcho.ts';
 import { buildDoubaoProfile } from './doubao-profile.ts';
 
@@ -41,6 +42,8 @@ export interface AgentRoutesDeps {
   publicOrigin?: () => string | null;
   /** 该 Agent 是否已生成 Worker 连接密钥。 */
   hasWorkerKey?: (agentId: string) => boolean;
+  /** TAN-11226：当前有效记忆后端（内置/外置 Honcho 由引擎配置动态决定）。 */
+  memory?: () => MemoryBackend;
   /** 该 Agent Worker 密钥的实际 scopes；用于解释能否回写结果。 */
   workerScopes?: (agentId: string) => readonly string[];
   /** 是否已配置方舟凭据（保险库或环境变量）；只判断存在性。 */
@@ -505,7 +508,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
           localOrigin,
           publicOrigin: deps.publicOrigin?.() ?? null,
           honchoConfigured: agent.teamId
-            ? new HonchoMemory(process.env).status(agent.teamId).configured
+            ? (deps.memory
+              ? deps.memory().status(agent.teamId).configured
+              : new HonchoMemory(process.env).status(agent.teamId).configured)
             : false,
           workerKeyPresent: deps.hasWorkerKey?.(id) ?? false,
           workerScopes: deps.workerScopes?.(id) ?? [],

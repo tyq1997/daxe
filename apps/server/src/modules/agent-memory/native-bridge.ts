@@ -10,7 +10,7 @@ import type { DbHandle } from '../../db/client.ts';
 import { cleanConversationText, identifyProject, projectCatalog } from './conversation-projects.ts';
 import { clients, installNativeHook, type Client } from './native-install.ts';
 import { saveConversation } from './conversations.ts';
-import type { HonchoMemory } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
 import type { MemoryAccess } from './connections.ts';
 import { DAXE_DELEGATION_GUIDE, buildDaxeIntentHint } from '@daex/core/mcp-guide';
 
@@ -18,7 +18,7 @@ type Registration = { id: string; teamId: string; cwd: string | null; config: st
 type Recall = { sessionId: string; cwd: string; prompt: string; event?: 'prompt' | 'finish' | 'tool'; answer?: string };
 type Dependencies = {
   db: () => DbHandle;
-  memory?: () => HonchoMemory;
+  memory?: () => MemoryBackend;
   access: (id: string, team: string, session: string) => MemoryAccess | undefined;
   context: (team: string, user: string, project: string, query: string, personal: boolean) => Promise<string[]>;
   personal: (user: string, query: string) => Promise<string[]>;

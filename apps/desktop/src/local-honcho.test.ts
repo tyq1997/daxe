@@ -9,6 +9,17 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
+test('TAN-11226 默认启动不拉起本机 Honcho/WSL，仅用户显式 opt-in 后才允许', async () => {
+  const { shouldAutoStartLocalHoncho } = await import('./local-honcho.ts');
+  const base = { platform: 'win32' as const, testMode: false, optedIn: false, disabled: false };
+  assert.equal(shouldAutoStartLocalHoncho(base), false, '全新安装默认走内置 SQLite 引擎');
+  assert.equal(shouldAutoStartLocalHoncho({ ...base, optedIn: true }), true, '用户显式启用本地 Honcho 后才启动');
+  assert.equal(shouldAutoStartLocalHoncho({ ...base, optedIn: true, envBaseUrl: 'https://honcho.example' }), false);
+  assert.equal(shouldAutoStartLocalHoncho({ ...base, optedIn: true, disabled: true }), false);
+  assert.equal(shouldAutoStartLocalHoncho({ ...base, optedIn: true, testMode: true }), false);
+  assert.equal(shouldAutoStartLocalHoncho({ ...base, optedIn: true, platform: 'linux' }), false);
+});
+
 test('Windows 冷启动先保持 WSL 运行，等待 Honcho 就绪，运行中断开后自动恢复', async (t) => {
   if (process.platform !== 'win32' || process.env.DAEX_HONCHO_BASE_URL ||
       !existsSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'wsl.exe'))) return t.skip('仅适用于 Windows 本地记忆');

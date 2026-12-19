@@ -207,6 +207,7 @@ export class SqliteMemoryBackend implements MemoryBackend {
       workspace: this.workspace(teamId),
       injectContext: false,
       engine: 'sqlite-fts5',
+      message: '内置轻量记忆引擎 · 在线',
     };
   }
 
@@ -788,7 +789,13 @@ export class SqliteMemoryBackend implements MemoryBackend {
     if (indexed !== stored) {
       throw appError('INTERNAL', 'SQLite FTS5 索引与记忆条目数量不一致', { indexed, stored });
     }
-    return { ok: true as const, workspace: this.workspace(teamId), engine: 'sqlite-fts5', entries };
+    return {
+      ok: true as const,
+      workspace: this.workspace(teamId),
+      engine: 'sqlite-fts5',
+      entries,
+      message: '内置轻量记忆引擎 · 在线',
+    };
   }
 
   /** 后台向量队列统计（只读观测，不参与业务路径）。 */
