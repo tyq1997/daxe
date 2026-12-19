@@ -35,6 +35,7 @@ import {
   PROTOCOL,
 } from './deeplink.ts';
 import { createTray, type TrayHandle } from './tray.ts';
+import { attachWindowActivity, WINDOW_ACTIVITY_CHANNEL } from './window-activity.ts';
 import {
   defaultServerEntry,
   ServerPreflightError,
@@ -361,9 +362,29 @@ async function createWindow(): Promise<BrowserWindow> {
       nodeIntegration: false,
       sandbox: true,
       preload: join(here, 'preload.cjs'),
+      // TAN-11230：托盘隐藏/最小化后由 Chromium 自动节流渲染进程的定时器、动画与 rAF，
+      // 重新 show/restore 时自动恢复前台调度；内置 server 与轮巡在独立子进程，不受影响。
+      backgroundThrottling: true,
     },
   });
   observeWorkspaceRenderer(mainWindow);
+  const createdWindow = mainWindow;
+  const detachWindowActivity = attachWindowActivity({
+    bind: ({ onHide, onShow }) => {
+      createdWindow.on('hide', onHide);
+      createdWindow.on('minimize', onHide);
+      createdWindow.on('show', onShow);
+      createdWindow.on('restore', onShow);
+      return () => {
+        createdWindow.removeListener('hide', onHide);
+        createdWindow.removeListener('minimize', onHide);
+        createdWindow.removeListener('show', onShow);
+        createdWindow.removeListener('restore', onShow);
+      };
+    },
+    isAlive: () => !createdWindow.isDestroyed() && !createdWindow.webContents.isDestroyed(),
+    send: (payload) => createdWindow.webContents.send(WINDOW_ACTIVITY_CHANNEL, payload),
+  });
   if (saved.maximized) mainWindow.maximize();
   if (existsSync(iconPath)) mainWindow.setIcon(nativeImage.createFromPath(iconPath));
 
@@ -397,6 +418,7 @@ async function createWindow(): Promise<BrowserWindow> {
   mainWindow.on('resize', () => saveWindowState());
   mainWindow.on('move', () => saveWindowState());
   mainWindow.once('closed', () => {
+    detachWindowActivity();
     if (mainWindow?.isDestroyed()) {
       mainWindow = null;
       workspaceLoaded = false;

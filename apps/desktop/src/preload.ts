@@ -7,6 +7,11 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { applyDesktopSession, type DesktopSession } from './session.ts';
 import type { LocalMemoryInstallState } from './local-honcho.ts';
 import type { DesktopUpdateState } from './updater.ts';
+import {
+  WINDOW_ACTIVITY_CHANNEL,
+  type WindowActivityPayload,
+  type WindowActivityState,
+} from './window-activity.ts';
 
 const session = ipcRenderer.sendSync('daex:session-sync') as DesktopSession;
 // web 的 api client 默认读 localStorage['daex.token']；同源托管后 baseUrl 也可用。
@@ -74,6 +79,17 @@ const api = {
     const wrapped = (_event: Electron.IpcRendererEvent, state: LocalMemoryInstallState) => listener(state);
     ipcRenderer.on('daex:local-memory-status', wrapped);
     return () => ipcRenderer.removeListener('daex:local-memory-status', wrapped);
+  },
+  /**
+   * 主窗口隐藏/最小化到托盘 → `background`，重新 show/restore → `active`。
+   * 页面可据此暂停非必要轮询/动画，并在恢复时立即刷新（Chromium 自身也会按可见性节流）。
+   */
+  onWindowActivity: (listener: (state: WindowActivityState) => void): (() => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: WindowActivityPayload) => {
+      listener(payload?.state === 'background' ? 'background' : 'active');
+    };
+    ipcRenderer.on(WINDOW_ACTIVITY_CHANNEL, wrapped);
+    return () => ipcRenderer.removeListener(WINDOW_ACTIVITY_CHANNEL, wrapped);
   },
 };
 
