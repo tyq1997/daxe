@@ -5,7 +5,7 @@ import {
   type IssueTemplateApplication,
   type IssueTemplateValues,
   type TemplateCustomField,
-} from '@daex/core/issue-templates';
+} from '@daex/core/issue-templates-pure';
 import { createIssueTemplatesApi, type IssueTemplateView, type IssueTemplatesApi } from './api.ts';
 
 export type IssueTemplateProjectContext = Partial<IssueTemplateValues> & { teamId?: string };

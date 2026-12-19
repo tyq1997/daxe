@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent } from 'react';
-import { countLabel, issueScales, planGraph, checkIssuePlan, type IssuePlan, type IssueScale } from '@daex/core/mcp-guide';
+import { checkIssuePlan, countLabel, issueScales, planGraph, type IssuePlan, type IssueScale } from '@daex/core/issue-planning-pure';
 import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { createSessionApiClient } from '../auth/session.ts';
 import { SmartPatrol } from './SmartPatrol.tsx';

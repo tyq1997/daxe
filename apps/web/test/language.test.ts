@@ -19,7 +19,7 @@ test('切换语言持久化并翻译动态 UI，保留原始会话、输入、�
   assert.equal(language(), 'zh-CN');
   assert.equal(t('问题反馈'), '问题反馈');
   saveLanguage('en');
-  const stop = initLanguage();
+  const stop = await initLanguage();
   assert.equal(document.documentElement.lang, 'en');
   assert.equal(document.querySelector('button')!.textContent, 'New issue');
   assert.equal(document.querySelector('textarea')!.placeholder, 'Description');

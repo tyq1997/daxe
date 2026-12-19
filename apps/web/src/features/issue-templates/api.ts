@@ -5,7 +5,7 @@ import type {
   TeamTemplatePolicy,
   TemplateCustomField,
   TemplateWarning,
-} from '@daex/core/issue-templates';
+} from '@daex/core/issue-templates-pure';
 import { createApiClient, type ApiClient } from '../../lib/api.ts';
 import { ACCESS_TOKEN_KEY, createSharedTokenStorage } from '../auth/session.ts';
 import { labelTeamHeaders } from '../labels/team-auth.ts';

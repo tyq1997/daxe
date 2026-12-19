@@ -22,6 +22,14 @@
       "types": "./dist/agent/mcp-guide.d.ts",
       "import": "./dist/agent/mcp-guide.js"
     },
+    "./mcp-guide-content": {
+      "types": "./dist/agent/mcp-guide-content.d.ts",
+      "import": "./dist/agent/mcp-guide-content.js"
+    },
+    "./issue-planning-pure": {
+      "types": "./dist/agent/issue-planning-model.d.ts",
+      "import": "./dist/agent/issue-planning-model.js"
+    },
     "./codex-cli": {
       "types": "./dist/agent/codex-cli.d.ts",
       "import": "./dist/agent/codex-cli.js"
@@ -41,6 +49,10 @@
     "./issue-templates": {
       "types": "./dist/domain/issue-template.d.ts",
       "import": "./dist/domain/issue-template.js"
+    },
+    "./issue-templates-pure": {
+      "types": "./dist/domain/issue-template-model.d.ts",
+      "import": "./dist/domain/issue-template-model.js"
     },
     "./doubao": {
       "types": "./dist/agent/doubao.d.ts",

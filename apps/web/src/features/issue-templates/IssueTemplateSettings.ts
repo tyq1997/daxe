@@ -1,19 +1,21 @@
 import { createElement, useEffect, useState, type ReactElement } from 'react';
-import {
-  ArchivedTemplateFieldSchema,
-  IssueTemplateValuesSchema,
-  TemplateCustomFieldSchema,
-  type CustomFieldValue,
-  type IssueTemplateValues,
-  type TeamTemplatePolicy,
-  type TemplateCustomField,
-  type TemplateWarning,
-} from '@daex/core/issue-templates';
+import type {
+  CustomFieldValue,
+  IssueTemplateValues,
+  TeamTemplatePolicy,
+  TemplateCustomField,
+  TemplateWarning,
+} from '@daex/core/issue-templates-pure';
 import {
   createIssueTemplatesApi,
   type IssueTemplateView,
   type IssueTemplatesApi,
 } from './api.ts';
+import {
+  archivedFieldsFromText,
+  customFieldsFromText,
+  validateIssueTemplateValues,
+} from './validation.ts';
 
 export interface IssueTemplateSettingsProps {
   teamId: string;
@@ -49,22 +51,6 @@ const emptyDraft: DraftState = {
   isDefault: false,
 };
 
-function parseJson(text: string): unknown {
-  return JSON.parse(text) as unknown;
-}
-
-function customFieldsFromText(text: string): TemplateCustomField[] {
-  const parsed = TemplateCustomFieldSchema.array().safeParse(parseJson(text));
-  if (!parsed.success) throw new Error(`自定义表单 JSON 无效：${parsed.error.issues[0]?.message ?? '格式错误'}`);
-  return parsed.data;
-}
-
-function archivedFieldsFromText(text: string): TeamTemplatePolicy['archivedFields'] {
-  const parsed = ArchivedTemplateFieldSchema.array().safeParse(parseJson(text));
-  if (!parsed.success) throw new Error(`归档字段 JSON 无效：${parsed.error.issues[0]?.message ?? '格式错误'}`);
-  return parsed.data;
-}
-
 function buildValues(draft: DraftState, customFields: TemplateCustomField[]): IssueTemplateValues {
   const customFieldValues: Record<string, CustomFieldValue> = {};
   for (const field of customFields) {
@@ -80,9 +66,7 @@ function buildValues(draft: DraftState, customFields: TemplateCustomField[]): Is
       : {}),
     ...(Object.keys(customFieldValues).length ? { customFieldValues } : {}),
   };
-  const parsed = IssueTemplateValuesSchema.safeParse(candidate);
-  if (!parsed.success) throw new Error(`模板预填值无效：${parsed.error.issues[0]?.message ?? '格式错误'}`);
-  return parsed.data;
+  return validateIssueTemplateValues(candidate);
 }
 
 function customFieldsTextFor(template: IssueTemplateView): string {

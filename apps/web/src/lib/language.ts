@@ -1,12 +1,32 @@
-import { english } from './english.ts';
-
 const key = 'daxe.language';
+type EnglishDictionary = Readonly<Record<string, string>>;
+
+// 英文全量词典约 44 KB，仅在中英切换（en）时动态加载；中文默认界面不下载。
+let english: EnglishDictionary = {};
+let englishLoad: Promise<void> | null = null;
+
+export function loadEnglish(): Promise<void> {
+  if (englishLoad) return englishLoad;
+  englishLoad = import('./english.ts')
+    .then((module) => {
+      english = module.english;
+    })
+    .catch((cause: unknown) => {
+      // 允许下次重试（例如 chunk 网络瞬时失败后用户重新切语言）。
+      englishLoad = null;
+      throw cause;
+    });
+  return englishLoad;
+}
+
 export function language(): 'zh-CN' | 'en' {
   try { return localStorage.getItem(key) === 'en' ? 'en' : 'zh-CN'; }
   catch { return 'zh-CN'; }
 }
 export function saveLanguage(locale: string) {
-  localStorage.setItem(key, locale === 'en' ? 'en' : 'zh-CN');
+  const next = locale === 'en' ? 'en' : 'zh-CN';
+  localStorage.setItem(key, next);
+  if (next === 'en') void loadEnglish().catch(() => {});
 }
 
 function translate(label: string): string {
@@ -38,9 +58,14 @@ const content = [
   '.wb-terminal', '.wb-diff', '.si-stream', '.agent-name', '.project-name',
 ].join(',');
 const attributes = ['aria-label', 'title', 'placeholder', 'alt'];
-export function initLanguage(): () => void {
+export async function initLanguage(): Promise<() => void> {
   document.documentElement.lang = language();
   if (language() !== 'en') return () => {};
+  try {
+    await loadEnglish();
+  } catch (cause) {
+    console.error('[language] 英文词典加载失败，回退中文文案', cause);
+  }
   const update = (element: Element) => {
     for (const name of attributes) {
       const value = element.getAttribute(name);

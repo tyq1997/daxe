@@ -1,4 +1,4 @@
-import { DAXE_MCP_GUIDE as guide } from '@daex/core/mcp-guide';
+import { DAXE_MCP_GUIDE as guide } from '@daex/core/mcp-guide-content';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { encodeFile } from '../../lib/encode-file.ts';
 import { createApiClient } from '../../lib/api.ts';

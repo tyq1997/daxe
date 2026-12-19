@@ -60,7 +60,7 @@ import { LabelGroupManager, LabelPicker } from '../labels/label-components.tsx';
 import type { LabelGroupRecord, LabelRecord } from '../labels/types.ts';
 import { createLabelApi, createLabelGroupApi } from '../labels/api.ts';
 import { createIssueApi } from './issues-api.ts';
-import { IssueBoardView } from './IssueBoardView.tsx';
+import { LazyIssueBoardView as IssueBoardView } from './LazyIssueBoardView.tsx';
 import { planReorder, type Swimlane } from './dnd/model.ts';
 import type { IssueState } from './types.ts';
 import {

@@ -1,9 +1,13 @@
-import { createElement } from 'react';
+import { createElement, lazy, Suspense } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { IssueListView } from '../features/issues/IssueListView.tsx';
 import { ApiIssueSource, generateSeedIssues } from '../features/issues/data.ts';
 import type { IssueSource } from '../features/issues/data.ts';
 import type { IssueRow } from '../features/issues/types.ts';
+
+// 旧版列表路由：IssueListView 及其标签/筛选组件仅在 #/issues/legacy 首次渲染时下载。
+const IssueListView = lazy(() =>
+  import('../features/issues/IssueListView.tsx').then((module) => ({ default: module.IssueListView })),
+);
 
 /**
  * Issue 列表路由入口。
@@ -54,11 +58,21 @@ export function mountIssuesRoute(host: HTMLElement, options: MountOptions = {}):
 
   const root: Root = createRoot(host);
   root.render(
-    createElement(IssueListView, {
-      ...(source ? { source } : {}),
-      ...(options.initialSearch !== undefined ? { initialSearch: options.initialSearch } : {}),
-      ...(options.teamId ? { teamId: options.teamId } : {}),
-    }),
+    createElement(
+      Suspense,
+      {
+        fallback: createElement(
+          'div',
+          { className: 'route-lazy-state', role: 'status', 'data-route-lazy-state': 'loading' },
+          '正在加载事项列表…',
+        ),
+      },
+      createElement(IssueListView, {
+        ...(source ? { source } : {}),
+        ...(options.initialSearch !== undefined ? { initialSearch: options.initialSearch } : {}),
+        ...(options.teamId ? { teamId: options.teamId } : {}),
+      }),
+    ),
   );
 
   startFrameProbe();

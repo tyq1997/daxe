@@ -28,7 +28,7 @@ import { useAgentRegistryRevision } from '../../hooks/use-agent-registry-revisio
 import { agentBelongsToTeam, codexDisplayAgents } from '../agents/logic.ts';
 import { IssueQuickActions } from '../issues/IssueQuickActions.tsx';
 import { activeStates, LEGACY_STATES, stateLabel } from '../workflow-states/model.ts';
-import { IssueBoardView } from '../issues/IssueBoardView.tsx';
+import { LazyIssueBoardView as IssueBoardView } from '../issues/LazyIssueBoardView.tsx';
 import { persistBoardMove } from '../issues/dnd/persist.ts';
 import { workflowStates } from '../workflow-states/api.ts';
 import type { WorkflowState } from '../workflow-states/types.ts';

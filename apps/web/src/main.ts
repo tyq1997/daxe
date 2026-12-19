@@ -1,6 +1,6 @@
 import { Content, Shell, SidebarTeamSection, type SidebarTeamItem } from './components/layout/shell.ts';
 import { LocalMemoryBanner } from './components/layout/LocalMemoryBanner.tsx';
-import { createElement } from 'react';
+import { createElement, type ComponentType } from 'react';
 import { createRoot } from 'react-dom/client';
 import { loadAccountGuide } from './features/onboarding/account.ts';
 import { DEFAULT_STATE, saveOnboardingState } from './features/onboarding/steps.ts';
@@ -22,7 +22,6 @@ import { createApiClient, defaultToken, toast } from './lib/api.ts';
 import { labelTeamHeaders } from './features/labels/team-auth.ts';
 import { configureWorkflowStatesApi } from './features/workflow-states/api.ts';
 import { canUseAdminRoute, isAdminHost } from './lib/admin-host.ts';
-import { ChatPage } from './features/chat/ChatPage.tsx';
 import { syncNavSmartIssuesIndicator } from './features/issues/smart-store.ts';
 import type { AutomationPanelProps } from './features/automation/AutomationPanel.ts';
 import { mountReact, renderReact } from './lib/mount-react.ts';
@@ -30,7 +29,6 @@ import { installErrorLogging } from './lib/error-log.ts';
 import {
   createRouteAttemptController,
   loadLazyRoute,
-  renderLazyLoading,
   type RouteAttempt,
 } from './lib/lazy-route.ts';
 import {
@@ -42,11 +40,10 @@ import { initLanguage, language, saveLanguage, t } from './lib/language.ts';
 import { createVisibilityPoller } from './lib/visibility-poll.ts';
 import { loadIssueAgents } from './features/issues/assignee-model.ts';
 import { watchAgentRegistry } from './lib/agent-registry-events.ts';
-import { AuthPage } from './features/auth/AuthPage.tsx';
 import { createInboxApi } from './features/inbox/api.ts';
 import { startInboxLive, stopInboxLive } from './features/inbox/live.ts';
 import { createAutoSyncApi } from './lib/sync/auto-sync.ts';
-import { SidebarUpdateNotice, UpdatesPage } from './features/settings/updates/UpdatesPage.tsx';
+import { SidebarUpdateNotice } from './features/settings/updates/sidebar-update-notice.tsx';
 import { CommandPaletteMount } from './features/command/CommandPalette.tsx';
 import { loadProjectBoard, ProjectsApi, ProjectLabelsApi } from './features/projects/api.ts';
 import type { ProjectDetailView } from './features/projects/view.ts';
@@ -62,7 +59,6 @@ import type {
   IssueTemplateController,
   IssueTemplateProjectContext,
 } from './features/issue-templates/create-dialog.ts';
-import { MyIssuesPage, TeamHomePage, TeamIssuesPage, TeamTriagePage } from './features/workspace/LinearPages.tsx';
 import {
   activeNav,
   breadcrumbHtml,
@@ -100,7 +96,7 @@ if (
   location.hash = '#/register';
 }
 
-initLanguage();
+await initLanguage();
 root.innerHTML = Shell(sidebar, theme);
 
 const sidebarUpdateHost = document.querySelector<HTMLElement>('#sidebar-update-root');
@@ -116,6 +112,7 @@ if (localMemoryBannerHost) {
 let mountedIssues: { unmount(): void } | null = null;
 let mountedAgentList: ReturnType<typeof mountReact> | null = null;
 let mountedChat: { root: ReturnType<typeof mountReact>; team: string | null } | null = null;
+let loadedChatPage: ComponentType | null = null;
 let mountedWorkflowPage: { unmount(): void } | null = null;
 let mountedProjectDetail: ProjectDetailView | null = null;
 let mountedProjectAgents: ReturnType<typeof createRoot> | null = null;
@@ -1614,26 +1611,33 @@ function route(): void {
   if (chatPage) {
     mountedIssues?.unmount();
     mountedIssues = null;
-    const renderChat = (): void => {
-      if (!attempt.isCurrent()) return;
+    if (mountedChat && loadedChatPage) {
       content.removeAttribute('aria-busy');
-      if (mountedChat) {
-        renderReact(mountedChat.root, createElement(ChatPage));
-      } else {
-        const host = document.createElement('div');
-        host.id = 'chat-page-root';
-        content.replaceChildren(host);
-        mountedChat = { root: mountReact(host, createElement(ChatPage)), team: readCurrentTeam(localStorage) };
-      }
-    };
-    if (isRouteStyleLoaded('chat') || mountedChat) {
-      renderChat();
+      renderReact(mountedChat.root, createElement(loadedChatPage));
       // 首次样式加载失败时保留已挂载会话，后台重试下一次导航可用。
       if (!isRouteStyleLoaded('chat')) void ensureRouteStyle('chat');
     } else {
-      // 首次进入会话页：先等 chat.css（分屏/Worktree 等）就绪再挂载，避免高级控件闪烁。
-      renderLazyLoading(content, '会话');
-      void ensureRouteStyle('chat').then(renderChat, renderChat);
+      if (mountedChat) {
+        mountedChat.root.unmount();
+        mountedChat = null;
+      }
+      const host = document.createElement('div');
+      host.id = 'chat-page-root';
+      content.replaceChildren(host);
+      mountLazyRoute(
+        attempt,
+        host,
+        '会话',
+        () => import('./features/chat/ChatPage.tsx'),
+        ({ ChatPage }, target) => {
+          loadedChatPage = ChatPage;
+          mountedChat = {
+            root: mountReact(target, createElement(ChatPage)),
+            team: readCurrentTeam(localStorage),
+          };
+        },
+        ['chat'],
+      );
     }
     return;
   }
@@ -2000,43 +2004,51 @@ function route(): void {
     const host = document.querySelector<HTMLElement>('#auth-root');
     const render = (mode: 'login' | 'register'): void => {
       if (!host) return;
-      mountReact(
+      mountLazyRoute(
+        attempt,
         host,
-        createElement(AuthPage, {
-          mode,
-          onSuccess: () => {
-            try {
-              localStorage.removeItem('daex.skipAuth');
-            } catch {
-              /* ignore */
-            }
-            let nextAdmin = false;
-            try {
-              nextAdmin = sessionStorage.getItem('daex.adminLogin') === '1';
-              sessionStorage.removeItem('daex.adminLogin');
-            } catch {
-              nextAdmin = false;
-            }
-            writeCurrentTeam(localStorage, null);
-            const destination = nextAdmin || isAdminHost(location.hostname) ? '#/admin/users' : '#/issues';
-            void initializeWorkspace(destination, mode === 'register');
-          },
-          onSwitchMode: (next) => {
-            location.hash = next === 'register' ? '#/register' : '#/login';
-            render(next);
-          },
-          onSkip: isAdminHost(location.hostname)
-            ? undefined
-            : () => {
+        mode === 'register' ? '注册' : '登录',
+        () => import('./features/auth/AuthPage.tsx'),
+        ({ AuthPage }) => {
+          mountReact(
+            host,
+            createElement(AuthPage, {
+              mode,
+              onSuccess: () => {
                 try {
-                  localStorage.setItem('daex.skipAuth', '1');
+                  localStorage.removeItem('daex.skipAuth');
                 } catch {
                   /* ignore */
                 }
-                location.hash = '#/issues';
-                location.reload();
+                let nextAdmin = false;
+                try {
+                  nextAdmin = sessionStorage.getItem('daex.adminLogin') === '1';
+                  sessionStorage.removeItem('daex.adminLogin');
+                } catch {
+                  nextAdmin = false;
+                }
+                writeCurrentTeam(localStorage, null);
+                const destination = nextAdmin || isAdminHost(location.hostname) ? '#/admin/users' : '#/issues';
+                void initializeWorkspace(destination, mode === 'register');
               },
-        }),
+              onSwitchMode: (next) => {
+                location.hash = next === 'register' ? '#/register' : '#/login';
+                render(next);
+              },
+              onSkip: isAdminHost(location.hostname)
+                ? undefined
+                : () => {
+                    try {
+                      localStorage.setItem('daex.skipAuth', '1');
+                    } catch {
+                      /* ignore */
+                    }
+                    location.hash = '#/issues';
+                    location.reload();
+                  },
+            }),
+          );
+        },
       );
     };
     render(initialMode);
@@ -2132,7 +2144,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="my-issues-root"></div>';
     const host = content.querySelector<HTMLElement>('#my-issues-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(MyIssuesPage));
+    mountLazyRoute(
+      attempt,
+      host,
+      '我的事项',
+      () => import('./features/workspace/LinearPages.tsx'),
+      ({ MyIssuesPage }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(MyIssuesPage));
+      },
+    );
     return;
   }
 
@@ -2142,7 +2162,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="team-triage-root"></div>';
     const host = content.querySelector<HTMLElement>('#team-triage-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(TeamTriagePage));
+    mountLazyRoute(
+      attempt,
+      host,
+      '团队分诊',
+      () => import('./features/workspace/LinearPages.tsx'),
+      ({ TeamTriagePage }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(TeamTriagePage));
+      },
+    );
     return;
   }
 
@@ -2152,7 +2180,15 @@ function route(): void {
     mountedIssues = null;
     content.innerHTML = '<div id="team-home-root"></div>';
     const host = content.querySelector<HTMLElement>('#team-home-root');
-    if (host) mountedWorkflowPage = mountReact(host, createElement(TeamHomePage));
+    mountLazyRoute(
+      attempt,
+      host,
+      '团队主页',
+      () => import('./features/workspace/LinearPages.tsx'),
+      ({ TeamHomePage }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(TeamHomePage));
+      },
+    );
     return;
   }
 
@@ -2395,9 +2431,9 @@ function route(): void {
       attempt,
       host,
       '应用更新',
-      async () => UpdatesPage,
-      (Page, target) => {
-        mountReact(target, createElement(Page));
+      () => import('./features/settings/updates/UpdatesPage.tsx'),
+      ({ UpdatesPage }, target) => {
+        mountReact(target, createElement(UpdatesPage));
       },
       ['settings'],
     );
@@ -2464,7 +2500,15 @@ function route(): void {
     <div id="team-issues-root"></div>`;
   content.querySelector('[data-team-first-create]')?.addEventListener('click', openCreateTeamDialog);
   const issuesHost = content.querySelector<HTMLElement>('#team-issues-root');
-  if (issuesHost) mountedWorkflowPage = mountReact(issuesHost, createElement(TeamIssuesPage));
+  mountLazyRoute(
+    attempt,
+    issuesHost,
+    '团队事项',
+    () => import('./features/workspace/LinearPages.tsx'),
+    ({ TeamIssuesPage }, target) => {
+      mountedWorkflowPage = mountReact(target, createElement(TeamIssuesPage));
+    },
+  );
 }
 
 window.addEventListener('hashchange', route);

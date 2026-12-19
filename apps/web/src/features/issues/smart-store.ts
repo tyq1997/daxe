@@ -1,4 +1,4 @@
-import type { IssuePlan, IssueScale } from '@daex/core/mcp-guide';
+import type { IssuePlan, IssueScale } from '@daex/core/issue-planning-pure';
 import { defaultToken, type ApiClient } from '../../lib/api.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
 import { ACCESS_TOKEN_KEY, createSharedTokenStorage, type TokenStorage } from '../../lib/session-storage.ts';

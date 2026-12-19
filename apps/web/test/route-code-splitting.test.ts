@@ -109,3 +109,57 @@ test('代码审查：事项详情经 LazyIssueDetail 动态拆出，列表入口
     ));
   }
 });
+
+test('重型页面、看板拖拽与英文词典只走动态 import，不回到首屏静态图', () => {
+  const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+  const main = specifiers(read('../src/main.ts'), 'main.ts');
+  for (const modulePath of [
+    './features/chat/ChatPage.tsx',
+    './features/auth/AuthPage.tsx',
+    './features/workspace/LinearPages.tsx',
+    './features/settings/updates/UpdatesPage.tsx',
+  ]) {
+    assert.ok(!main.staticValueImports.has(modulePath), `${modulePath} 不应静态 import`);
+    assert.ok(main.dynamicImports.has(modulePath), `${modulePath} 应通过动态 import() 加载`);
+  }
+
+  const language = specifiers(read('../src/lib/language.ts'), 'language.ts');
+  assert.ok(!language.staticValueImports.has('./english.ts'), 'english.ts 不应被语言工具静态 import');
+  assert.ok(language.dynamicImports.has('./english.ts'), 'english.ts 应在切换英文时动态 import()');
+
+  const lazyBoard = specifiers(
+    read('../src/features/issues/LazyIssueBoardView.tsx'),
+    'LazyIssueBoardView.tsx',
+  );
+  assert.ok(!lazyBoard.staticValueImports.has('./IssueBoardView.tsx'));
+  assert.ok(lazyBoard.dynamicImports.has('./IssueBoardView.tsx'));
+  for (const [file, boardPath, lazyPath] of [
+    ['../src/features/issues/IssueListView.tsx', './IssueBoardView.tsx', './LazyIssueBoardView.tsx'],
+    ['../src/features/workspace/LinearPages.tsx', '../issues/IssueBoardView.tsx', '../issues/LazyIssueBoardView.tsx'],
+  ] as const) {
+    const parsed = specifiers(read(file), file);
+    assert.ok(!parsed.staticValueImports.has(boardPath), `${file} 不应静态带入看板`);
+    assert.ok(parsed.staticValueImports.has(lazyPath), `${file} 应使用懒加载看板入口`);
+  }
+});
+
+test('Web 不再从带 zod schema 的 core 入口导入值，避免 443 KB 共享 chunk 回归', () => {
+  const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+  const forbidden = new Set([
+    '@daex/core/issue-templates',
+    '@daex/core/mcp-guide',
+    '@daex/core/issue-planning',
+  ]);
+  for (const file of [
+    '../src/features/issue-templates/api.ts',
+    '../src/features/issue-templates/create-dialog.ts',
+    '../src/features/issue-templates/IssueTemplateSettings.ts',
+    '../src/features/issues/SmartIssues.tsx',
+    '../src/features/kb/MemoryLibrary.tsx',
+  ]) {
+    const parsed = specifiers(read(file), file);
+    for (const specifier of parsed.staticValueImports) {
+      assert.ok(!forbidden.has(specifier), `${file} 不应静态导入 ${specifier}`);
+    }
+  }
+});
