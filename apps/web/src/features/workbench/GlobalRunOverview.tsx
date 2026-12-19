@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { createSessionApiClient } from '../auth/session.ts';
 import {
   patrolPath,
@@ -8,7 +9,6 @@ import {
 import { workbenchHref } from '../navigation/routes.ts';
 import {
   aggregateGlobalOverview,
-  formatElapsedClock,
   readOverviewCollapsed,
   writeOverviewCollapsed,
   type OverviewPatrolItem,
@@ -44,6 +44,11 @@ function nextPollLabel(nextAt: number | null, now: number): string {
   return `下次巡检 ${Math.ceil(diffSec / 60)}m`;
 }
 
+function LivePollCountdown({ nextAt }: { nextAt: number }): ReactElement {
+  // startedAt=0 时 LiveElapsed 计算出的 elapsedMs 即当前 epoch 毫秒，可直接用于倒计时。
+  return <LiveElapsed startedAt={0} format={(elapsedMs) => nextPollLabel(nextAt, elapsedMs)} />;
+}
+
 function automationBlockerHref(card?: ProjectOverviewCard): string {
   const params = new URLSearchParams();
   params.set('filter', 'blocked');
@@ -60,7 +65,6 @@ export function GlobalRunOverview({ teamId, onNavigate }: GlobalRunOverviewProps
   const [scopedIssues, setScopedIssues] = useState<Record<string, ScopedPatrolIssue[]>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [now, setNow] = useState(() => Date.now());
   const [reloadSeq, setReloadSeq] = useState(0);
 
   const toggleCollapsed = () => {
@@ -142,21 +146,12 @@ export function GlobalRunOverview({ teamId, onNavigate }: GlobalRunOverviewProps
     setReloadSeq((s) => s + 1);
   }), []);
 
-  // 每秒推进活跃智能体计时与下轮巡检倒计时
   const summary = useMemo(
     () => aggregateGlobalOverview(patrols, snapshots, scopedIssues),
     [patrols, snapshots, scopedIssues],
   );
-  const hasRunning = summary.runningPatrolCount > 0;
-
-  useEffect(() => {
-    if (!hasRunning) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasRunning]);
 
   const firstBlockedCard = summary.projects.find((p) => p.blocked > 0);
-  const pollHint = nextPollLabel(summary.nextAt, now);
 
   return (
     <section
@@ -198,8 +193,12 @@ export function GlobalRunOverview({ teamId, onNavigate }: GlobalRunOverviewProps
         </div>
 
         <div className="wb-row">
-          {pollHint && !collapsed && (
-            <span style={{ fontSize: 12, color: 'var(--muted)' }}>{pollHint}</span>
+          {summary.nextAt !== null && !collapsed && (
+            <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+              {summary.runningPatrolCount > 0
+                ? <LivePollCountdown nextAt={summary.nextAt} />
+                : nextPollLabel(summary.nextAt, Date.now())}
+            </span>
           )}
           <button
             type="button"
@@ -339,11 +338,19 @@ export function GlobalRunOverview({ teamId, onNavigate }: GlobalRunOverviewProps
                             活跃智能体：
                             {card.activeAgents
                               .slice(0, 3)
-                              .map((a) => {
-                                const elapsed = formatElapsedClock(a.startedAt, now);
-                                return `${a.agentName} (${a.identifier}${elapsed ? ` · ${elapsed}` : ''})`;
-                              })
-                              .join(' · ')}
+                              .map((a, index) => (
+                                <span key={`${a.issueId}:${a.agentId}:${index}`}>
+                                  {index > 0 ? ' · ' : null}
+                                  {a.agentName} ({a.identifier}
+                                  {a.startedAt ? (
+                                    <>
+                                      {' · '}
+                                      <LiveElapsed startedAt={a.startedAt} />
+                                    </>
+                                  ) : null}
+                                  )
+                                </span>
+                              ))}
                           </>
                         ) : (
                           '暂无运行中的智能体'

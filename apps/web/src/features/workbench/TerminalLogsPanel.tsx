@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   filterTerminalLogs,
   type DeliveryTestReport,
@@ -28,7 +28,7 @@ function copyToClipboard(text: string): Promise<void> {
   return Promise.resolve();
 }
 
-export function TerminalLogsPanel({
+export const TerminalLogsPanel = memo(function TerminalLogsPanel({
   lines,
   testReport,
   loading = false,
@@ -190,4 +190,4 @@ export function TerminalLogsPanel({
       </div>
     </div>
   );
-}
+});

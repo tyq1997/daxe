@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent } from 'react';
 import { countLabel, issueScales, planGraph, checkIssuePlan, type IssuePlan, type IssueScale } from '@daex/core/mcp-guide';
+import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { createSessionApiClient } from '../auth/session.ts';
 import { SmartPatrol } from './SmartPatrol.tsx';
 import { RecommendModelPicker } from './RecommendModelPicker.tsx';
@@ -32,13 +33,16 @@ const message = (e: unknown) => e instanceof Error ? e.message : '操作失败�
 const formatBytes = (bytes: number) =>
   bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
-function formatElapsed(startedAt: number | null, completedAt: number | null, nowMs: number): string {
-  if (!startedAt) return '00:00';
-  const end = completedAt ?? nowMs;
-  const totalSec = Math.max(0, Math.floor((end - startedAt) / 1000));
+function formatElapsedMs(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
   const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
   const ss = String(totalSec % 60).padStart(2, '0');
   return `${mm}:${ss}`;
+}
+
+function formatElapsed(startedAt: number | null, completedAt: number | null, nowMs: number): string {
+  if (!startedAt) return '00:00';
+  return formatElapsedMs((completedAt ?? nowMs) - startedAt);
 }
 
 function readFileAsBase64(file: File): Promise<{ base64: string; dataUrl: string }> {
@@ -111,7 +115,6 @@ function Planner({ teams, team, setTeam }: { teams: Named[]; team: string; setTe
   const [agents, setAgents] = useState<AgentOption[]>([]);
   const [catalogs, setCatalogs] = useState<Record<string, Catalog>>({});
   const [dragging, setDragging] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedSession, setCopiedSession] = useState(false);
 
@@ -128,13 +131,6 @@ function Planner({ teams, team, setTeam }: { teams: Named[]; team: string; setTe
     ensureSmartJobAttached(team, api);
     markSmartIssuesViewed(team);
   }, [team, api]);
-
-  useEffect(() => {
-    if (state.jobStatus !== 'running') return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [state.jobStatus]);
 
   useEffect(() => {
     const ctl = new AbortController();
@@ -355,7 +351,10 @@ function Planner({ teams, team, setTeam }: { teams: Named[]; team: string; setTe
     }
   }
 
-  const elapsedText = formatElapsed(state.startedAt, state.completedAt, nowMs);
+  const generating = state.jobStatus === 'running';
+  const settledElapsedText = generating
+    ? ''
+    : formatElapsed(state.startedAt, state.completedAt, state.completedAt ?? Date.now());
   const showBanner = !state.bannerDismissed && (
     state.jobStatus === 'running' ||
     state.jobStatus === 'failed' ||
@@ -392,7 +391,11 @@ function Planner({ teams, team, setTeam }: { teams: Named[]; team: string; setTe
           data-tone={state.jobStatus === 'running' ? 'active' : state.jobStatus === 'failed' ? 'blocked' : 'done'}
         >
           {state.jobStatus === 'running'
-            ? `后台生成中 · ${elapsedText}`
+            ? (
+                <>
+                  后台生成中 · <LiveElapsed startedAt={state.startedAt} format={formatElapsedMs} />
+                </>
+              )
             : state.jobStatus === 'failed'
               ? '生成异常（已保留上下文）'
               : '后台草案已就绪'}
@@ -761,7 +764,9 @@ function Planner({ teams, team, setTeam }: { teams: Named[]; team: string; setTe
 
         <div className="si-stream-foot">
           <span className="si-subtle si-mono">
-            耗时 {elapsedText} · {state.sessionId ? `会话 #${state.sessionId}` : state.jobId ? `任务 #${state.jobId}` : '未分配会话'} · 可放心切换至其他页面后台继续
+            耗时 {generating
+              ? <LiveElapsed startedAt={state.startedAt} format={formatElapsedMs} />
+              : settledElapsedText} · {state.sessionId ? `会话 #${state.sessionId}` : state.jobId ? `任务 #${state.jobId}` : '未分配会话'} · 可放心切换至其他页面后台继续
           </span>
           <div className="si-stream-foot-actions">
             {state.jobStatus === 'running' && (

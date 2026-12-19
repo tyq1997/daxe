@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState, type ReactElement } from 'react';
+import { Fragment, memo, useMemo, useState, type ReactElement } from 'react';
 import {
   parseUnifiedDiff,
   type CodeReviewComment,
@@ -26,7 +26,7 @@ export interface DiffInspectorProps {
   onOpenFullReview?: () => void;
 }
 
-export function DiffInspector({
+export const DiffInspector = memo(function DiffInspector({
   identifier,
   delivery,
   rawDiff,
@@ -409,4 +409,4 @@ export function DiffInspector({
       )}
     </div>
   );
-}
+});

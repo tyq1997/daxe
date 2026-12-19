@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
   type ReactElement,
 } from 'react';
+import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { ApiError, createApiClient, defaultToken, normalizeResponseError } from '../../lib/api.ts';
 import { encodeFile } from '../../lib/encode-file.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
@@ -214,19 +215,11 @@ function ThinkingElapsed({
   className: string;
   role?: string;
 }): ReactElement | null {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [startedAt]);
-  const elapsed = now - startedAt;
-  if (elapsed < minMs) return null;
-  return (
-    <span className={className} role={role}>
-      {prefix}{formatThinkingElapsed(elapsed)}
-    </span>
+  const format = useCallback(
+    (elapsed: number) => (elapsed < minMs ? '' : `${prefix}${formatThinkingElapsed(elapsed)}`),
+    [minMs, prefix],
   );
+  return <LiveElapsed startedAt={startedAt} format={format} className={className} role={role} />;
 }
 
 export function NativeChatPane({

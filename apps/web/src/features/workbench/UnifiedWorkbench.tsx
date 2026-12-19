@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactElement,
 } from 'react';
+import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { defaultToken, normalizeResponseError } from '../../lib/api.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
 import { agentTeamHeaders } from '../agents/team-auth.ts';
@@ -36,7 +37,6 @@ import {
   buildWorkbenchQueue,
   clampRightPaneWidth,
   extractDeliverables,
-  formatElapsedClock,
   readLeftCollapsed,
   readRightPaneWidth,
   shortModelLabel,
@@ -129,7 +129,6 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
   const [rightTab, setRightTab] = useState<WorkbenchRightTab>(initialRightTab);
   const [mobilePane, setMobilePane] = useState<'left' | 'middle' | 'right'>(() =>
     initialRoute.query.get('issue') ? (initialRoute.query.get('tab') ? 'right' : 'middle') : 'left');
-  const [now, setNow] = useState(() => Date.now());
 
   // 选中事项实时详情数据（会话流 / 交付 / Diff / 评论 / 附件 / 运行日志）
   const [sessionMessages, setSessionMessages] = useState<ChatMessage[]>([]);
@@ -311,6 +310,10 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
     return null;
   }, [flatQueue, selectedRef]);
 
+  const selectedIssueId = selectedItem?.issueId;
+  const selectedIdentifier = selectedItem?.identifier;
+  const selectedTeamId = selectedItem?.teamId;
+
   const selectIssue = useCallback((item: WorkbenchQueueItem) => {
     setSelectedRef(item.identifier);
     setComposerNotice('');
@@ -333,12 +336,14 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
     }
   }, []);
 
-  // 每秒驱动运行计时器
-  useEffect(() => {
-    if (selectedItem?.group !== 'active' && !flatQueue.some((item) => item.group === 'active')) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [selectedItem?.group, flatQueue]);
+  const handleRetryInspector = useCallback(() => {
+    setDetailTick((t) => t + 1);
+  }, []);
+
+  const handleOpenFullReview = useCallback(() => {
+    if (!selectedIdentifier) return;
+    window.location.hash = `#/issues?issue=${encodeURIComponent(selectedIdentifier)}`;
+  }, [selectedIdentifier]);
 
   // 键盘快捷键：[ / ] 切事项，1/2/3 切右栏，⌘/Ctrl+B 折叠左栏
   useEffect(() => {
@@ -514,18 +519,18 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
   }, [selectedItem?.issueId, selectedItem?.sessionId, selectedItem?.agentId, selectedItem?.patrolId, selectedItem?.runId, selectedItem?.group, selectedItem?.queued, currentTeamId, detailTick]);
 
   // 行级评论提交
-  const handleSubmitDiffComment = async (input: {
+  const handleSubmitDiffComment = useCallback(async (input: {
     filePath: string;
     lineNumber: number;
     side: 'new' | 'old';
     body: string;
     dispatchToAgent: boolean;
   }) => {
-    if (!selectedItem) return;
-    const client = createSessionApiClient(selectedItem.teamId || currentTeamId || null, { onError: () => {} });
-    await client.post(`/api/issues/${encodeURIComponent(selectedItem.issueId)}/code-review-comments`, input);
+    if (!selectedIssueId) return;
+    const client = createSessionApiClient(selectedTeamId || currentTeamId || null, { onError: () => {} });
+    await client.post(`/api/issues/${encodeURIComponent(selectedIssueId)}/code-review-comments`, input);
     setDetailTick((t) => t + 1);
-  };
+  }, [selectedIssueId, selectedTeamId, currentTeamId]);
 
   // 阻塞推荐动作一键执行
   const handleBlockerAction = async (action: PatrolBlockerAction) => {
@@ -856,8 +861,6 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                     {!isGroupCollapsed &&
                       group.items.map((item) => {
                         const selected = selectedItem?.issueId === item.issueId;
-                        const elapsed = item.group === 'active' ? formatElapsedClock(item.startedAt, now) : '';
-                        const badgeText = elapsed ? `${item.statusLabel} ${elapsed}` : item.statusLabel;
                         return (
                           <button
                             key={item.issueId}
@@ -875,7 +878,13 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                                 data-tone={toneForGroup(item.group)}
                                 style={{ padding: '1px 6px', fontSize: 11 }}
                               >
-                                {badgeText}
+                                {item.statusLabel}
+                                {item.group === 'active' && item.startedAt ? (
+                                  <>
+                                    {' '}
+                                    <LiveElapsed startedAt={item.startedAt} />
+                                  </>
+                                ) : null}
                               </span>
                             </div>
                             <span className="wb-qitem-title">{item.title}</span>
@@ -1116,7 +1125,12 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                         </span>
                         <span>
                           正在思考与执行中
-                          {selectedItem.startedAt ? ` · ${formatElapsedClock(selectedItem.startedAt, now)}` : ''}
+                          {selectedItem.startedAt ? (
+                            <>
+                              {' · '}
+                              <LiveElapsed startedAt={selectedItem.startedAt} />
+                            </>
+                          ) : null}
                         </span>
                       </div>
                     )}
@@ -1271,11 +1285,9 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                 comments={comments}
                 loading={inspectorLoading}
                 error={inspectorError}
-                onRetry={() => setDetailTick((t) => t + 1)}
+                onRetry={handleRetryInspector}
                 onSubmitComment={handleSubmitDiffComment}
-                onOpenFullReview={() => {
-                  window.location.hash = `#/issues?issue=${encodeURIComponent(selectedItem.identifier)}`;
-                }}
+                onOpenFullReview={handleOpenFullReview}
               />
             ) : rightTab === 'terminal' ? (
               <TerminalLogsPanel
@@ -1283,7 +1295,7 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                 testReport={delivery?.testReport}
                 loading={inspectorLoading}
                 error={inspectorError}
-                onRetry={() => setDetailTick((t) => t + 1)}
+                onRetry={handleRetryInspector}
               />
             ) : (
               <DeliverablesPanel
@@ -1291,8 +1303,8 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                 bundle={deliverables}
                 loading={inspectorLoading}
                 error={inspectorError}
-                onRetry={() => setDetailTick((t) => t + 1)}
-                onSwitchTab={(tab) => switchRightTab(tab)}
+                onRetry={handleRetryInspector}
+                onSwitchTab={switchRightTab}
               />
             )}
           </div>

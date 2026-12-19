@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useRef, useState, type ReactElement } from 'react';
 import type { DeliverableBundle, DeliverableImage } from './workbench-model.ts';
 
 export interface DeliverablesPanelProps {
@@ -18,7 +18,7 @@ function copyText(text: string, onDone: () => void): void {
   onDone();
 }
 
-export function DeliverablesPanel({
+export const DeliverablesPanel = memo(function DeliverablesPanel({
   identifier,
   bundle,
   loading = false,
@@ -309,4 +309,4 @@ export function DeliverablesPanel({
       )}
     </div>
   );
-}
+});
