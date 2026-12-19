@@ -77,8 +77,12 @@ export function useAgentStatus(options: { enabled?: boolean; streamUrl?: string 
     const unwatch = watchAgentRegistry(refresh);
 
     let source: EventSource | null = null;
-    // 原生 SSE 无法发送 JWT。登录用户使用按成员关系过滤的状态快照。
-    const timer = signedIn ? setInterval(refresh, 2500) : null;
+    // 原生 SSE 无法发送 JWT。登录用户使用按成员关系过滤的状态快照；后台隐藏时跳过轮询。
+    const timer = signedIn
+      ? setInterval(() => {
+          if (typeof document === 'undefined' || !document.hidden) refresh();
+        }, 8000)
+      : null;
     if (!signedIn && typeof EventSource !== 'undefined') {
       source = new EventSource(options.streamUrl ?? '/api/agents/stream');
       source.onmessage = (event) => {

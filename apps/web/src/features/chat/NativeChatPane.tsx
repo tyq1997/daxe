@@ -201,6 +201,34 @@ export interface NativeChatPaneProps {
   onRefreshList: (agentId: string, background?: boolean) => void;
 }
 
+function ThinkingElapsed({
+  startedAt,
+  prefix = '',
+  minMs = 0,
+  className,
+  role,
+}: {
+  startedAt: number;
+  prefix?: string;
+  minMs?: number;
+  className: string;
+  role?: string;
+}): ReactElement | null {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  const elapsed = now - startedAt;
+  if (elapsed < minMs) return null;
+  return (
+    <span className={className} role={role}>
+      {prefix}{formatThinkingElapsed(elapsed)}
+    </span>
+  );
+}
+
 export function NativeChatPane({
   pane,
   paneIndex,
@@ -432,13 +460,6 @@ export function NativeChatPane({
     setExternalBusySince((current) => (externalThinking ? current ?? Date.now() : null));
   }, [externalThinking, active]);
   const thinkingStartedAt = currentTurnRecord?.startedAt ?? externalBusySince;
-  const [thinkingNow, setThinkingNow] = useState(Date.now);
-  useEffect(() => {
-    if (!thinkingStartedAt) return;
-    setThinkingNow(Date.now());
-    const timer = setInterval(() => setThinkingNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [thinkingStartedAt]);
 
   const interruptedNotice = !busy
     ? interruptedMap.get(slot) ??
@@ -467,7 +488,7 @@ export function NativeChatPane({
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
       const listed = latestListRef.current?.items.find(item => item.id === active);
-      timer = setTimeout(() => void sync(), entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 2000 : 4000);
+      timer = setTimeout(() => void sync(), entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 2500 : 8000);
     };
     const sync = async (first = false) => {
       if (reading || controller.signal.aborted) return;
@@ -477,7 +498,7 @@ export function NativeChatPane({
       if ((first || !document.hidden) && !activeTurnsMap.has(active)) {
         reading = true;
         try {
-          const recheck = pending.current || cache.get(active)?.stale || Date.now() - lastFullRead >= 60_000;
+          const recheck = pending.current || cache.get(active)?.stale || Date.now() - lastFullRead >= 120_000;
           const result = await readPage(active, controller.signal, undefined, recheck ? undefined : revision);
           if (controller.signal.aborted || activeTurnsMap.has(active)) return;
           if (!result) {
@@ -1135,9 +1156,12 @@ export function NativeChatPane({
               </span>
             )}
             {busy && thinkingStartedAt !== null && (
-              <span className="chat-pane__live-status" role="status">
-                思考中 {formatThinkingElapsed(thinkingNow - thinkingStartedAt)}
-              </span>
+              <ThinkingElapsed
+                startedAt={thinkingStartedAt}
+                prefix="思考中 "
+                className="chat-pane__live-status"
+                role="status"
+              />
             )}
             {splitMode !== '1' && onZoomPane && (
               <button
@@ -1262,10 +1286,12 @@ export function NativeChatPane({
             <i />
             <i />
           </span>
-          {thinkingStartedAt !== null && thinkingNow - thinkingStartedAt >= 1000 && (
-            <span className="chat-page__thinking-elapsed">
-              {formatThinkingElapsed(thinkingNow - thinkingStartedAt)}
-            </span>
+          {thinkingStartedAt !== null && (
+            <ThinkingElapsed
+              startedAt={thinkingStartedAt}
+              minMs={1000}
+              className="chat-page__thinking-elapsed"
+            />
           )}
         </div>
       )}

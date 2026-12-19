@@ -154,6 +154,26 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
   assert.deepEqual(prompts.at(-1).slice(1), imageMessage.images);
   const storedImage = await attachments.render((await provider.read(session.id)).messages.at(-2).content, []);
   assert.equal(storedImage.attachments[0].name, 'test.png');
+
+  // 远程 DSH 通过 heartbeat 上报模型后，会话界面可读出可选模型，且发送时透传 model/effort。
+  await worker('heartbeat', {
+    models: [
+      { id: 'deepseek-chat', label: 'DeepSeek Chat', group: 'DeepSeek', efforts: [{ id: 'high', label: '高' }] },
+      { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', group: 'DeepSeek' },
+    ],
+    currentModel: 'deepseek-chat',
+  });
+  const settings = await provider.settings();
+  assert.equal(settings.currentModel, 'deepseek-chat');
+  assert.deepEqual(settings.models.map((m) => m.id), ['deepseek-chat', 'deepseek-reasoner']);
+  assert.equal(settings.models[0].group, 'DeepSeek');
+  assert.deepEqual(settings.models[0].efforts, [{ id: 'high', label: '高' }]);
+  await provider.send({ sessionId: session.id, prompt: '指定模型执行', model: 'deepseek-reasoner', effort: 'high', onSession() {} });
+  const modelMsg = (await worker('chat/poll', { bridgeVersion: 2, acceptsImages: true })).message;
+  assert.equal(modelMsg.model, 'deepseek-reasoner');
+  assert.equal(modelMsg.effort, 'high');
+  await worker('chat/reply', { id: modelMsg.id, sessionId: modelMsg.sessionId, reply: '模型已切换回复' });
+
   db.sqlite.exec("UPDATE remote_chat_presence SET last_poll='2000-01-01'");
   assert.equal(chatBridgeReady(db, agent.id), false);
   await post('/api/agents/remote-dsh/worker-key', {});

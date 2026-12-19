@@ -219,12 +219,90 @@ export function registerTurnDecisions(ctx) {
   return active;
 }
 
+export async function collectModels(ctx) {
+  const seen = new Map();
+  let currentModel;
+  const add = (entry, group) => {
+    if (!entry) return;
+    if (typeof entry === 'string') {
+      const id = entry.trim();
+      if (id && !seen.has(id)) seen.set(id, { id, label: id, ...(group ? { group } : {}) });
+      return;
+    }
+    if (typeof entry !== 'object') return;
+    const id = typeof entry.id === 'string' ? entry.id.trim()
+      : typeof entry.value === 'string' ? entry.value.trim()
+      : typeof entry.model === 'string' ? entry.model.trim() : '';
+    if (!id) return;
+    const label = (typeof entry.label === 'string' && entry.label.trim())
+      || (typeof entry.name === 'string' && entry.name.trim()) || id;
+    const g = (typeof entry.group === 'string' && entry.group.trim())
+      || (typeof entry.provider === 'string' && entry.provider.trim()) || group;
+    const efforts = Array.isArray(entry.efforts)
+      ? entry.efforts.filter(e => e && typeof e.id === 'string' && e.id.trim())
+          .map(e => ({ id: e.id.trim(), label: (typeof e.label === 'string' && e.label.trim()) || e.id.trim() }))
+      : undefined;
+    seen.set(id, {
+      id, label,
+      ...(g ? { group: g } : {}),
+      ...(efforts?.length ? { efforts } : {}),
+      ...(typeof entry.defaultEffort === 'string' && entry.defaultEffort.trim() ? { defaultEffort: entry.defaultEffort.trim() } : {}),
+    });
+  };
+  const inspect = (raw) => {
+    if (!raw) return;
+    if (Array.isArray(raw)) { raw.forEach(item => add(item)); return; }
+    if (typeof raw !== 'object') return;
+    if (!currentModel && typeof raw.currentModel === 'string' && raw.currentModel.trim()) currentModel = raw.currentModel.trim();
+    if (!currentModel && typeof raw.defaultModel === 'string' && raw.defaultModel.trim()) currentModel = raw.defaultModel.trim();
+    if (!currentModel && typeof raw.current === 'string' && raw.current.trim()) currentModel = raw.current.trim();
+    for (const key of ['models', 'items', 'options', 'choices']) {
+      if (Array.isArray(raw[key])) {
+        for (const item of raw[key]) {
+          if (item && typeof item === 'object' && Array.isArray(item.options)) {
+            const group = typeof item.name === 'string' ? item.name : typeof item.group === 'string' ? item.group : undefined;
+            item.options.forEach(opt => add(opt, group));
+          } else {
+            add(item);
+          }
+        }
+      }
+    }
+    if (raw.providers && typeof raw.providers === 'object') {
+      const list = Array.isArray(raw.providers) ? raw.providers : Object.entries(raw.providers).map(([name, val]) => ({ name, ...(val && typeof val === 'object' ? val : {}) }));
+      for (const provider of list) {
+        if (!provider || typeof provider !== 'object') continue;
+        const group = typeof provider.label === 'string' ? provider.label : typeof provider.name === 'string' ? provider.name : typeof provider.id === 'string' ? provider.id : undefined;
+        if (Array.isArray(provider.models)) provider.models.forEach(m => add(m, group));
+      }
+    }
+  };
+  try {
+    const controller = ctx?.sessionController;
+    if (typeof controller?.listModels === 'function') inspect(await controller.listModels({}, timeout()));
+    else if (typeof controller?.models === 'function') inspect(await controller.models({}, timeout()));
+  } catch { /* optional */ }
+  for (const svc of [ctx?.get?.('models'), ctx?.get?.('llm'), ctx?.get?.('modelCatalog'), ctx?.models, ctx?.llm]) {
+    if (!svc) continue;
+    try {
+      if (typeof svc.listModels === 'function') inspect(await svc.listModels());
+      else if (typeof svc.list === 'function') inspect(await svc.list());
+      else if (typeof svc.getModels === 'function') inspect(await svc.getModels());
+      else inspect(svc);
+    } catch { /* optional */ }
+  }
+  return { models: [...seen.values()].slice(0, 120), ...(currentModel ? { currentModel } : {}) };
+}
+
 export async function runTurn(ctx, message, bind, decisions) {
   const controller = ctx.sessionController;
   let sessionId = message.nativeId || message.sessionId;
   const createsSession = !sessionId || sessionId.startsWith('session-remote-');
+  const modelSelection = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
+  const effortSelection = typeof message.effort === 'string' && message.effort.trim() ? message.effort.trim() : undefined;
   if (createsSession) {
-    const created = await controller.create({});
+    const createOpts = modelSelection ? { model: modelSelection, ...(effortSelection ? { effort: effortSelection } : {}) } : {};
+    const created = await controller.create(createOpts);
     sessionId = created.sessionId;
     if (!sessionId) throw Error('DSH 未返回新会话 ID');
     if (decisions) {
@@ -237,6 +315,15 @@ export async function runTurn(ctx, message, bind, decisions) {
     }
     if (bind) await bind(sessionId);
   }
+  if (modelSelection) {
+    try {
+      if (typeof controller.setModel === 'function') {
+        await controller.setModel({ sessionId, model: modelSelection, ...(effortSelection ? { effort: effortSelection } : {}) }, timeout());
+      } else if (typeof controller.configure === 'function') {
+        await controller.configure({ sessionId, model: modelSelection, ...(effortSelection ? { effort: effortSelection } : {}) }, timeout());
+      }
+    } catch { /* fall through to prompt options */ }
+  }
   const state = await controller.state({ sessionId }, timeout());
   const requestId = message.id || randomUUID();
   // Register before sending. The answerers also check the persisted RPC ID, so an
@@ -244,6 +331,8 @@ export async function runTurn(ctx, message, bind, decisions) {
   decisions?.set(sessionId, requestId);
   try {
     const accepted = await controller.prompt({ sessionId, requestId, mode: 'queue',
+      ...(modelSelection ? { model: modelSelection } : {}),
+      ...(effortSelection ? { effort: effortSelection } : {}),
       content: [{ type: 'text', text: message.prompt }, ...(message.images ?? [])] }, timeout());
     if (!accepted?.accepted) throw Error('DSH 未接收消息');
     const result = await controller.wait({ sessionId, afterSeq: state.cursor, timeoutMs: 180000 }, AbortSignal.timeout(195000));
@@ -274,7 +363,7 @@ export async function runTurn(ctx, message, bind, decisions) {
 export function apply(ctx) {
   const decisions = registerTurnDecisions(ctx);
   let stopped = false, polling = false, syncing = false, active = false, lastSync = 0;
-  let identity, pending, lastError, proxy;
+  let identity, pending, lastError, proxy, reportedModelsKey = '';
   const synced = new Map();
   const relayed = new Set();
   function warn(error) {
@@ -342,9 +431,12 @@ export function apply(ctx) {
         proxy?.close();
         // Bind before the first network round trip so the MCP client can
         // initialize at plugin startup. Hold requests until identity is verified.
-        const ready = post(next, next.channel ? 'heartbeat' : 'heartbeat?bridge=dsh-3', {}).then(check => {
+        const catalog = await collectModels(ctx);
+        const hbBody = catalog.models.length || catalog.currentModel ? catalog : {};
+        const ready = post(next, next.channel ? 'heartbeat' : 'heartbeat?bridge=dsh-3', hbBody).then(check => {
           if (!next.agentId || check.agentId !== next.agentId) throw Error('桥接凭据与目标智能体不匹配');
         });
+        reportedModelsKey = JSON.stringify(hbBody);
         try {
           proxy = next.channel ? startMcpProxy(next, async (...args) => {
             await ready;
@@ -369,7 +461,16 @@ export function apply(ctx) {
         if (receipt.ok === false) throw Error('远端回执未被接受');
         pending = undefined;
       }
-      const poll = await post(config, 'chat/poll', { bridgeVersion: 2, busy: active, acceptsImages: true });
+      let pollExtras = {};
+      if (Date.now() - lastSync > 15000) {
+        const catalog = await collectModels(ctx);
+        const nextKey = JSON.stringify(catalog.models.length || catalog.currentModel ? catalog : {});
+        if (nextKey !== '{}' && nextKey !== reportedModelsKey) {
+          pollExtras = catalog;
+          reportedModelsKey = nextKey;
+        }
+      }
+      const poll = await post(config, 'chat/poll', { bridgeVersion: 2, busy: active, acceptsImages: true, ...pollExtras });
       if (stopped || active) return;
       if (poll.message) {
         active = true;

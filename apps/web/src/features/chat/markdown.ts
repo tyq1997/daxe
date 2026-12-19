@@ -2,11 +2,51 @@
 import { sanitizeHtml } from '../../lib/markdown.ts';
 import { createElement, Fragment } from 'react';
 
+type Align = 'left' | 'center' | 'right' | undefined;
+
+const TABLE_SEP_RE = /^\s*\|?(\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$|^\s*\|?\s*:?-{1,}:?\s*\|?\s*$/;
+const HR_RE = /^\s{0,3}(?:-\s*){3,}$|^\s{0,3}(?:\*\s*){3,}$|^\s{0,3}(?:_\s*){3,}$/;
+const UL_RE = /^(\s*)([-*+])\s+(.*)$/;
+const OL_RE = /^(\s*)(\d+)\.\s+(.*)$/;
+const FENCE_RE = /^\s*(`{3,}|~{3,})([^\s`~]*)\s*$/;
+
+function isTableStart(lines: readonly string[], index: number): boolean {
+  const header = lines[index] ?? '';
+  const sep = lines[index + 1] ?? '';
+  if (!header.includes('|') || !sep.includes('|')) return false;
+  if (!TABLE_SEP_RE.test(sep)) return false;
+  return splitRow(header).length > 0;
+}
+
+function isBlockStart(lines: readonly string[], index: number): boolean {
+  const line = lines[index] ?? '';
+  if (line.trim() === '') return true;
+  if (FENCE_RE.test(line)) return true;
+  if (/^#{1,6}\s+/.test(line)) return true;
+  if (/^\s*>\s?/.test(line)) return true;
+  if (HR_RE.test(line)) return true;
+  if (UL_RE.test(line) || OL_RE.test(line)) return true;
+  if (isTableStart(lines, index)) return true;
+  return false;
+}
+
+function parseAlignments(sepLine: string): Align[] {
+  return splitRow(sepLine).map((cell) => {
+    const t = cell.trim();
+    const left = t.startsWith(':');
+    const right = t.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return undefined;
+  });
+}
+
 /**
- * 轻量 Markdown 渲染：标题、段落、列表、表格、围栏代码、行内代码、粗体/斜体。
+ * 轻量 Markdown 渲染：标题、段落（保留软换行）、有序/无序/任务列表、对齐表格（含横向滚动容器）、
+ * 引用块、分隔线、围栏代码（``` / ~~~）、行内代码、粗体/斜体/删除线、可点击链接与自动 URL 识别。
  *
- * 不引三方库（体积/审计成本），只覆盖对话坞需要的子集；所有文本走 React 文本节点，
- * 天然转义，不做 dangerouslySetInnerHTML。
+ * 所有文本走 React 文本节点，天然转义，不做 dangerouslySetInnerHTML。
  */
 export function renderMarkdown(source: string): ReactNode[] {
   // TAN-9866：先清洗危险 HTML（script/iframe/onerror/javascript:），其余标签作为文本渲染。
@@ -24,21 +64,30 @@ export function renderMarkdown(source: string): ReactNode[] {
       continue;
     }
 
-    const fence = /^```(\w*)\s*$/.exec(line);
+    const fence = FENCE_RE.exec(line);
     if (fence) {
-      const lang = fence[1] ?? '';
+      const marker = fence[1] ?? '```';
+      const markerChar = marker[0]!;
+      const markerLen = marker.length;
+      const lang = (fence[2] ?? '').trim();
+      const closeRe = new RegExp(`^\\s*${markerChar}{${markerLen},}\\s*$`);
       const code: string[] = [];
       index += 1;
-      while (index < lines.length && !/^```\s*$/.test(lines[index] ?? '')) {
+      while (index < lines.length && !closeRe.test(lines[index] ?? '')) {
         code.push(lines[index] ?? '');
         index += 1;
       }
-      index += 1; // 跳过结束围栏
+      if (index < lines.length) index += 1; // 跳过结束围栏
       blocks.push(
         createElement(
-          'pre',
-          { key: `code-${key++}`, className: 'md-code', 'data-lang': lang },
-          createElement('code', null, code.join('\n')),
+          'div',
+          { key: `code-wrap-${key++}`, className: 'md-code-wrap' },
+          lang ? createElement('div', { className: 'md-code-lang' }, lang) : null,
+          createElement(
+            'pre',
+            { className: 'md-code', 'data-lang': lang },
+            createElement('code', null, code.join('\n')),
+          ),
         ),
       );
       continue;
@@ -57,39 +106,86 @@ export function renderMarkdown(source: string): ReactNode[] {
       continue;
     }
 
-    // 表格：表头 + 分隔行
-    if (line.includes('|') && /^\s*\|?[\s:-]+\|[\s:|-]*$/.test(lines[index + 1] ?? '')) {
-      const header = splitRow(line);
-      const rows: string[][] = [];
-      index += 2;
-      while (index < lines.length && (lines[index] ?? '').includes('|')) {
-        rows.push(splitRow(lines[index] ?? ''));
+    if (HR_RE.test(line)) {
+      blocks.push(createElement('hr', { key: `hr-${key++}`, className: 'md-hr' }));
+      index += 1;
+      continue;
+    }
+
+    // 引用块
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (index < lines.length && /^\s*>\s?/.test(lines[index] ?? '')) {
+        quoteLines.push((lines[index] ?? '').replace(/^\s*>\s?/, ''));
         index += 1;
       }
       blocks.push(
         createElement(
-          'table',
-          { key: `t-${key++}`, className: 'md-table' },
+          'blockquote',
+          { key: `bq-${key++}`, className: 'md-blockquote' },
+          ...renderMarkdown(quoteLines.join('\n')),
+        ),
+      );
+      continue;
+    }
+
+    // 表格：表头 + 分隔行（支持列对齐、列数归一化、横向滚动容器）
+    if (isTableStart(lines, index)) {
+      const header = splitRow(line);
+      const aligns = parseAlignments(lines[index + 1] ?? '');
+      const colCount = Math.max(header.length, aligns.length);
+      const normalizedHeader = Array.from({ length: colCount }, (_, i) => header[i] ?? '');
+      const rows: string[][] = [];
+      index += 2;
+      while (index < lines.length) {
+        const rowLine = lines[index] ?? '';
+        if (!rowLine.trim() || !rowLine.includes('|')) break;
+        const rawRow = splitRow(rowLine);
+        rows.push(Array.from({ length: colCount }, (_, i) => rawRow[i] ?? ''));
+        index += 1;
+      }
+      blocks.push(
+        createElement(
+          'div',
+          { key: `tw-${key++}`, className: 'md-table-wrap' },
           createElement(
-            'thead',
-            null,
+            'table',
+            { className: 'md-table' },
             createElement(
-              'tr',
+              'thead',
               null,
-              ...header.map((cell, cellIndex) =>
-                createElement('th', { key: `th-${cellIndex}` }, ...renderInline(cell)),
-              ),
-            ),
-          ),
-          createElement(
-            'tbody',
-            null,
-            ...rows.map((row, rowIndex) =>
               createElement(
                 'tr',
-                { key: `tr-${rowIndex}` },
-                ...row.map((cell, cellIndex) =>
-                  createElement('td', { key: `td-${cellIndex}` }, ...renderInline(cell)),
+                null,
+                ...normalizedHeader.map((cell, cellIndex) =>
+                  createElement(
+                    'th',
+                    {
+                      key: `th-${cellIndex}`,
+                      style: aligns[cellIndex] ? { textAlign: aligns[cellIndex] } : undefined,
+                    },
+                    ...renderInline(cell),
+                  ),
+                ),
+              ),
+            ),
+            createElement(
+              'tbody',
+              null,
+              ...rows.map((row, rowIndex) =>
+                createElement(
+                  'tr',
+                  { key: `tr-${rowIndex}` },
+                  ...row.map((cell, cellIndex) =>
+                    createElement(
+                      'td',
+                      {
+                        key: `td-${cellIndex}`,
+                        style: aligns[cellIndex] ? { textAlign: aligns[cellIndex] } : undefined,
+                      },
+                      ...renderInline(cell),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -99,48 +195,105 @@ export function renderMarkdown(source: string): ReactNode[] {
       continue;
     }
 
-    if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
+    // 有序/无序列表（区分 <ol> / <ul>，支持任务复选框）
+    const ulMatch = UL_RE.exec(line);
+    const olMatch = OL_RE.exec(line);
+    if (ulMatch || olMatch) {
+      const ordered = Boolean(olMatch);
+      const startNum = ordered ? Number(olMatch![2]) : undefined;
+      const itemRe = ordered ? OL_RE : UL_RE;
       const items: ReactNode[] = [];
-      while (index < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[index] ?? '')) {
-        const text = (lines[index] ?? '').replace(/^\s*([-*+]|\d+\.)\s+/, '');
-        items.push(createElement('li', { key: `li-${items.length}` }, ...renderInline(text)));
+      while (index < lines.length) {
+        const m = itemRe.exec(lines[index] ?? '');
+        if (!m) break;
+        const rawText = m[3] ?? '';
+        const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(rawText);
+        if (taskMatch) {
+          const checked = taskMatch[1]!.toLowerCase() === 'x';
+          items.push(
+            createElement(
+              'li',
+              { key: `li-${items.length}`, className: 'md-task-item' },
+              createElement('input', { type: 'checkbox', checked, readOnly: true, tabIndex: -1, className: 'md-task-check' }),
+              createElement('span', null, ...renderInline(taskMatch[2] ?? '')),
+            ),
+          );
+        } else {
+          items.push(createElement('li', { key: `li-${items.length}` }, ...renderInline(rawText)));
+        }
         index += 1;
       }
-      blocks.push(createElement('ul', { key: `ul-${key++}`, className: 'md-list' }, ...items));
+      blocks.push(
+        createElement(
+          ordered ? 'ol' : 'ul',
+          {
+            key: `list-${key++}`,
+            className: ordered ? 'md-list md-list--ordered' : 'md-list',
+            ...(ordered && startNum && startNum !== 1 ? { start: startNum } : {}),
+          },
+          ...items,
+        ),
+      );
       continue;
     }
 
+    // 段落：遇到任意块级结构立即断开，段内多行保留 <br />
     const paragraph: string[] = [];
-    while (
-      index < lines.length &&
-      (lines[index] ?? '').trim() !== '' &&
-      !/^```/.test(lines[index] ?? '') &&
-      !/^#{1,6}\s+/.test(lines[index] ?? '')
-    ) {
+    while (index < lines.length && (paragraph.length === 0 || !isBlockStart(lines, index))) {
       paragraph.push(lines[index] ?? '');
       index += 1;
     }
-    blocks.push(
-      createElement('p', { key: `p-${key++}`, className: 'md-p' }, ...renderInline(paragraph.join('\n'))),
-    );
+    const children: ReactNode[] = [];
+    paragraph.forEach((pLine, pIdx) => {
+      if (pIdx > 0) children.push(createElement('br', { key: `br-${pIdx}` }));
+      children.push(...renderInline(pLine));
+    });
+    blocks.push(createElement('p', { key: `p-${key++}`, className: 'md-p' }, ...children));
   }
 
-  return blocks.length > 0 ? blocks : [createElement(Fragment, { key: 'empty' })]; 
+  return blocks.length > 0 ? blocks : [createElement(Fragment, { key: 'empty' })];
 }
 
 function splitRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim());
+  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells: string[] = [];
+  let current = '';
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
 }
 
-/** 行内：`code`、**bold**、*italic*；其余按纯文本返回。 */
+function safeHref(raw: string): string | null {
+  const href = raw.trim();
+  if (!href) return null;
+  if (href.startsWith('#/')) return href;
+  if (/^(?:https?|mailto|file):/i.test(href)) return href;
+  return null;
+}
+
+/** 行内：`code`、[label](url)、裸 URL、**bold**、~~del~~、*italic*；其余按纯文本返回。 */
 export function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const pattern = /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]+|\([^()\s]*\))+\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
   let lastIndex = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -150,10 +303,55 @@ export function renderInline(text: string): ReactNode[] {
     const token = match[0];
     if (token.startsWith('`')) {
       nodes.push(createElement('code', { key: `c-${key++}`, className: 'md-inline-code' }, token.slice(1, -1)));
+    } else if (token.startsWith('[')) {
+      const m = /^\[([^\]]+)\]\((.+)\)$/.exec(token);
+      const label = m?.[1] ?? token;
+      const href = m?.[2] ? safeHref(m[2]) : null;
+      if (href) {
+        const isHash = href.startsWith('#/');
+        nodes.push(
+          createElement(
+            'a',
+            {
+              key: `a-${key++}`,
+              className: 'md-link',
+              href,
+              ...(isHash ? {} : { target: '_blank', rel: 'noopener noreferrer' }),
+            },
+            label,
+          ),
+        );
+      } else {
+        nodes.push(label);
+      }
+    } else if (token.startsWith('http://') || token.startsWith('https://')) {
+      const cleaned = token.replace(/[.,;:!?。，；：！？）】》'"]+$/, '');
+      const trailing = token.slice(cleaned.length);
+      const href = safeHref(cleaned);
+      if (href) {
+        nodes.push(
+          createElement(
+            'a',
+            {
+              key: `u-${key++}`,
+              className: 'md-link',
+              href,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            },
+            cleaned,
+          ),
+        );
+        if (trailing) nodes.push(trailing);
+      } else {
+        nodes.push(token);
+      }
     } else if (token.startsWith('**')) {
-      nodes.push(createElement('strong', { key: `b-${key++}` }, token.slice(2, -2)));
+      nodes.push(createElement('strong', { key: `b-${key++}` }, ...renderInline(token.slice(2, -2))));
+    } else if (token.startsWith('~~')) {
+      nodes.push(createElement('del', { key: `d-${key++}` }, ...renderInline(token.slice(2, -2))));
     } else {
-      nodes.push(createElement('em', { key: `i-${key++}` }, token.slice(1, -1)));
+      nodes.push(createElement('em', { key: `i-${key++}` }, ...renderInline(token.slice(1, -1))));
     }
     lastIndex = match.index + token.length;
   }

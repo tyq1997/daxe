@@ -789,7 +789,7 @@ export function AgentForm({
       <input
         aria-label={label}
         type={extra.type ?? 'text'}
-        value={values[key]}
+        value={typeof values[key] === 'boolean' ? '' : (values[key] ?? '')}
         placeholder={extra.placeholder}
         onChange={(event) => set(key, event.target.value)}
       />

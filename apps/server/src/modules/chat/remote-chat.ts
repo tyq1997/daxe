@@ -43,7 +43,99 @@ export function ensureRemoteChatTables(db: DbHandle): void {
     outbox_id TEXT PRIMARY KEY,
     images TEXT NOT NULL
   )`);
+  db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_outbox_options (
+    outbox_id TEXT PRIMARY KEY,
+    model TEXT,
+    effort TEXT
+  )`);
+  db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_models (
+    agent_id TEXT PRIMARY KEY,
+    models_json TEXT NOT NULL,
+    current_model TEXT,
+    updated_at TEXT NOT NULL
+  )`);
   db.sqlite.exec('CREATE INDEX IF NOT EXISTS idx_remote_chat_outbox_agent ON remote_chat_outbox (agent_id, status, created_at)');
+}
+
+export interface RemoteModelOption {
+  id: string;
+  label?: string;
+  description?: string;
+  group?: string;
+  efforts?: Array<{ id: string; label: string; description?: string }>;
+  defaultEffort?: string;
+}
+
+export function normalizeRemoteModels(
+  input: ReadonlyArray<string | RemoteModelOption>,
+): NativeChatSettings['models'] {
+  const seen = new Map<string, NativeChatSettings['models'][number]>();
+  for (const item of input) {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.set(id, { id, label: id, efforts: [] });
+      continue;
+    }
+    const id = item?.id?.trim();
+    if (!id) continue;
+    const efforts = Array.isArray(item.efforts)
+      ? item.efforts
+          .filter((e) => e && typeof e.id === 'string' && e.id.trim())
+          .map((e) => ({
+            id: e.id.trim(),
+            label: (e.label?.trim() || e.id.trim()),
+            ...(e.description?.trim() ? { description: e.description.trim() } : {}),
+          }))
+      : [];
+    seen.set(id, {
+      id,
+      label: item.label?.trim() || id,
+      ...(item.description?.trim() ? { description: item.description.trim() } : {}),
+      ...(item.group?.trim() ? { group: item.group.trim() } : {}),
+      efforts,
+      ...(item.defaultEffort?.trim() ? { defaultEffort: item.defaultEffort.trim() } : {}),
+    });
+  }
+  return [...seen.values()];
+}
+
+export function saveRemoteChatModels(
+  db: DbHandle,
+  agentId: string,
+  models: ReadonlyArray<string | RemoteModelOption>,
+  currentModel?: string | null,
+): NativeChatSettings['models'] {
+  ensureRemoteChatTables(db);
+  const normalized = normalizeRemoteModels(models);
+  const now = new Date().toISOString();
+  const cleanCurrent = currentModel?.trim() || null;
+  if (normalized.length > 0 || cleanCurrent) {
+    db.sqlite.prepare(`
+      INSERT INTO remote_chat_models (agent_id, models_json, current_model, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        models_json = CASE WHEN excluded.models_json <> '[]' THEN excluded.models_json ELSE remote_chat_models.models_json END,
+        current_model = COALESCE(excluded.current_model, remote_chat_models.current_model),
+        updated_at = excluded.updated_at
+    `).run(agentId, JSON.stringify(normalized), cleanCurrent, now);
+  }
+  if (normalized.length > 0) {
+    const existing = db.sqlite.prepare('SELECT available_models, model_ref FROM agents WHERE id = ?')
+      .get(agentId) as { available_models: string | null; model_ref: string | null } | undefined;
+    if (existing) {
+      let currentList: string[] = [];
+      try {
+        const parsed = JSON.parse(existing.available_models || '[]') as unknown;
+        if (Array.isArray(parsed)) currentList = parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      } catch { /* ignore malformed JSON */ }
+      const merged = [...new Set([...normalized.map((m) => m.id), ...currentList])].slice(0, 120);
+      const nextModelRef = existing.model_ref?.trim() || cleanCurrent || normalized[0]?.id || null;
+      db.sqlite.prepare('UPDATE agents SET available_models = ?, model_ref = COALESCE(NULLIF(model_ref, \'\'), ?), updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(merged), nextModelRef, now, agentId);
+    }
+  }
+  return normalized;
 }
 
 // Only repeated authenticated bridge polls establish readiness, never a manual heartbeat.
@@ -129,7 +221,7 @@ export function pollRemoteChatOutbox(
   bridgeV2 = false,
   busy = false,
   acceptsImages = false,
-): { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; imageIds: string[] } | null {
+): { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; imageIds: string[]; model?: string; effort?: string } | null {
   ensureRemoteChatTables(db);
   const now = new Date().toISOString();
   if (bridgeV2) {
@@ -144,18 +236,25 @@ export function pollRemoteChatOutbox(
     SELECT id, session_id AS sessionId, prompt, created_at AS createdAt,
       (SELECT native_id FROM remote_chat_links l WHERE l.agent_id=remote_chat_outbox.agent_id
        AND l.session_id=remote_chat_outbox.session_id) AS nativeId,
-      (SELECT images FROM remote_chat_outbox_images WHERE outbox_id=remote_chat_outbox.id) AS images
+      (SELECT images FROM remote_chat_outbox_images WHERE outbox_id=remote_chat_outbox.id) AS images,
+      (SELECT model FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS model,
+      (SELECT effort FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS effort
     FROM remote_chat_outbox
     WHERE agent_id = ? AND (status = 'pending' OR (status = 'running' AND updated_at < ?))
     ORDER BY created_at ASC
     LIMIT 1
-  `).get(agentId, staleCutoff) as { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; images: string | null } | undefined;
+  `).get(agentId, staleCutoff) as { nativeId?: string; id: string; sessionId: string; prompt: string; createdAt: string; images: string | null; model: string | null; effort: string | null } | undefined;
   if (!row || (row.images && !acceptsImages)) return null;
-  const { images, ...message } = row;
+  const { images, model, effort, ...message } = row;
   db.sqlite.prepare(
     `UPDATE remote_chat_outbox SET status = 'running', updated_at = ? WHERE id = ?`,
   ).run(now, row.id);
-  return { ...message, imageIds: images ? JSON.parse(images) as string[] : [] };
+  return {
+    ...message,
+    imageIds: images ? JSON.parse(images) as string[] : [],
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 export function completeRemoteChatOutbox(
@@ -177,6 +276,7 @@ export function completeRemoteChatOutbox(
       'UPDATE remote_chat_outbox SET status = ?, reply = ?, error = ?, updated_at = ? WHERE id = ?',
     ).run(status, input.reply ?? null, input.error ?? null, now, existing.id);
     db.sqlite.prepare('DELETE FROM remote_chat_outbox_images WHERE outbox_id=?').run(existing.id);
+    db.sqlite.prepare('DELETE FROM remote_chat_outbox_options WHERE outbox_id=?').run(existing.id);
     const text = input.error ? `（远程执行失败：${input.error}）` : (input.reply ?? '').trim();
     if (text) {
       db.sqlite.prepare(
@@ -209,9 +309,29 @@ export class RemoteWorkerChat {
   }
 
   private defaultSettings(): NativeChatSettings {
+    const reported = this.db.sqlite.prepare(
+      'SELECT models_json AS modelsJson, current_model AS currentModel FROM remote_chat_models WHERE agent_id = ?',
+    ).get(this.agent.id) as { modelsJson: string; currentModel: string | null } | undefined;
+    let models: NativeChatSettings['models'] = [];
+    if (reported?.modelsJson) {
+      try {
+        const parsed = JSON.parse(reported.modelsJson) as unknown;
+        if (Array.isArray(parsed)) models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>);
+      } catch { /* ignore */ }
+    }
+    const agentRow = this.db.sqlite.prepare(
+      'SELECT available_models AS availableModels, model_ref AS modelRef FROM agents WHERE id = ?',
+    ).get(this.agent.id) as { availableModels: string | null; modelRef: string | null } | undefined;
+    if (!models.length && agentRow?.availableModels) {
+      try {
+        const parsed = JSON.parse(agentRow.availableModels) as unknown;
+        if (Array.isArray(parsed)) models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>);
+      } catch { /* ignore */ }
+    }
+    const currentModel = reported?.currentModel?.trim() || agentRow?.modelRef?.trim() || this.agent.modelRef?.trim() || models[0]?.id;
     return {
-      models: [],
-      ...(this.agent.modelRef ? { currentModel: this.agent.modelRef } : {}),
+      models,
+      ...(currentModel ? { currentModel } : {}),
     };
   }
 
@@ -315,6 +435,10 @@ export class RemoteWorkerChat {
       if (input.images?.length) {
         this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_images (outbox_id, images) VALUES (?, ?)')
           .run(outboxId, JSON.stringify(input.images.map(image => image.id)));
+      }
+      if (input.model?.trim() || input.effort?.trim()) {
+        this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_options (outbox_id, model, effort) VALUES (?, ?, ?)')
+          .run(outboxId, input.model?.trim() || null, input.effort?.trim() || null);
       }
     })();
     input.onSession({ id: sessionId, title, cwd: '', updatedAt: now });

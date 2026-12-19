@@ -26,6 +26,7 @@ import {
   bindRemoteSession, ensureRemoteChatTables,
   completeRemoteChatOutbox,
   pollRemoteChatOutbox,
+  saveRemoteChatModels,
   syncRemoteChatSessions,
 } from '../chat/remote-chat.ts';
 import { localMemoryKinds, type discoverLocalMemory } from './local-sources.ts';
@@ -556,6 +557,26 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     guard(agent, 'claim_issue');
     return claim(agent, parseInput(WorkerClaim, request.body ?? {}));
   });
+  const RemoteModelItemSchema = z.union([
+    z.string().trim().min(1).max(200),
+    z.object({
+      id: z.string().trim().min(1).max(200),
+      label: z.string().trim().max(200).optional(),
+      description: z.string().trim().max(400).optional(),
+      group: z.string().trim().max(120).optional(),
+      defaultEffort: z.string().trim().max(64).optional(),
+      efforts: z.array(z.object({
+        id: z.string().trim().min(1).max(64),
+        label: z.string().trim().min(1).max(120),
+        description: z.string().trim().max(240).optional(),
+      })).max(12).optional(),
+    }),
+  ]);
+  const RemoteModelsReportSchema = z.object({
+    models: z.array(RemoteModelItemSchema).max(120).optional(),
+    currentModel: z.string().trim().min(1).max(200).optional(),
+  });
+
   app.post(`${workerRoot}/heartbeat`, {
     onRequest: async (request) => {
       const headers = request.headers;
@@ -571,6 +592,10 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       deps.db().sqlite.prepare(
         `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
       ).run(now, now, agent.id);
+      const report = RemoteModelsReportSchema.safeParse(body);
+      if (report.success && (report.data.models?.length || report.data.currentModel)) {
+        saveRemoteChatModels(deps.db(), agent.id, report.data.models ?? [], report.data.currentModel);
+      }
       return { ok: true, mode: 'presence', agentId: agent.id, timestamp: now };
     }
     guard(agent, 'renew_issue_lease');
@@ -632,8 +657,17 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     deps.db().sqlite.prepare(
       `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
     ).run(now, now, agent.id);
-    const poll = parseInput(z.object({ bridgeVersion: z.literal(2).optional(), busy: z.boolean().optional(), acceptsImages: z.boolean().optional() }), request.body ?? {});
+    const poll = parseInput(z.object({
+      bridgeVersion: z.literal(2).optional(),
+      busy: z.boolean().optional(),
+      acceptsImages: z.boolean().optional(),
+      models: z.array(RemoteModelItemSchema).max(120).optional(),
+      currentModel: z.string().trim().min(1).max(200).optional(),
+    }), request.body ?? {});
     const db = deps.db();
+    if (poll.models?.length || poll.currentModel) {
+      saveRemoteChatModels(db, agent.id, poll.models ?? [], poll.currentModel);
+    }
     const claimed = pollRemoteChatOutbox(db, agent.id, poll.bridgeVersion === 2, poll.busy, poll.acceptsImages);
     if (!claimed) return { ok: true, message: null };
     const { imageIds, ...message } = claimed;

@@ -34,3 +34,29 @@ test('真实渲染器：危险链接协议不生成 href，普通 Markdown 仍�
   assert.ok(heading.includes('<strong>粗体</strong>'));
   assert.ok(heading.includes('code'), '行内代码按文本保留');
 });
+
+test('真实渲染器：表格对齐与滚动容器、可点击链接、有序列表与引用块', () => {
+  const md = [
+    '说明文本紧接表格：',
+    '| 列A | 列B | 列C |',
+    '| :--- | :---: | ---: |',
+    '| `a\\|b` | [官网](https://www.daxe.online) | 100 |',
+    '| 缺列自动补齐 |',
+    '',
+    '直接链接 https://www.daxe.online/download/，以及引用：',
+    '> 引用内容 ~~旧方案~~',
+    '',
+    '1. 第一步',
+    '2. 第二步',
+  ].join('\n');
+  const html = render(md);
+  assert.ok(html.includes('class="md-table-wrap"'), '表格包裹横向滚动容器');
+  assert.ok(html.includes('text-align:center'), '支持居中对齐');
+  assert.ok(html.includes('text-align:right'), '支持右对齐');
+  assert.ok(html.includes('href="https://www.daxe.online"'), 'Markdown 链接可点击');
+  assert.ok(html.includes('href="https://www.daxe.online/download/"'), '裸 URL 自动可点击且不吞中文标点');
+  assert.ok(html.includes('target="_blank"'), '外链新窗口打开');
+  assert.ok(html.includes('<blockquote class="md-blockquote">'), '支持引用块');
+  assert.ok(html.includes('<del>旧方案</del>'), '支持删除线');
+  assert.ok(html.includes('<ol class="md-list md-list--ordered">'), '有序列表渲染为 ol');
+});

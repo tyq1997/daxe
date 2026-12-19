@@ -202,6 +202,21 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     }
   }
 
+  // 短 TTL 内存缓存 + 并发单飞去重：避免分屏/轮询同时触发多次本地 CLI/SQLite 扫盘。
+  const LIST_CACHE_TTL_MS = 2500;
+  const READ_CACHE_TTL_MS = 2000;
+  type ListCacheEntry = { at: number; value: unknown };
+  const listCache = new Map<string, ListCacheEntry>();
+  const listInflight = new Map<string, Promise<unknown>>();
+  const readCache = new Map<string, { at: number; snapshot: Awaited<ReturnType<NonNullable<ReturnType<typeof nativeChatProvider>>['read']>> }>();
+  const readInflight = new Map<string, Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof nativeChatProvider>>['read']>>>>();
+  const invalidateAgentCache = (agentId: string, sessionId?: string) => {
+    for (const k of listCache.keys()) if (k.startsWith(agentId + '|')) listCache.delete(k);
+    for (const k of readCache.keys()) {
+      if (sessionId ? k.startsWith(`${agentId}|${sessionId}|`) : k.startsWith(`${agentId}|`)) readCache.delete(k);
+    }
+  };
+
   app.get(`${prefix}/sessions`, async (request, reply) => {
     const { agent } = source(request);
     const query = z.object({
@@ -221,68 +236,86 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         : '此智能体目前没有可用的会话接入。',
     };
     try {
-      ensurePreferencesTable();
-      const prefs = new Map(
-        (deps.db().sqlite.prepare(
-          'SELECT session_id AS sessionId, pinned_at AS pinnedAt, archived_at AS archivedAt, deleted_at AS deletedAt, custom_title AS customTitle FROM native_chat_preferences WHERE agent_id = ?',
-        ).all(agent.id) as Array<{ sessionId: string; pinnedAt: string | null; archivedAt: string | null; deletedAt: string | null; customTitle: string | null }>)
-          .map((row) => [row.sessionId, row]),
-      );
-      const showArchived = Boolean(query.data.includeArchived);
-      const sidebar = await provider.sidebar?.(query.data.currentSessionId, query.data.groupId);
-      const rawList = (sidebar?.items ?? await provider.list(false, query.data.currentSessionId)).map((session) =>
-        active.has(`${agent.adapterType}:${session.id}`) ? { ...session, busy: true } : session);
-      const dedupedMap = new Map<string, (typeof rawList)[number]>();
-      for (const session of rawList) {
-        const existing = dedupedMap.get(session.id);
-        if (!existing || session.updatedAt > existing.updatedAt) {
-          dedupedMap.set(session.id, existing?.busy ? { ...session, busy: true } : session);
-        } else if (session.busy && !existing.busy) {
-          dedupedMap.set(session.id, { ...existing, busy: true });
-        }
+      const listKey = `${agent.id}|${query.data.groupId ?? ''}|${query.data.includeArchived ?? ''}|${query.data.currentSessionId ?? ''}`;
+      const cached = listCache.get(listKey);
+      if (cached && Date.now() - cached.at < LIST_CACHE_TTL_MS) {
+        return cached.value;
       }
-      const patrolSessionIds = collectPatrolSessionIds(deps.db().sqlite, agent.id);
-      const rawItems = [...dedupedMap.values()];
-      const items = rawItems
-        .filter((session) => {
-          const pref = prefs.get(session.id);
-          if (pref?.deletedAt) return false;
-          if (!showArchived && pref?.archivedAt) return false;
-          return true;
-        })
-        .map((session) => {
-          const pref = prefs.get(session.id);
-          const category: 'patrol' | 'manual' =
-            patrolSessionIds.has(session.id) || isPatrolSessionTitle(session.title) ? 'patrol' : 'manual';
-          return {
-            ...session,
-            category,
-            ...(pref?.customTitle ? { title: pref.customTitle } : {}),
-            ...(pref?.pinnedAt ? { pinned: true, pinnedAt: pref.pinnedAt } : { pinned: false }),
-            ...(pref?.archivedAt ? { archived: true } : { archived: false }),
-          };
-        })
-        .sort((a, b) => {
-          const aPinned = 'pinnedAt' in a && typeof a.pinnedAt === 'string' ? a.pinnedAt : '';
-          const bPinned = 'pinnedAt' in b && typeof b.pinnedAt === 'string' ? b.pinnedAt : '';
-          if (aPinned !== bPinned) return bPinned.localeCompare(aPinned);
-          const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
-          return timeDiff !== 0 ? timeDiff : a.id.localeCompare(b.id);
-        });
-      const canSend = Boolean(agent.enabled) && (!['dsh', 'antigravity'].includes(agent.adapterType) || provider.canCreate);
-      return { items, ...(sidebar && { groups: sidebar.groups, groupId: sidebar.groupId }),
-        canCreate: provider.canCreate && Boolean(agent.enabled),
-        canOpenDesktopTask: Boolean(agent.enabled && provider instanceof WorkBuddyDesktopChat && provider.canOpenDesktopTask),
-        preparesNewSession: Boolean(provider.prepareNewSession && agent.enabled),
-        canSend,
-        mode: provider.mode, detail: provider.detail,
-        canReadImages: canSend,
-        canQueue: agent.adapterType === 'codex' && Boolean(agent.enabled),
-        settingsScope: provider.settingsScope,
-        permissionModes: supportsPermission(agent) && canSend ? Permission.options : [],
-        autoMcp: deps.mcpAvailable?.(agent, Boolean(provider.supportsNativeMemory)) ?? false,
-        canFork: agent.adapterType === 'codex' && Boolean(agent.enabled),
-        memoryWriteTeam: deps.memoryAvailable?.(request, agent, Boolean(provider.supportsNativeMemory)) ? agent.teamId : null };
+      const existingJob = listInflight.get(listKey);
+      if (existingJob) return await existingJob;
+      const job = (async () => {
+        ensurePreferencesTable();
+        const prefs = new Map(
+          (deps.db().sqlite.prepare(
+            'SELECT session_id AS sessionId, pinned_at AS pinnedAt, archived_at AS archivedAt, deleted_at AS deletedAt, custom_title AS customTitle FROM native_chat_preferences WHERE agent_id = ?',
+          ).all(agent.id) as Array<{ sessionId: string; pinnedAt: string | null; archivedAt: string | null; deletedAt: string | null; customTitle: string | null }>)
+            .map((row) => [row.sessionId, row]),
+        );
+        const showArchived = Boolean(query.data.includeArchived);
+        const sidebar = await provider.sidebar?.(query.data.currentSessionId, query.data.groupId);
+        const rawList = (sidebar?.items ?? await provider.list(false, query.data.currentSessionId)).map((session) =>
+          active.has(`${agent.adapterType}:${session.id}`) ? { ...session, busy: true } : session);
+        const dedupedMap = new Map<string, (typeof rawList)[number]>();
+        for (const session of rawList) {
+          const existing = dedupedMap.get(session.id);
+          if (!existing || session.updatedAt > existing.updatedAt) {
+            dedupedMap.set(session.id, existing?.busy ? { ...session, busy: true } : session);
+          } else if (session.busy && !existing.busy) {
+            dedupedMap.set(session.id, { ...existing, busy: true });
+          }
+        }
+        const patrolSessionIds = collectPatrolSessionIds(deps.db().sqlite, agent.id);
+        const rawItems = [...dedupedMap.values()];
+        const items = rawItems
+          .filter((session) => {
+            const pref = prefs.get(session.id);
+            if (pref?.deletedAt) return false;
+            if (!showArchived && pref?.archivedAt) return false;
+            return true;
+          })
+          .map((session) => {
+            const pref = prefs.get(session.id);
+            const category: 'patrol' | 'manual' =
+              patrolSessionIds.has(session.id) || isPatrolSessionTitle(session.title) ? 'patrol' : 'manual';
+            return {
+              ...session,
+              category,
+              ...(pref?.customTitle ? { title: pref.customTitle } : {}),
+              ...(pref?.pinnedAt ? { pinned: true, pinnedAt: pref.pinnedAt } : { pinned: false }),
+              ...(pref?.archivedAt ? { archived: true } : { archived: false }),
+            };
+          })
+          .sort((a, b) => {
+            const aPinned = 'pinnedAt' in a && typeof a.pinnedAt === 'string' ? a.pinnedAt : '';
+            const bPinned = 'pinnedAt' in b && typeof b.pinnedAt === 'string' ? b.pinnedAt : '';
+            if (aPinned !== bPinned) return bPinned.localeCompare(aPinned);
+            const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+            return timeDiff !== 0 ? timeDiff : a.id.localeCompare(b.id);
+          });
+        const canSend = Boolean(agent.enabled) && (!['dsh', 'antigravity'].includes(agent.adapterType) || provider.canCreate);
+        const payload = { items, ...(sidebar && { groups: sidebar.groups, groupId: sidebar.groupId }),
+          canCreate: provider.canCreate && Boolean(agent.enabled),
+          canOpenDesktopTask: Boolean(agent.enabled && provider instanceof WorkBuddyDesktopChat && provider.canOpenDesktopTask),
+          preparesNewSession: Boolean(provider.prepareNewSession && agent.enabled),
+          canSend,
+          mode: provider.mode, detail: provider.detail,
+          canReadImages: canSend,
+          canQueue: agent.adapterType === 'codex' && Boolean(agent.enabled),
+          settingsScope: provider.settingsScope,
+          permissionModes: supportsPermission(agent) && canSend ? Permission.options : [],
+          autoMcp: deps.mcpAvailable?.(agent, Boolean(provider.supportsNativeMemory)) ?? false,
+          canFork: agent.adapterType === 'codex' && Boolean(agent.enabled),
+          memoryWriteTeam: deps.memoryAvailable?.(request, agent, Boolean(provider.supportsNativeMemory)) ? agent.teamId : null };
+        listCache.set(listKey, { at: Date.now(), value: payload });
+        if (listCache.size > 64) listCache.delete(listCache.keys().next().value!);
+        return payload;
+      })();
+      listInflight.set(listKey, job);
+      try {
+        return await job;
+      } finally {
+        if (listInflight.get(listKey) === job) listInflight.delete(listKey);
+      }
     } catch (error) {
       return reply.status(502).send({ error: { message: errorMessage(error) } });
     }
@@ -310,6 +343,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     else if (act === 'archive') db.prepare('UPDATE native_chat_preferences SET archived_at=?, updated_at=? WHERE agent_id=? AND session_id=?').run(now, now, agent.id, id);
     else if (act === 'unarchive') db.prepare('UPDATE native_chat_preferences SET archived_at=NULL, updated_at=? WHERE agent_id=? AND session_id=?').run(now, agent.id, id);
     else if (act === 'delete') db.prepare('UPDATE native_chat_preferences SET deleted_at=?, updated_at=? WHERE agent_id=? AND session_id=?').run(now, now, agent.id, id);
+    invalidateAgentCache(agent.id, id);
     return { ok: true, action: act };
   });
 
@@ -436,7 +470,26 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     reply.header('cache-control', 'no-store');
     try {
       const compact = request.headers['x-daex-chat-page'] === 'recent';
-      const snapshot = await provider.read(id, query.data.cursor, compact ? 8 : undefined);
+      const readKey = !query.data.cursor ? `${agent.id}|${id}|${compact ? '1' : '0'}` : '';
+      let snapshot;
+      if (readKey) {
+        const cachedRead = readCache.get(readKey);
+        if (cachedRead && Date.now() - cachedRead.at < READ_CACHE_TTL_MS && !active.has(`${agent.adapterType}:${id}`)) {
+          snapshot = cachedRead.snapshot;
+        } else {
+          let inflightRead = readInflight.get(readKey);
+          if (!inflightRead) {
+            inflightRead = provider.read(id, undefined, compact ? 8 : undefined);
+            readInflight.set(readKey, inflightRead);
+            void inflightRead.finally(() => { if (readInflight.get(readKey) === inflightRead) readInflight.delete(readKey); });
+          }
+          snapshot = await inflightRead;
+          readCache.set(readKey, { at: Date.now(), snapshot });
+          if (readCache.size > 64) readCache.delete(readCache.keys().next().value!);
+        }
+      } else {
+        snapshot = await provider.read(id, query.data.cursor, compact ? 8 : undefined);
+      }
       const busy = snapshot.busy || active.has(`${agent.adapterType}:${id}`);
       // 按实际消息和运行状态校验，避免同秒更新或客户端未刷新列表时间戳时漏消息。
       const revision = !query.data.cursor
@@ -501,6 +554,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     if (!sessionId && !provider.canCreate) throw appError('CONFLICT', '请先选择一个原会话');
     const key = `${agent.adapterType}:${fork ? agent.id + ':fork' : sessionId ?? agent.id + ':new'}`;
     if (active.has(key)) throw appError('CONFLICT', '此会话已有一条消息正在执行');
+    invalidateAgentCache(agent.id, sessionId);
     active.add(key);
     const turnCwd = requestedCwd ?? agent.cwd?.trim();
     if (turnCwd) activeTurnCwds.set(key, turnCwd);

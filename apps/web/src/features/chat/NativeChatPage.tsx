@@ -505,11 +505,19 @@ function NativeWorkspace({
       }
       if (!controller.signal.aborted) {
         const visible = layoutRef.current.panes.some(p => p.agentId === id);
-        timers.set(id, setTimeout(() => void refresh(id), visible ? 5000 : 10_000));
+        timers.set(id, setTimeout(() => void refresh(id), visible ? 8000 : 30_000));
       }
     };
+    let lastResumeAt = 0;
     const resume = () => {
-      if (!document.hidden) for (const item of agentsRef.current) void refresh(item.id);
+      if (document.hidden) return;
+      const nowMs = Date.now();
+      if (nowMs - lastResumeAt < 3000) return;
+      lastResumeAt = nowMs;
+      const visibleIds = new Set(layoutRef.current.panes.map((p) => p.agentId));
+      for (const item of agentsRef.current) {
+        if (visibleIds.has(item.id)) void refresh(item.id);
+      }
     };
     window.addEventListener('focus', resume);
     document.addEventListener('visibilitychange', resume);
