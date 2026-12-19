@@ -721,6 +721,8 @@ test('SQLite 初始化性能 PRAGMA：WAL / NORMAL / busy_timeout / MEMORY 临�
   const handle = openDatabase(tempDb(t));
   try {
     assert.equal(String(handle.sqlite.pragma('journal_mode', { simple: true })).toLowerCase(), 'wal');
+    // TAN-11229：新库必须在建表前写入 auto_vacuum=INCREMENTAL，闲时才能按需 incremental_vacuum。
+    assert.equal(handle.sqlite.pragma('auto_vacuum', { simple: true }), 2, 'auto_vacuum=INCREMENTAL');
     assert.equal(handle.sqlite.pragma('synchronous', { simple: true }), 1, 'synchronous=NORMAL');
     assert.equal(handle.sqlite.pragma('busy_timeout', { simple: true }), 5000);
     assert.equal(handle.sqlite.pragma('temp_store', { simple: true }), 2, 'temp_store=MEMORY');

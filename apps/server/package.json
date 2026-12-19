@@ -10,7 +10,7 @@
     "build": "tsc -p tsconfig.json && node scripts/copy-db-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
-    "test": "node src/app.test.ts && node src/db/db.test.ts && node src/config.test.ts && node src/sse.test.ts && node src/modules/usage/usage.test.ts && node src/modules/usage/usage-glue.test.ts && node src/modules/usage/team-budget.test.ts && node src/modules/usage/project-efficiency.test.ts && node src/modules/issues/delivery.test.ts",
+    "test": "node src/app.test.ts && node src/db/db.test.ts && node src/db/maintenance.test.ts && node src/config.test.ts && node src/sse.test.ts && node src/modules/usage/usage.test.ts && node src/modules/usage/usage-glue.test.ts && node src/modules/usage/team-budget.test.ts && node src/modules/usage/project-efficiency.test.ts && node src/modules/issues/delivery.test.ts",
     "dev:watch": "node --watch src/server.ts",
     "db:migrate": "node src/db/migrate.ts",
     "db:rollback": "node src/db/migrate.ts --rollback",

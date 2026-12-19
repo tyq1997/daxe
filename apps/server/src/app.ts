@@ -8,6 +8,11 @@ import { z } from 'zod';
 import { loadConfig, type AppConfig } from './config.ts';
 import { closeDatabase, openDatabase, resolveDbPath, type DbHandle } from './db/client.ts';
 import { migrateDatabase } from './db/migrate.ts';
+import {
+  createDatabaseMaintenanceScheduler,
+  resolveDatabaseMaintenanceSettings,
+  type DatabaseMaintenanceScheduler,
+} from './db/maintenance.ts';
 import { registerAuth } from './http/auth.ts';
 import { securityHeaders, verifyRequestOrigin } from './lib/security.ts';
 import { AppError, appError, registerErrorHandling } from './http/errors.ts';
@@ -266,6 +271,22 @@ export interface BuildAppOptions {
   };
   /** 服务启动后低优先级预热本机智能体模型目录（单测默认关闭）。 */
   nativeCatalogPrewarm?: boolean | { delayMs?: number };
+  /**
+   * TAN-11229：低频历史数据维护。默认由环境变量开启（首次延迟 60s，之后每 6 小时），
+   * 测试可缩短延迟/间隔，或 enabled=false 显式关闭。
+   */
+  dbMaintenance?: {
+    enabled?: boolean;
+    initialDelayMs?: number;
+    intervalMs?: number;
+    batchSize?: number;
+    patrolLogRetentionDays?: number;
+    patrolLogKeepPerTeam?: number;
+    outboxRetentionDays?: number;
+    convertLegacyAutoVacuum?: boolean;
+    now?: () => number;
+    yieldFn?: () => Promise<void>;
+  };
   /** AND-15/16 云端会话：测试可注入时钟、事件广播与订阅限流参数。 */
   chatCloud?: {
     now?: () => number;
@@ -3313,6 +3334,59 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     vault: () => getSecretVault(),
     service: () => openClawGateway,
   });
+  // TAN-11229：历史日志/终态队列清理只挂在监听之后的低频定时器上：
+  // onListen 里只挂 unref 定时器，不查库、不扫描历史表；真正的清理默认 60s 后
+  // 进入与其它后台写共用的单并发队列，绝不阻塞 /health 的冷启动同步链路。
+  let maintenanceScheduler: DatabaseMaintenanceScheduler | undefined;
+  const maintenanceSettings = resolveDatabaseMaintenanceSettings(env);
+  if (options.dbMaintenance?.enabled ?? maintenanceSettings.enabled) {
+    maintenanceScheduler = createDatabaseMaintenanceScheduler({
+      db: getRunHandle,
+      env,
+      ...(options.dbMaintenance?.initialDelayMs !== undefined
+        ? { initialDelayMs: options.dbMaintenance.initialDelayMs }
+        : {}),
+      ...(options.dbMaintenance?.intervalMs !== undefined
+        ? { intervalMs: options.dbMaintenance.intervalMs }
+        : {}),
+      ...(options.dbMaintenance?.batchSize !== undefined
+        ? { batchSize: options.dbMaintenance.batchSize }
+        : {}),
+      ...(options.dbMaintenance?.patrolLogRetentionDays !== undefined
+        ? { patrolLogRetentionDays: options.dbMaintenance.patrolLogRetentionDays }
+        : {}),
+      ...(options.dbMaintenance?.patrolLogKeepPerTeam !== undefined
+        ? { patrolLogKeepPerTeam: options.dbMaintenance.patrolLogKeepPerTeam }
+        : {}),
+      ...(options.dbMaintenance?.outboxRetentionDays !== undefined
+        ? { outboxRetentionDays: options.dbMaintenance.outboxRetentionDays }
+        : {}),
+      ...(options.dbMaintenance?.convertLegacyAutoVacuum !== undefined
+        ? { convertLegacyAutoVacuum: options.dbMaintenance.convertLegacyAutoVacuum }
+        : {}),
+      ...(options.dbMaintenance?.now ? { now: options.dbMaintenance.now } : {}),
+      ...(options.dbMaintenance?.yieldFn ? { yieldFn: options.dbMaintenance.yieldFn } : {}),
+      enqueue: (task) => backgroundTasks.enqueue('db:maintenance', task),
+      log: (event, detail) => {
+        if (event === 'failed') {
+          app.log.warn({ dbMaintenance: detail.error }, '数据库空闲维护失败');
+        } else if (event === 'completed') {
+          if (detail.result && detail.result.warnings.length > 0) {
+            app.log.warn({ dbMaintenance: detail.result }, '数据库空闲维护完成但有告警');
+          } else {
+            app.log.info({ dbMaintenance: detail.result }, '数据库空闲维护完成');
+          }
+        }
+      },
+    });
+    app.addHook('onListen', async () => {
+      maintenanceScheduler?.start();
+    });
+    app.addHook('onClose', async () => {
+      await maintenanceScheduler?.stop();
+      maintenanceScheduler = undefined;
+    });
+  }
   app.addHook('onClose', async () => {
     if (runHandle && runHandle !== options.runs?.db && runHandle !== options.dbHandle) {
       closeDatabase(runHandle);
