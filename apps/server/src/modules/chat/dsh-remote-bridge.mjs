@@ -618,13 +618,14 @@ export function apply(ctx) {
           reportedModelsKey = nextKey;
         }
       }
-      const maxConcurrency = Math.max(1, Math.min(16, Number(config.maxConcurrency) || 15));
-      const slots = Math.max(0, maxConcurrency - activeSessions.size);
+      const configuredMax = Number(config.maxConcurrency);
+      const hasLocalCap = Number.isFinite(configuredMax) && configuredMax >= 1;
+      const slots = hasLocalCap ? Math.max(0, Math.floor(configuredMax) - activeSessions.size) : 100;
       const poll = await post(config, 'chat/poll', {
         bridgeVersion: 2,
         busy: slots === 0,
-        maxMessages: Math.max(1, slots),
-        activeSessionIds: [...activeSessions.keys()],
+        maxMessages: Math.max(1, Math.min(100, slots)),
+        activeSessionIds: [...activeSessions.keys()].slice(0, 200),
         acceptsImages: true,
         ...pollExtras,
       });

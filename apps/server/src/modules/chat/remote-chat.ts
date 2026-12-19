@@ -266,7 +266,7 @@ export function pollRemoteChatOutboxBatch(
       ON CONFLICT(agent_id) DO UPDATE SET first_poll=CASE WHEN last_poll < ? THEN excluded.first_poll ELSE first_poll END,
       last_poll=excluded.last_poll`).run(agentId, now, now, new Date(Date.now() - 45_000).toISOString());
   }
-  const limit = Math.max(1, Math.min(16, Math.floor(options.maxMessages ?? 1)));
+  const limit = Math.max(1, Math.min(100, Math.floor(options.maxMessages ?? 1)));
   if (busy || limit <= 0) return [];
   const activeSessions = new Set(options.activeSessionIds ?? []);
   // 超时 5 分钟仍未收到心跳的 running 消息允许重新领走

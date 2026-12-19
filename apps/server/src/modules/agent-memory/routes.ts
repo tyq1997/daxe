@@ -663,8 +663,8 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       bridgeVersion: z.literal(2).optional(),
       busy: z.boolean().optional(),
       acceptsImages: z.boolean().optional(),
-      maxMessages: z.number().int().min(1).max(16).optional(),
-      activeSessionIds: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+      maxMessages: z.number().int().min(1).max(100).optional(),
+      activeSessionIds: z.array(z.string().trim().min(1).max(160)).max(200).optional(),
       models: z.array(RemoteModelItemSchema).max(120).optional(),
       currentModel: z.string().trim().min(1).max(200).optional(),
     }), request.body ?? {});
