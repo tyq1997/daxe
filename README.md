@@ -58,6 +58,30 @@
    - 内置 `daxe` MCP（支持跨智能体会话交接 `codex://` / `dsh://` / `claude://`、事项派单、轮巡控制、知识库检索与团队/共有记忆读写）。
    - 支持基于项目与模型的 **完成数、首次通过率、平均耗时、Token 与人民币成本统计** 及团队预算拦截；API 密钥使用 **AES-256-GCM** 本地加密存储（主密钥位于 `~/.daex/master.key`）。
 
+### 持续学习（规划中）
+
+如果一个智能体修好了远程任务重复领取的问题，下次另一个智能体处理断线重连时，Daxe 可以把经过验证的去重方法和测试步骤交给它。我们计划让记忆库优先复用原任务的交付总结和审核结果，保留来源，允许用户纠正或停用经验。
+
+功能将默认关闭，用户在设置中开启后默认使用**标准模式**。轻量模式只用本地规则。标准模式自动复用交付总结，只有手动确认提炼才会额外调用大模型。深度模式可单独授权空闲时合并分析新证据，仍受资源和预算限制。向外部服务发送数据需要另行授权。
+
+**以下为规划预期，非实测数据。** 各项均以关闭持续学习、完成同等质量的同类任务为对照。实际效果随模型、任务重复度与经验质量变化，可能没有节省，甚至增加消耗。
+
+| 指标 | 轻量模式 | 标准模式 | 深度模式 |
+| :--- | ---: | ---: | ---: |
+| 额外 Token 开销 | 0～2% | 1～5% | 5～15% |
+| 重复工作减少 | 5～10% | 15～30% | 20～40% |
+| 返修次数减少 | 3～8% | 10～25% | 15～35% |
+| 人工干预减少 | 5～10% | 15～30% | 20～40% |
+| 工作效率提升 | 3～8% | 10～25% | 15～35% |
+| **预期综合 Token 净节省** | **0～5%** | **5～20%** | **0～25%** |
+| 产生负收益的风险 | 低 | 较低 | 较高 |
+
+净节省按每份同等质量交付的总 Token 用量变化估算，已计入学习开销。各行不能相加。比如对照组消耗 12 万 Token，开启后含学习开销共消耗 9.9 万，估算净节省为 17.5%。这只是计算示例。
+
+计划中的「学习效果」页会分列实测用量与估算收益。样本不足时不下结论。若可比任务持续多耗 Token，效率和质量也没有明显改善，Daxe 会先缩短注入的摘要，再逐步暂停自动提炼和新增经验注入。用户可以查看原因并手动恢复。
+
+[查看官网上的持续学习计划](https://www.daxe.online/#learning)
+
 ### 架构总览
 
 ```mermaid
@@ -180,6 +204,30 @@ It brings **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, O
      - **Controllable Lightweight Deep Profile Deriver**: Runs an idle, low-priority single-concurrency queue triggered by accumulated message count, using a fast model to distill long-term facts, project conventions, and user preferences with near-0% idle CPU.
    - Exposes `daxe` MCP for cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, KB search, and team/common memory.
    - Tracks per-model **completed issues, first-pass rate, average duration, token usage, and CNY cost** with budget enforcement and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
+
+### Continuous learning (planned)
+
+When one agent fixes duplicate task pickup, the next agent working on reconnects could reuse the verified fix and its regression test. Daxe would draw on existing delivery summaries and review outcomes, with links back to the evidence. Users could correct or disable individual lessons.
+
+The feature would be off by default. **Standard** would be the initial mode after opt-in. Light would use local rules only. Standard would reuse summaries automatically and require confirmation for a separate model call. Deep could batch new evidence during idle time with separate permission and within the user's budget. Sending data to an external service would require explicit permission.
+
+**Planning estimates only. No benchmark results are available yet.** The baseline is comparable work of the same quality with learning turned off. Results may vary by model, task repetition and quality of prior lessons. Token usage could increase.
+
+| Metric | Light | Standard | Deep |
+| :--- | ---: | ---: | ---: |
+| Additional token usage | 0–2% | 1–5% | 5–15% |
+| Reduction in repeated work | 5–10% | 15–30% | 20–40% |
+| Fewer rework cycles | 3–8% | 10–25% | 15–35% |
+| Fewer manual interventions | 5–10% | 15–30% | 20–40% |
+| Productivity gain | 3–8% | 10–25% | 15–35% |
+| **Estimated net token savings** | **0–5%** | **5–20%** | **0–25%** |
+| Risk of a net loss | Low | Lower | Higher |
+
+Net savings would compare total tokens per equivalent delivery, including learning overhead. The percentages overlap and cannot be added. For example, 120,000 tokens with learning off and 99,000 with learning on would imply 17.5% net savings. These numbers are illustrative.
+
+The planned dashboard would report measured costs separately from estimated benefits. With too little evidence it would withhold a verdict. If comparable tasks repeatedly cost more without clear gains in quality or speed, Daxe would shorten context, then pause automatic analysis and eventually stop inserting new lessons. Users could inspect the reason and resume manually.
+
+[Explore the roadmap on the Daxe website](https://www.daxe.online/#learning)
 
 ### Quick Start
 

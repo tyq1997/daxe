@@ -52,6 +52,30 @@ Instead of scattering tasks across isolated terminal tabs, machines, and account
 - Built-in `daxe` MCP supports cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, knowledge base search, and team/common memory.
 - Tracks per-model **completed count, first-pass rate, average duration, token consumption, and CNY cost** with team budget guards and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
 
+## Continuous learning (planned)
+
+When one agent fixes duplicate task pickup, the next agent working on reconnects could reuse the verified fix and its regression test. Daxe would draw on existing delivery summaries and review outcomes, with links back to the evidence. Users could correct or disable individual lessons.
+
+The feature would be off by default. **Standard** would be the initial mode after opt-in. Light would use local rules only. Standard would reuse summaries automatically and require confirmation for a separate model call. Deep could batch new evidence during idle time with separate permission and within the user's budget. Sending data to an external service would require explicit permission.
+
+**Planning estimates only. No benchmark results are available yet.** The baseline is comparable work of the same quality with learning turned off. Results may vary by model, task repetition and quality of prior lessons. Token usage could increase.
+
+| Metric | Light | Standard | Deep |
+| :--- | ---: | ---: | ---: |
+| Additional token usage | 0–2% | 1–5% | 5–15% |
+| Reduction in repeated work | 5–10% | 15–30% | 20–40% |
+| Fewer rework cycles | 3–8% | 10–25% | 15–35% |
+| Fewer manual interventions | 5–10% | 15–30% | 20–40% |
+| Productivity gain | 3–8% | 10–25% | 15–35% |
+| **Estimated net token savings** | **0–5%** | **5–20%** | **0–25%** |
+| Risk of a net loss | Low | Lower | Higher |
+
+Net savings would compare total tokens per equivalent delivery, including learning overhead. The percentages overlap and cannot be added. For example, 120,000 tokens with learning off and 99,000 with learning on would imply 17.5% net savings. These numbers are illustrative.
+
+The planned dashboard would report measured costs separately from estimated benefits. With too little evidence it would withhold a verdict. If comparable tasks repeatedly cost more without clear gains in quality or speed, Daxe would shorten context, then pause automatic analysis and eventually stop inserting new lessons. Users could inspect the reason and resume manually.
+
+[Explore the roadmap on the Daxe website](https://www.daxe.online/#learning)
+
 ## Architecture
 
 ```mermaid
