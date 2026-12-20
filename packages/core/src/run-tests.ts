@@ -10,6 +10,8 @@ import './agent/openclaw-platform.test.ts';
 import './domain/issue-state.test.ts';
 import './domain/issue-template.test.ts';
 import './domain/schema.test.ts';
+import './domain/account-relay.test.ts';
 import './agent/coze.test.ts';
 import './agent/dsh-cli.test.ts';
 import './agent/runtime-access.test.ts';
+import './agent/faults.test.ts';

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -142,7 +143,12 @@ test('DSH bridge: encrypted LAN → HTTPS relay → LAN, lost reply, MCP, chat a
   network = 'lan';
   assert.equal((await forward({ ...config }, 'heartbeat', {}, wire)).status, 200);
   assert.equal(lan, 5);
-  config.mcpPort = 32000 + Math.floor(Math.random() * 20000);
+  // Ask the OS for a bindable loopback port, avoiding Windows excluded ranges.
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  config.mcpPort = probe.address().port;
+  await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
   proxy = startMcpProxy(config, (c, path, body) => forward(c, path, body, wire));
   await once(proxy, 'listening');
   const mcp = (token, method) => fetch('http://127.0.0.1:' + config.mcpPort + '/mcp', { method: 'POST',

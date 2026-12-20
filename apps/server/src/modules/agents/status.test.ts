@@ -814,3 +814,37 @@ test('原生会话回执按智能体版本隔离，未探测不报未登录，�
   handle.sqlite.prepare("UPDATE agent_connections SET probed_at = '2020-01-01'").run();
   assert.notEqual(state('mcpHealthy'), 'ok');
 });
+
+test('Grok 模型同步：ACP 实时目录优先于创建时的默认候选', async (t) => {
+  const { handle, path } = tempDb(t);
+  t.after(() => closeDatabase(handle));
+  seedAgent(handle);
+  handle.db.update(agents).set({
+    adapterType: 'acp',
+    platformId: 'grok',
+    scope: 'local',
+    health: 'connected',
+    cwd: dirname(path),
+    availableModels: JSON.stringify(['grok-4.7', 'grok-4.6']),
+  }).run();
+  const env: NodeJS.ProcessEnv = {};
+  const memory = new HonchoMemory(env);
+  const connections = new AgentMemoryConnections(() => handle, () => memory);
+  const execution = new PatrolExecution(handle, env);
+  let enumerations = 0;
+  execution.models = async (agent) => {
+    enumerations += 1;
+    assert.equal(agent.platformId, 'grok');
+    assert.equal(agent.adapterType, 'acp');
+    return { models: [{ id: 'grok-live-a', label: 'Live A', efforts: [] }], currentModel: 'grok-live-a' };
+  };
+  const capabilities = new AgentCapabilityChecks(handle, env, connections, memory, execution);
+  const registry = new AgentService(handle, { capabilities });
+  const status = new AgentStatusService(handle, { capabilities });
+  await capabilities.refresh(registry.list());
+  assert.equal(enumerations, 1);
+  const snapshot = status.get('agent-1');
+  assert.deepEqual(snapshot.models, ['grok-live-a']);
+  assert.equal(snapshot.defaultModel, 'grok-live-a');
+  assert.deepEqual(registry.get('agent-1').models, ['grok-4.7', 'grok-4.6']);
+});

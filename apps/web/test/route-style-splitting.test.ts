@@ -81,6 +81,7 @@ test('main.ts 按路由注入按需样式；会话/事项详情与样式并行�
   const main = readFileSync(mainPath, 'utf8');
   const sf = ts.createSourceFile('main.ts', main, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const routes: Array<[string, string[]]> = [
+    ['./features/accounts/AccountUsagePage.tsx', ['accounts']],
     ['./features/workbench/UnifiedWorkbench.tsx', ['workbench']],
     ['./features/automation/AutomationPanel.ts', ['patrol']],
     ['./features/kb/index.ts', ['knowledge']],

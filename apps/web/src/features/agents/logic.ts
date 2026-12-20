@@ -15,6 +15,15 @@ export function agentPlatformOptions(savedId?: AgentPlatformId | '' | null) {
   return AGENT_PLATFORMS.filter(({ id }) => id === savedId || (normalizeOpenClawPlatformId(id) ?? id) === id);
 }
 
+/** 统一的平台品牌名称：列表、添加表单与健康面板共用，避免只有自定义名称时看不出平台。 */
+export function agentPlatformLabel(
+  agent: Pick<AgentRecord, 'platformId' | 'adapterType'>,
+): string | null {
+  const id = resolvePlatformId(agent.platformId ?? null, agent.adapterType);
+  return (id ? findAgentPlatform(id)?.label : undefined) ??
+    (findAgentPlatform(agent.adapterType)?.label ?? null);
+}
+
 // These two default display names can address the same account-local Codex history.
 // Customized agents retain their own entries and IDs.
 export function usesDefaultCodexHistory(agent: AgentRecord): boolean {
@@ -509,7 +518,9 @@ export function fromAgent(agent: AgentRecord): AgentFormValues {
         ? runtime.mcpChannel
         : agent.adapterType === 'external'
           ? 'bridge'
-          : 'none',
+          : ['grok', 'trae'].includes(resolvePlatformId(agent.platformId ?? null, agent.adapterType) ?? '')
+            ? 'native'
+            : 'none',
     allowedDirs: Array.isArray(runtime.allowedDirs)
       ? runtime.allowedDirs.filter((item): item is string => typeof item === 'string').join(', ')
       : '',

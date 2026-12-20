@@ -16,7 +16,7 @@ import type {
   ProcessSpec,
 } from './types.ts';
 import { killProcessTree } from './supervisor.ts';
-import { launchPlan } from './custom-cli.ts';
+import { buildSpawnSpec, resolveBinPath } from './gemini.ts';
 import { allowAcpToolOnce } from './native-acp.ts';
 
 export interface AcpConfig {
@@ -168,12 +168,14 @@ export class AcpAdapter implements AgentAdapter {
         return ok;
       });
     }
-    const plan = launchPlan(this.config.command, this.config.detectArgs ?? ['--version']);
+    const resolved = resolveBinPath(this.config.command);
+    const plan = buildSpawnSpec(resolved, this.config.detectArgs ?? ['--version']);
     const result = spawnSync(plan.command, plan.args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       timeout: 5_000,
+      windowsVerbatimArguments: plan.command !== resolved,
     });
     this.detectResult = !result.error && result.status === 0;
     return Promise.resolve(this.detectResult);
@@ -194,14 +196,20 @@ export class AcpAdapter implements AgentAdapter {
       ...(this.config.cwd ? { cwd: this.config.cwd } : {}),
       ...(this.config.env ? { env: this.config.env } : {}),
     };
+    // Windows `.cmd/.bat` shim（如 traecli.cmd）不能直接 spawn，必须经
+    // cmd.exe /d /s /c 并原样传递参数串；与 Codex/Gemini 的启动口径一致。
+    const resolvedCommand = resolveBinPath(spec.command);
+    const launch = buildSpawnSpec(resolvedCommand, spec.args ?? []);
+    const spawnSpec: ProcessSpec = { ...spec, command: launch.command, args: launch.args };
     const child = this.spawnImpl
-      ? this.spawnImpl(spec)
-      : spawn(spec.command, spec.args ?? [], {
+      ? this.spawnImpl(spawnSpec)
+      : spawn(launch.command, launch.args, {
           cwd: spec.cwd,
           env: { ...process.env, ...spec.env },
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: process.platform !== 'win32',
           windowsHide: true,
+          windowsVerbatimArguments: launch.command !== resolvedCommand,
         });
 
     const pending = new Map<number, PendingRequest>();
@@ -335,10 +343,15 @@ export class AcpAdapter implements AgentAdapter {
           throw new Error('ACP initialize 返回了非法的 protocolVersion');
         }
         if (this.config.authentication === 'grok') {
-          const authMethods = Array.isArray(init?.['authMethods']) ? init['authMethods'] as Array<{ id?: string }> : [];
-          const ids = new Set(authMethods.map(({ id }) => id));
+          const authMethods = Array.isArray(init?.['authMethods'])
+            ? init['authMethods'] as Array<{ id?: string; methodId?: string }> : [];
+          const ids = new Set(authMethods.map(({ id, methodId }) => methodId ?? id).filter(Boolean));
           const methodId = (this.config.env?.['XAI_API_KEY'] ?? process.env['XAI_API_KEY']) && ids.has('xai.api_key')
-            ? 'xai.api_key' : ids.has('cached_token') ? 'cached_token' : null;
+            ? 'xai.api_key' : ids.has('cached_token') ? 'cached_token'
+              : (() => {
+                  const preferred = (init?.['_meta'] as { defaultAuthMethodId?: unknown } | undefined)?.defaultAuthMethodId;
+                  return typeof preferred === 'string' && preferred !== 'grok.com' && ids.has(preferred) ? preferred : null;
+                })();
           if (!methodId) throw new AcpAuthenticationError('请先完成 Grok Build 登录');
           try {
             await request('authenticate', { methodId, _meta: { headless: true } });

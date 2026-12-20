@@ -288,7 +288,7 @@ test('TAN-11172：平台矩阵、工具清单、版本与乱序证据都由接�
   };
   assert.deepEqual(
     platformBody.items.map((item) => item.platform).sort(),
-    ['antigravity', 'claude', 'codex', 'dsh', 'gemini', 'workbuddy'].sort(),
+    ['antigravity', 'claude', 'codex', 'dsh', 'gemini', 'grok', 'trae', 'workbuddy'].sort(),
   );
 
   // DSH profile 只读证据：返回来源/版本/MCP 入口，但不回传令牌。

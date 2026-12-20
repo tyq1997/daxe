@@ -1,0 +1,7 @@
+source,path,bytes,sha1_12
+fonts/InterVariable.woff2,apps/web/src/assets/linear/fonts/InterVariable.woff2,352240,f55b18fdf5a4
+fonts/InterVariable-Italic.woff2,apps/web/src/assets/linear/fonts/InterVariable-Italic.woff2,387976,a5f0513ed76c
+empty/IssuesEmptyStateIcon.svg,apps/web/src/assets/linear/empty/IssuesEmptyStateIcon.svg,1539,699b148a8ccb
+empty/EmptyInboxIcon.svg,apps/web/src/assets/linear/empty/EmptyInboxIcon.svg,760,0eb0a0356884
+icons/FilterIcon.svg,apps/web/src/assets/linear/icons/FilterIcon.svg,351,f95562f21c88
+icons/PlusSmallIcon.svg,apps/web/src/assets/linear/icons/PlusSmallIcon.svg,421,3f4358a87424

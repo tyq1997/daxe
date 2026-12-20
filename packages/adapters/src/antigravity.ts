@@ -1,7 +1,7 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
-import type { RunEventInput } from '@daex/protocol';
+import type { AgentFaultCode, RunEventInput } from '@daex/protocol';
 import {
   ANTIGRAVITY_CLI_BIN,
   agyConversationId,
@@ -221,6 +221,9 @@ export class AntigravityAdapter implements AgentAdapter {
     input.signal.addEventListener('abort', onAbort, { once: true });
     const decoder = new StringDecoder('utf8');
     let terminalStatus: string | undefined;
+    let terminalFailure:
+      | { code: string; message: string; retryable: boolean; faultCode?: AgentFaultCode; resetAt?: string }
+      | undefined;
 
     const handleEvent = (raw: AgyStreamEvent): void => {
       const event = raw as { event?: string; result?: { response?: string; status?: string } };
@@ -231,6 +234,15 @@ export class AntigravityAdapter implements AgentAdapter {
         catch { /* The terminal receipt is still validated by the caller. */ }
       }
       for (const mapped of mapAgyEvent(raw)) {
+        if (mapped.type === 'error') {
+          terminalFailure = {
+            code: mapped.payload.code,
+            message: mapped.payload.message,
+            retryable: mapped.payload.retryable ?? false,
+            ...(mapped.payload.faultCode ? { faultCode: mapped.payload.faultCode } : {}),
+            ...(mapped.payload.resetAt ? { resetAt: mapped.payload.resetAt } : {}),
+          };
+        }
         if (mapped.type === 'text') {
           const state = this.output.get(input.runId);
           if (state) state.sawText = true;
@@ -241,6 +253,7 @@ export class AntigravityAdapter implements AgentAdapter {
       if (event.event === 'result') {
         const resultObj = event.result as { response?: string; status?: string; structured_output?: unknown } | undefined;
         terminalStatus = resultObj?.status;
+        if (terminalStatus === 'SUCCESS') terminalFailure = undefined;
         const state = this.output.get(input.runId);
         const response = resultObj?.response ?? '';
         const structured = !response.trim() && resultObj?.structured_output !== undefined
@@ -294,12 +307,41 @@ export class AntigravityAdapter implements AgentAdapter {
 
         if (error) {
           const failure = classifyAgyFailure({ stderr: state.stderr, stdout: state.stdout, error });
+          terminalFailure = {
+            code: failure.code,
+            message: failure.message,
+            retryable: failure.retryable,
+            ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+            ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+          };
           input.emit({
             type: 'error',
-            payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+            payload: {
+              code: failure.code,
+              message: failure.message,
+              retryable: failure.retryable,
+              ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+              ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+            },
           });
-          input.emit({ type: 'done', payload: { status: 'failed', exitCode: null } });
-          resolve({ exitCode: null, signal: null });
+          input.emit({
+            type: 'done',
+            payload: {
+              status: 'failed',
+              exitCode: null,
+              ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+              ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+            },
+          });
+          resolve({
+            exitCode: null,
+            signal: null,
+            status: 'failed',
+            errorCode: failure.code,
+            errorMessage: failure.message,
+            ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+            ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+          });
           return;
         }
 
@@ -311,14 +353,36 @@ export class AntigravityAdapter implements AgentAdapter {
             stdout: state.stdout,
             exitCode: result.exitCode,
           });
+          terminalFailure = {
+            code: failure.code,
+            message: failure.message,
+            retryable: failure.retryable,
+            ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+            ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+          };
           input.emit({
             type: 'error',
-            payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+            payload: {
+              code: failure.code,
+              message: failure.message,
+              retryable: failure.retryable,
+              ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+              ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+            },
           });
         }
         const status = input.signal.aborted || terminalStatus === 'CANCELED' ? 'canceled'
           : result.exitCode !== 0 || terminalStatus !== 'SUCCESS' ? 'failed' : 'succeeded';
-        resolve({ ...result, status });
+        const fault = terminalFailure;
+        resolve({
+          ...result,
+          status,
+          ...(fault?.faultCode ? { faultCode: fault.faultCode } : {}),
+          ...(fault?.resetAt ? { resetAt: fault.resetAt } : {}),
+          ...(status !== 'succeeded' && fault
+            ? { errorCode: fault.code, errorMessage: fault.message }
+            : {}),
+        });
       };
 
       child.once('error', (error: Error) => finish({ exitCode: null, signal: null }, error));

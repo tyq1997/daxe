@@ -65,6 +65,8 @@ export interface McpRecoveryResult {
 export interface McpRecoveryAgent extends Pick<McpPatrolAgentRow,
   'id' | 'adapterType' | 'deviceId' | 'enabled' | 'teamId' | 'ownerUserId' | 'scope'> {
   adapterConfig?: string | null;
+  platformId?: string | null;
+  cwd?: string | null;
 }
 
 export interface McpCredentialRenewal {
@@ -88,7 +90,7 @@ export interface McpRecoveryOptions {
   log?: { warn(message: string, detail?: Record<string, unknown>): void };
   patrol: () => McpPatrolService | undefined;
   loadAgent: (agentId: string) => McpRecoveryAgent | undefined;
-  readConfig: (adapterType: string) => McpConfigEvidence;
+  readConfig: (adapterType: string, agent?: McpRecoveryAgent) => McpConfigEvidence;
   /** 复用本机受管配置写入；抛错或 ok=false 都按失败处理并回滚。 */
   repairConfig: (agent: McpRecoveryAgent, reason: McpPatrolReason) => { ok?: boolean; note?: string | null };
   credential?: McpRecoveryCredentialHooks;
@@ -351,7 +353,10 @@ export class McpRecoveryService {
       // 先读取修复前的结论，再把巡检显示切到修复中，避免把健康证据误当成修复结果。
       patrol?.markRepairing(agentId, state.message);
       if (!deviceManaged) {
-        const initial = this.options.readConfig(agent.adapterType);
+        const platform = agent.platformId === 'grok' || agent.platformId === 'trae'
+          ? agent.platformId
+          : agent.adapterType;
+        const initial = this.options.readConfig(platform, agent);
         const reason = initial.supported && !initial.disabled && initial.present && initial.matchesEndpoint
           ? null
           : initial.disabled ? 'config_disabled' : initial.present ? 'config_mismatch' : 'config_missing';
@@ -369,14 +374,14 @@ export class McpRecoveryService {
           }
         }
         if (reason) {
-          files = this.snapshotFiles(agent.adapterType);
-          backupPath = this.writeBackup(agentId, agent.adapterType, files);
+          files = this.snapshotFiles(platform, agent);
+          backupPath = this.writeBackup(agentId, platform, files);
           const repaired = this.options.repairConfig(agent, reason);
           if (repaired?.ok === false) throw new Error(repaired.note || '受管配置写入失败');
-          this.verifyConfig(agent.adapterType);
+          this.verifyConfig(platform, agent);
         }
 
-        const config = this.options.readConfig(agent.adapterType);
+        const config = this.options.readConfig(platform, agent);
         if (config.token && this.options.credential) {
           const inspected = this.options.credential.inspect(config.token);
           if (!inspected) {
@@ -549,10 +554,11 @@ export class McpRecoveryService {
     return next;
   }
 
-  private snapshotFiles(adapterType: string): FileSnapshot[] {
+  private snapshotFiles(adapterType: string, agent?: McpRecoveryAgent): FileSnapshot[] {
     const env = this.options.env ?? process.env;
     const files: FileSnapshot[] = [];
-    for (const path of managedMcpConfigPaths(adapterType, env)) {
+    const workspace = adapterType === 'trae' ? agent?.cwd?.trim() || undefined : undefined;
+    for (const path of managedMcpConfigPaths(adapterType, env, workspace)) {
       if (!existsSync(path)) {
         files.push({ path, content: null, mode: 0o600 });
         continue;
@@ -607,8 +613,8 @@ export class McpRecoveryService {
     }
   }
 
-  private verifyConfig(adapterType: string): void {
-    const config = this.options.readConfig(adapterType);
+  private verifyConfig(adapterType: string, agent?: McpRecoveryAgent): void {
+    const config = this.options.readConfig(adapterType, agent);
     if (!config.supported || !config.present || config.disabled || !config.matchesEndpoint) {
       throw new Error('受管配置写入后校验未通过');
     }

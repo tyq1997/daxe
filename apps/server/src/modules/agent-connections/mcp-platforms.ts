@@ -12,6 +12,8 @@ export const MCP_PLATFORM_IDS = [
   'claude',
   'antigravity',
   'gemini',
+  'grok',
+  'trae',
   'workbuddy',
 ] as const;
 export type McpPlatformId = (typeof MCP_PLATFORM_IDS)[number];
@@ -60,6 +62,14 @@ const PLATFORM_ALIASES: Record<string, McpPlatformId> = {
   agy: 'antigravity',
   gemini: 'gemini',
   'gemini-cli': 'gemini',
+  grok: 'grok',
+  'grok-build': 'grok',
+  'xai-grok': 'grok',
+  trae: 'trae',
+  'trae-cli': 'trae',
+  traecli: 'trae',
+  traecode: 'trae',
+  'traex': 'trae',
   workbuddy: 'workbuddy',
   'work-buddy': 'workbuddy',
 };
@@ -144,6 +154,38 @@ const PLATFORMS: Record<McpPlatformId, McpPlatformCapability> = {
     keyTools: DEFAULT_MCP_KEY_TOOLS,
     verification: 'config_only',
     unverifiedReason: '只有配置证据，尚无 Gemini 会话回报工具清单；保持尚未验证。',
+  },
+  grok: {
+    platform: 'grok',
+    label: 'Grok',
+    runtimeToolQuery: 'client_report',
+    runtimeToolQueryNote:
+      'Grok 通过 ACP session/new 的 mcpServers 或 ~/.grok/config.toml 加载 MCP；当前没有独立的运行时工具枚举命令，只能接受会话回报。',
+    onDemandInjection: true,
+    onDemandInjectionNote:
+      '新建/续接 Grok ACP 会话时通过 mcpServers 注入本轮 Daxe MCP；本机配置由受管 config.toml 与 AGENTS.md 规则补齐。',
+    safeReload: 'new_session',
+    safeReloadNote: '修改受管配置后只在新会话或下一次续接生效，不重启运行中的 Grok。',
+    toolPrefixes: ['mcp__daxe__', 'daxe_memory__', 'daxe__', 'mcp_daxe_', 'daxe_'],
+    keyTools: DEFAULT_MCP_KEY_TOOLS,
+    verification: 'client_report_required',
+    unverifiedReason: '尚未收到 Grok 会话的工具清单回报；配置存在或服务端握手成功不能证明客户端已加载工具。',
+  },
+  trae: {
+    platform: 'trae',
+    label: 'Trae',
+    runtimeToolQuery: 'client_report',
+    runtimeToolQueryNote:
+      'Trae 通过 ACP session/new/load 的 mcpServers 或项目 .trae/mcp.json 加载 MCP；当前没有独立的运行时工具枚举命令，只能接受会话回报。',
+    onDemandInjection: true,
+    onDemandInjectionNote:
+      '新建/续接 Trae ACP 会话时通过 mcpServers 注入本轮 Daxe MCP；本机项目配置由受管 .trae/mcp.json 与 AGENTS.md 规则补齐。',
+    safeReload: 'new_session',
+    safeReloadNote: '修改受管配置后只在新会话或下一次续接生效，不重启运行中的 Trae。',
+    toolPrefixes: ['mcp__daxe__', 'daxe_memory__', 'daxe__', 'mcp_daxe_', 'daxe_'],
+    keyTools: DEFAULT_MCP_KEY_TOOLS,
+    verification: 'client_report_required',
+    unverifiedReason: '尚未收到 Trae 会话的工具清单回报；配置文件存在或服务端握手成功不能证明客户端已加载工具。',
   },
   workbuddy: {
     platform: 'workbuddy',

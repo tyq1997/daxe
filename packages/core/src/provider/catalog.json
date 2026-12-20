@@ -267,7 +267,7 @@
       "name": "自定义（Custom）",
       "baseUrl": "",
       "authStyle": "bearer",
-      "docsUrl": "https://github.com/tyq1997/daxe",
+      "docsUrl": "https://gitee.com/Tanyongquan/daex/blob/dev/docs/providers.md",
       "models": [
         {
           "id": "custom-model",

@@ -1,0 +1,665 @@
+/* TAN-11217：账户用量页（四段式：KPI / 接力链 / 账号池表 / 事件时间线）。 */
+
+body.accounts-page-active .app-shell {
+  grid-template-columns: var(--shell-sidebar-width) minmax(0, 1fr);
+}
+body.accounts-page-active .detail-drawer {
+  display: none !important;
+}
+body.accounts-page-active .workspace {
+  margin-right: 0;
+}
+
+.accounts-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 16px clamp(14px, 2.4vw, 28px) 48px;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.accounts-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.accounts-head h1 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+}
+.accounts-eyebrow {
+  margin: 0 0 2px;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.accounts-sub {
+  max-width: 760px;
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.accounts-head > .lw-secondary {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.accounts-error,
+.accounts-notice {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.accounts-error {
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+  color: var(--danger);
+}
+.accounts-error button {
+  margin-left: 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.accounts-notice {
+  border: 1px solid color-mix(in srgb, var(--success) 32%, var(--border));
+  background: color-mix(in srgb, var(--success) 8%, var(--panel));
+  color: var(--success);
+}
+.acc-loading {
+  margin: 12px 0;
+  color: var(--muted);
+}
+.acc-muted {
+  color: var(--muted);
+}
+
+/* ---------- KPI ---------- */
+
+.acc-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.acc-kpi {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: var(--shadow-card);
+}
+.acc-kpi__label {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+.acc-kpi__value {
+  font-size: 25px;
+  font-weight: 680;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.acc-kpi__value small {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.acc-kpi__sub {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-kpi[data-tone='warning'] {
+  border-color: color-mix(in srgb, var(--warning) 36%, var(--border));
+}
+.acc-kpi[data-tone='warning'] .acc-kpi__value {
+  color: var(--warning);
+}
+.acc-kpi.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 58%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 28%, transparent);
+}
+.acc-kpi.is-danger .acc-kpi__value {
+  color: var(--danger);
+}
+.acc-kpi__alert {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  padding: 1px 5px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border));
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  color: var(--danger);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.acc-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--danger) 9%, var(--panel));
+  color: var(--text);
+  font-size: 12px;
+}
+.acc-alert strong {
+  color: var(--danger);
+  font-weight: 650;
+}
+
+/* ---------- Cards / sections ---------- */
+
+.acc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 15px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--panel);
+  box-shadow: var(--shadow-card);
+}
+.acc-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.acc-section-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+.acc-section-head p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.acc-empty-inline {
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ---------- Relay chain ---------- */
+
+.acc-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.acc-seg button {
+  height: 25px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.acc-seg button:hover {
+  color: var(--text);
+}
+.acc-seg button.is-active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.acc-strategy-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.acc-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.acc-chain-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.acc-chain-node.is-off {
+  background: var(--panel-2);
+  opacity: 0.72;
+}
+.acc-chain-index {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+}
+.acc-chain-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.acc-chain-main strong {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 620;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-chain-main small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-chain-move {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+}
+.acc-chain-move button {
+  height: 23px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.acc-chain-move button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.acc-chain-move button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.acc-guardrails {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.acc-guardrail-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.acc-guardrail-field > span:first-child {
+  color: var(--muted);
+  font-weight: 600;
+}
+.acc-guardrail-field input {
+  width: 76px;
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+.acc-guardrail-field input:disabled {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.acc-guardrail-field small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+.acc-code-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.acc-code-list code {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.acc-shield {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 650;
+}
+.acc-chain-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+.acc-chain-footer__note {
+  margin-right: auto;
+  color: var(--success);
+  font-size: 11.5px;
+}
+.acc-chain-footer .lw-primary {
+  height: 29px;
+  padding: 0 13px;
+  font-size: 12px;
+}
+
+/* ---------- Accounts table ---------- */
+
+.acc-toolbar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 7px 9px;
+}
+.acc-toolbar label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 550;
+}
+.acc-toolbar select {
+  height: 27px;
+  min-width: 104px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11.5px;
+}
+.acc-toolbar .lw-primary {
+  height: 27px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.acc-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.acc-table {
+  width: 100%;
+  min-width: 860px;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.acc-table th {
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.acc-table td {
+  padding: 8px 9px;
+  border-top: 1px solid var(--border);
+  vertical-align: top;
+}
+.acc-table tbody tr:first-child td {
+  border-top: 0;
+}
+.acc-table tbody tr[data-state='circuit_open'] {
+  background: color-mix(in srgb, var(--danger) 4%, var(--panel));
+}
+.acc-account-label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 620;
+}
+.acc-account-agent {
+  display: block;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.acc-paused-badge {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10px;
+}
+.acc-secret-mask {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.acc-cell-sub {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.acc-cell-alert {
+  color: var(--danger);
+  font-weight: 600;
+}
+.acc-table-empty {
+  padding: 20px 12px !important;
+  color: var(--muted);
+  text-align: center;
+}
+.acc-fault-cell {
+  max-width: 300px;
+}
+.acc-fault-code {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--warning) 32%, var(--border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warning) 7%, var(--panel));
+  color: var(--warning);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.acc-fault-text {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.acc-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* ---------- Relay events timeline ---------- */
+
+.acc-events {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.acc-event {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  padding: 8px 2px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.acc-event:first-child {
+  border-top: 0;
+}
+.acc-event time {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.acc-event__issue {
+  color: var(--focus-ring);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.acc-event__issue:hover {
+  text-decoration: underline;
+}
+.acc-event__flow {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.acc-event__flow strong {
+  font-weight: 600;
+}
+.acc-event__mode {
+  color: var(--muted);
+}
+.acc-event .acc-fault-code {
+  margin-right: 0;
+}
+.acc-result {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.acc-result[data-result='succeeded'] {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success);
+}
+.acc-result[data-result='failed'] {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+}
+.acc-result[data-result='exhausted'] {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  color: var(--danger);
+}
+.acc-event__reset {
+  flex-basis: 100%;
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 600;
+}
+.acc-event__reset.is-manual {
+  color: var(--danger);
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 1120px) {
+  .acc-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .acc-guardrails {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .acc-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .acc-guardrails {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .accounts-page {
+    padding: 12px 10px 36px;
+  }
+}

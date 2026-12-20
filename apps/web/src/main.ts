@@ -1570,6 +1570,8 @@ function route(): void {
   document.body.classList.toggle('chat-page-active', chatPage);
   const workbenchPage = location.hash.startsWith('#/workbench');
   document.body.classList.toggle('workbench-page-active', workbenchPage);
+  const accountsPage = location.hash.startsWith('#/account-usage');
+  document.body.classList.toggle('accounts-page-active', accountsPage);
   // D02：运行概览只在智能体页出现，离开页面立即卸载，避免遮挡详情抽屉与系统弹窗。
   const agentsPage = isAgentsPage();
   document.body.classList.toggle('agents-page-active', agentsPage);
@@ -1611,12 +1613,7 @@ function route(): void {
   if (chatPage) {
     mountedIssues?.unmount();
     mountedIssues = null;
-    if (mountedChat && loadedChatPage) {
-      content.removeAttribute('aria-busy');
-      renderReact(mountedChat.root, createElement(loadedChatPage));
-      // 首次样式加载失败时保留已挂载会话，后台重试下一次导航可用。
-      if (!isRouteStyleLoaded('chat')) void ensureRouteStyle('chat');
-    } else {
+    const mountChatLazily = (): void => {
       if (mountedChat) {
         mountedChat.root.unmount();
         mountedChat = null;
@@ -1638,6 +1635,20 @@ function route(): void {
         },
         ['chat'],
       );
+    };
+    if (isRouteStyleLoaded('chat') || mountedChat) {
+      if (mountedChat && loadedChatPage) {
+        content.removeAttribute('aria-busy');
+        renderReact(mountedChat.root, createElement(loadedChatPage));
+        // 首次样式加载失败时保留已挂载会话，后台重试下一次导航可用。
+        if (!isRouteStyleLoaded('chat')) void ensureRouteStyle('chat');
+      } else {
+        // 样式已加载但会话页模块尚未加载：仍走动态 import，不在 main.ts 静态引入 ChatPage。
+        mountChatLazily();
+      }
+    } else {
+      // 首次进入会话页：mountLazyRoute 会与动态 import 并行等待 chat.css，避免分屏/Worktree 控件闪烁。
+      mountChatLazily();
     }
     return;
   }
@@ -2342,6 +2353,24 @@ function route(): void {
         ['teams'],
       );
     }
+    return;
+  }
+
+  if (location.hash.startsWith('#/account-usage')) {
+    mountedIssues?.unmount();
+    mountedIssues = null;
+    content.innerHTML = '<div id="account-usage-root"></div>';
+    const host = document.querySelector<HTMLElement>('#account-usage-root');
+    mountLazyRoute(
+      attempt,
+      host,
+      '账户用量',
+      () => import('./features/accounts/AccountUsagePage.tsx'),
+      ({ AccountUsagePage }, target) => {
+        mountedWorkflowPage = mountReact(target, createElement(AccountUsagePage));
+      },
+      ['accounts'],
+    );
     return;
   }
 

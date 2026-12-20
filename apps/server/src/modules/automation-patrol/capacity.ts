@@ -362,7 +362,9 @@ export class PatrolCapacity {
   }
 
   renew(token: string, now: number) {
-    return this.db.prepare('UPDATE patrol_capacity_leases SET expires=? WHERE token=? AND expires>?')
+    // A delayed timer can miss the lease deadline while a native turn keeps
+    // running. Renew only the exact reservation acquire() still protects.
+    return this.db.prepare(`UPDATE patrol_capacity_leases SET expires=? WHERE token=? AND (expires>? OR ${activeSession})`)
       .run(now + this.policy.leaseMs, token, now).changes === 1;
   }
 

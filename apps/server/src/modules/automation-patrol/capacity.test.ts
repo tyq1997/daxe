@@ -136,10 +136,14 @@ test('跨团队与跨智能体原子占位、限额交集、调度执行分别�
   db.sqlite.prepare("INSERT INTO projects (id,name,slug,team_id) VALUES ('p1','项目','p1','a')").run();
   const liveIssue = new IssueService(db).create({ teamId: 'a', title: '在途事项', projectId: 'p1', state: 'in_progress' });
   next.release(replacement, 'local', false);
-  next.acquire({ ...base, issue: liveIssue.id }, 110);
+  const protectedToken = next.acquire({ ...base, issue: liveIssue.id }, 110);
   db.sqlite.prepare(`INSERT INTO automation_patrol_tasks (issue_id,team_id,project_id,phase,data)
     VALUES (?,'a','p1','working','{"session":{"id":"sess-live"}}')`).run(liveIssue.id);
   assert.throws(() => next.acquire({ ...base, issue: liveIssue.id }, 500), /事项已有/);
+  assert.equal(next.renew(protectedToken, 501), true, '原会话仍在工作，调度器迟到的心跳可续回保留占位');
+  assert.equal(first.renew(token, 502), false, '旧占位不能复活');
+  db.sqlite.prepare("UPDATE automation_patrol_tasks SET phase='blocked' WHERE issue_id=?").run(liveIssue.id);
+  assert.equal(next.renew(protectedToken, 602), false, '离开运行阶段后不可续回过期占位');
   console.log('[TAN-11163] 两团队峰值=2，共享账号峰值=1，过期回收=1，迟到续租被拒绝，在途原生会话租约受保护');
 });
 

@@ -161,6 +161,8 @@ export interface CodexExecOptions {
   model?: string;
   sandbox?: CodexSandbox;
   approval?: CodexApproval;
+  /** TAN-11214：原生 `codex exec resume <UUID>`；prompt 仍从 stdin 读取。 */
+  resumeSessionId?: string;
   /** `--output-schema`：最终答复的 JSON Schema 文件路径（结构化输出）。 */
   outputSchema?: string;
   /** `-o/--output-last-message`：最后一条消息落盘路径。 */
@@ -180,6 +182,7 @@ export interface CodexExecOptions {
  */
 export function buildCodexExecArgs(options: CodexExecOptions = {}): string[] {
   const args: string[] = ['exec'];
+  if (options.resumeSessionId) args.push('resume');
   if (options.json !== false) args.push('--json');
   args.push('--skip-git-repo-check');
   if (options.cwd) args.push('-C', options.cwd);
@@ -189,6 +192,7 @@ export function buildCodexExecArgs(options: CodexExecOptions = {}): string[] {
   if (options.outputSchema) args.push('--output-schema', options.outputSchema);
   if (options.lastMessageFile) args.push('-o', options.lastMessageFile);
   if (options.extraArgs?.length) args.push(...options.extraArgs);
+  if (options.resumeSessionId) args.push(options.resumeSessionId);
   args.push(CODEX_PROMPT_STDIN_ARG);
   return args;
 }
@@ -222,6 +226,14 @@ export function parseCodexExecArgs(args: readonly string[]): ParsedCodexArgs {
     if (arg === undefined) continue;
     if (arg === 'exec' || arg === '--json' || arg === '--skip-git-repo-check') continue;
     if (arg === CODEX_PROMPT_STDIN_ARG) continue;
+    if (arg === 'resume') {
+      const value = take(i);
+      if (value && !value.startsWith('-')) {
+        options.resumeSessionId = value;
+        i += 1;
+      }
+      continue;
+    }
     if (arg === '-C' || arg === '--cd') {
       const value = take(i);
       if (value) options.cwd = value;

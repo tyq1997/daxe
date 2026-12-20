@@ -10,27 +10,33 @@ import {
   MAPPABLE_EVENT_TYPES,
   SuperAgentAdapter,
   resolveGrokExecutable,
+  resolveTraeExecutable,
+  traeAcpArgs,
   type AgentAdapter,
   type OutputMapping,
 } from '@daex/adapters';
 import {
+  type AccountProvider,
   assertCwdAllowed,
   isCodexAppServerConfig,
+  isProfileSelectable,
   parseAgyArgs,
   parseCodexExecArgs,
   parseDshRunArgs,
   parseSuperAgentArgs,
   resolveAgentAccess,
   RuntimeAccessError,
+  type SessionShareMode,
 } from '@daex/core';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 import type { RunEventType } from '@daex/protocol';
 import type { DbHandle } from '../../db/client.ts';
-import { agents } from '../../db/schema.ts';
+import { agentAccountProfiles, agents } from '../../db/schema.ts';
 import { safeCommandSpec } from '../../lib/security.ts';
 import { parseJson } from '../agents/view.ts';
 import { dshProbeEnv, dshRuntimeEnv, resolveLocalDsh } from '../agents/dsh-runtime.ts';
+import { initProfileDirectory } from '../agents/profile-directory.ts';
 import { RunServiceError } from './schemas.ts';
 import { nativeChatProvider } from '../chat/native-sessions.ts';
 import { WorkBuddyDesktopChat } from '../chat/workbuddy-desktop.ts';
@@ -51,11 +57,215 @@ function configuredOption(args: string[], name: string): string | undefined {
   return undefined;
 }
 
+export interface AgentExecutorOptions {
+  workbuddyGateway?: WorkBuddyGatewayExecutorConfig;
+  env?: NodeJS.ProcessEnv;
+  /** Profile 根目录；缺省与 app.ts 一致（数据库同级 account-profiles/ 或 DAEX_ACCOUNT_PROFILES_DIR）。 */
+  profilesRoot?: string;
+  now?: () => Date;
+}
+
+interface ResolvedRunProfile {
+  id: string;
+  key: string;
+  provider: 'codex' | 'antigravity';
+  profileDir: string;
+  env: Record<string, string>;
+}
+
+const profileSwitchWaitMs = 10_000;
+
+export function accountProfilesRoot(handle: DbHandle, env?: NodeJS.ProcessEnv): string {
+  const configured =
+    env?.['DAEX_ACCOUNT_PROFILES_DIR']?.trim() ||
+    process.env['DAEX_ACCOUNT_PROFILES_DIR']?.trim();
+  if (configured) return resolve(configured);
+  return resolve(dirname(handle.path), 'account-profiles');
+}
+
+/**
+ * TAN-11214：把本次 Run 选中的 AccountProfile 解析为独立目录与进程环境。
+ *
+ * 只注入路径类变量，不读取/写入任何凭据；登录态完全由官方 CLI 自己在 profileDir 内维护。
+ * - Codex：CODEX_HOME=<profileDir>
+ * - Antigravity：HOME/USERPROFILE=<profileDir>，GEMINI_HOME/ANTIGRAVITY_CONFIG_DIR=<profileDir>/.gemini
+ */
+function resolveRunProfile(
+  handle: DbHandle,
+  agent: { id: string; teamId: string | null; adapterType: string },
+  profileId: string | undefined,
+  profilesRoot: string,
+  now: Date,
+): ResolvedRunProfile | undefined {
+  if (!profileId) return undefined;
+  const row = handle.db
+    .select()
+    .from(agentAccountProfiles)
+    .where(eq(agentAccountProfiles.id, profileId))
+    .get();
+  if (!row) {
+    throw new RunServiceError('VALIDATION_ERROR', `账号 Profile 不存在：${profileId}`);
+  }
+  if (row.agentId !== agent.id) {
+    throw new RunServiceError('VALIDATION_ERROR', '账号 Profile 不属于当前智能体');
+  }
+  if (agent.teamId && row.teamId !== agent.teamId) {
+    const member = handle.sqlite
+      .prepare('SELECT 1 FROM agent_team_memberships WHERE agent_id = ? AND team_id = ?')
+      .get(agent.id, row.teamId);
+    if (!member) {
+      throw new RunServiceError('VALIDATION_ERROR', '账号 Profile 与当前智能体不属于同一团队');
+    }
+  }
+  if (
+    (row.provider !== 'codex' && row.provider !== 'antigravity') ||
+    row.provider !== agent.adapterType
+  ) {
+    throw new RunServiceError(
+      'VALIDATION_ERROR',
+      `账号 Profile provider（${row.provider}）与当前执行器（${agent.adapterType}）不匹配`,
+    );
+  }
+  if (
+    !isProfileSelectable(
+      {
+        enabled: Boolean(row.enabled),
+        state: row.state as 'healthy' | 'cooling' | 'circuit_open',
+        cooldownUntil: row.cooldownUntil,
+      },
+      now,
+    )
+  ) {
+    throw new RunServiceError('VALIDATION_ERROR', `账号 Profile 当前不可选：${row.label}`);
+  }
+
+  let init: ReturnType<typeof initProfileDirectory>;
+  try {
+    init = initProfileDirectory({
+      profilesRoot,
+      provider: row.provider as AccountProvider,
+      profileDir: row.profileDir,
+      sessionShareMode: row.sessionShareMode as SessionShareMode,
+    });
+  } catch (error) {
+    throw new RunServiceError(
+      'VALIDATION_ERROR',
+      `账号 Profile 目录不可用：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const profileEnv: Record<string, string> = { ...init.env };
+  if (init.launchHome) {
+    // 官方 agy 用 homedir() 定位 ~/.gemini；同时设置 HOME/USERPROFILE，兼容 POSIX 与 Windows。
+    profileEnv['HOME'] = init.launchHome;
+    profileEnv['USERPROFILE'] = init.launchHome;
+  }
+  return {
+    id: row.id,
+    key: `profile:${row.id}:${init.profileDir}`,
+    provider: row.provider,
+    profileDir: init.profileDir,
+    env: profileEnv,
+  };
+}
+
+async function waitForSettled(settled: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout(false), timeoutMs);
+    timer.unref?.();
+  });
+  const result = await Promise.race([
+    settled.then(
+      () => true as const,
+      () => true as const,
+    ),
+    timeout,
+  ]);
+  if (timer) clearTimeout(timer);
+  return result;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function waitForProcessGone(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (processAlive(pid) && Date.now() < deadline) {
+    await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 50));
+  }
+  return !processAlive(pid);
+}
+
+interface InflightProfileRun {
+  agentId: string;
+  profileKey: string;
+  adapter: AgentAdapter;
+  runId: string;
+  settled: Promise<unknown>;
+}
+
 /** 从 agent registry 的 adapterType/command 构造真实适配器；至少接 Claude/Codex。 */
 export function createAgentExecutor(
   handle: DbHandle,
-  options: { workbuddyGateway?: WorkBuddyGatewayExecutorConfig; env?: NodeJS.ProcessEnv } = {},
+  options: AgentExecutorOptions = {},
 ): RunExecutor {
+  const profilesRoot = options.profilesRoot ?? accountProfilesRoot(handle, options.env);
+  const inflight = new Map<string, InflightProfileRun>();
+  const startChains = new Map<string, Promise<unknown>>();
+
+  /** 同一 agent 的“停旧进程 + 拉起新进程”串行化，避免并发切号互相踩踏。 */
+  function serializeStart<T>(agentId: string, task: () => Promise<T>): Promise<T> {
+    const previous = startChains.get(agentId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(task);
+    startChains.set(
+      agentId,
+      next.catch(() => undefined),
+    );
+    return next;
+  }
+
+  async function stopOtherProfileRuns(agentId: string, profileKey: string): Promise<void> {
+    const stale = [...inflight.values()].filter(
+      (entry) => entry.agentId === agentId && entry.profileKey !== profileKey,
+    );
+    for (const entry of stale) {
+      const pid = (
+        entry.adapter as {
+          pid?: (runId: string) => number | undefined;
+        }
+      ).pid?.(entry.runId);
+      try {
+        await entry.adapter.cancel(entry.runId);
+      } catch {
+        /* 进程可能已经退出；仍要等待其 close 事件确认无残留。 */
+      }
+      const settled = await waitForSettled(entry.settled, profileSwitchWaitMs);
+      if (!settled) {
+        throw new RunServiceError(
+          'VALIDATION_ERROR',
+          '切换账号前旧进程树尚未退出，已中止本次执行以避免沿用旧凭据',
+        );
+      }
+      // Codex App Server 的 cancel 先发 turn/interrupt、1.5s 后才 killProcessTree；
+      // 结果 Promise 会先 resolve，因此这里按 pid 再确认整棵旧进程确实退出。
+      if (typeof pid === 'number' && pid > 0) {
+        const gone = await waitForProcessGone(pid, profileSwitchWaitMs);
+        if (!gone) {
+          throw new RunServiceError(
+            'VALIDATION_ERROR',
+            '切换账号前旧进程树尚未退出，已中止本次执行以避免沿用旧凭据',
+          );
+        }
+      }
+    }
+  }
+
   return async (input): Promise<RunExecutorResult> => {
     const row = handle.db.select().from(agents).where(eq(agents.id, input.agentId)).get() as
       | {
@@ -159,6 +369,11 @@ export function createAgentExecutor(
       'antigravity',
       'superagent',
     ].includes(row.adapterType);
+    if (row.platformId === 'trae' && (row.health === 'missing' || row.health === 'unauthenticated')) {
+      throw new RunServiceError('VALIDATION_ERROR', row.health === 'missing'
+        ? '未找到 Trae CLI（traecli），请安装 TRAE CLI 2.0 后重试'
+        : 'Trae CLI 已安装但未登录，请先运行 traecli login 完成登录');
+    }
     if (
       !row.enabled ||
       (row.scope !== 'local' && !isSuperAgent) ||
@@ -176,12 +391,22 @@ export function createAgentExecutor(
     for (const name of Object.keys({ ...process.env, ...env })) {
       if (/^(DAEX_HONCHO_|DAEX_AUTH_SECRET|AUTH_TOKEN$)/i.test(name)) env[name] = '';
     }
+    // TAN-11214：仅当本次 Run 显式选中 AccountProfile 时注入隔离环境；Profile 变量覆盖注册表 env。
+    const selectedProfile = resolveRunProfile(
+      handle,
+      { id: row.id, teamId: row.teamId, adapterType: row.adapterType },
+      input.accountProfileId,
+      profilesRoot,
+      options.now?.() ?? new Date(),
+    );
+    const executionEnv = selectedProfile ? { ...env, ...selectedProfile.env } : env;
+    const profileKey = selectedProfile?.key ?? 'default';
     // 真实执行路径统一走安全命令校验：拒绝 shell 元字符/控制字符，且显式 shell:false。
     const command: string | undefined =
       isSuperAgent || (appServerMode && !row.command)
         ? undefined
         : safeCommandSpec(row.command!, []).command;
-    const common = { cwd: spawnCwd, env };
+    const common = { cwd: spawnCwd, env: executionEnv };
     const model = (input.delegated ? input.model?.trim() : undefined) || row.modelRef?.trim() || undefined;
     const modelOptions = model ? { model } : {};
     const args = parseJson<string[]>(row.args, []);
@@ -239,6 +464,14 @@ export function createAgentExecutor(
           cwd: codexCwd,
           sandbox: parsed.options.sandbox ?? defaultPermission,
           approval: parsed.options.approval ?? 'never',
+          // TAN-11214：跨进程续接走原生 `codex exec resume <UUID>`。
+          ...(input.sessionMode === 'resume' && input.upstreamSessionId
+            ? { sessionId: input.upstreamSessionId }
+            : {}),
+          // TAN-11216：把原生线程/会话 ID 作为运行事件回传，供同工具换号后 resume。
+          onSessionId: (sessionId: string) => {
+            if (sessionId.trim()) input.emit('new_session', { sessionId: sessionId.trim() });
+          },
           ...(parsed.options.outputSchema ? { outputSchema: parsed.options.outputSchema } : {}),
           ...(parsed.options.lastMessageFile
             ? { lastMessageFile: parsed.options.lastMessageFile }
@@ -297,6 +530,9 @@ export function createAgentExecutor(
           binary: command!,
           ...(input.sessionMode === 'resume' && input.upstreamSessionId
             ? { conversationId: input.upstreamSessionId } : {}),
+          onConversationId: (conversationId: string) => {
+            if (conversationId.trim()) input.emit('new_session', { sessionId: conversationId.trim() });
+          },
           ...(parsed.options.mode ? { mode: parsed.options.mode } : {}),
           ...(parsed.options.effort ? { effort: parsed.options.effort } : {}),
           ...(parsed.options.sandbox ? { sandbox: true } : {}),
@@ -322,13 +558,16 @@ export function createAgentExecutor(
         adapter = SuperAgentAdapter.fromArgs(args);
         break;
       }
-      case 'acp':
+      case 'acp': {
+        const trae = row.platformId === 'trae';
         adapter = new AcpAdapter({
           ...common,
           id: row.id,
           name: row.name,
-          command: row.platformId === 'grok' ? resolveGrokExecutable(command) ?? command! : command!,
-          args,
+          command: trae
+            ? resolveTraeExecutable(command, { ...process.env, ...env }) ?? command!
+            : row.platformId === 'grok' ? resolveGrokExecutable(command) ?? command! : command!,
+          args: trae ? traeAcpArgs(args, defaultPermission) : args,
           autoApprove: parseJson<Record<string, unknown>>(row.adapterConfig, {})['autoApprove'] !== false,
           ...(row.platformId === 'grok' ? { authentication: 'grok' as const } : {}),
           detectArgs: parseJson<string[]>(row.detectArgs, ['--version']),
@@ -338,6 +577,7 @@ export function createAgentExecutor(
             : {}),
         });
         break;
+      }
       default: {
         // TAN-11067：已安装 CLI 入口透传 output/mapping/timeout 等既有 CustomCliAdapter 能力。
         const customConfig = parseJson<Record<string, unknown>>(row.adapterConfig, {});
@@ -389,22 +629,55 @@ export function createAgentExecutor(
     };
     // TAN-11064：resume 只允许走 adapter.resume；缺失会话 ID 或适配器不支持时明确失败，
     // 不退化成 adapter.start() 新会话，避免把丢失会话伪装成历史回放。
-    const result = await (input.sessionMode === 'resume'
-      ? (() => {
-          if (!input.upstreamSessionId) {
-            throw new RunServiceError(
-              'VALIDATION_ERROR',
-              '续接模式缺少上游会话 ID，请重新绑定原会话',
-            );
-          }
-          if (!adapter.capabilities().resumable) {
-            throw new RunServiceError('VALIDATION_ERROR', `Agent ${row.id} 的适配器不支持会话续接`);
-          }
-          return adapter.resume(input.runId, 0, runInput);
-        })()
-      : adapter.start(runInput));
-    const { exitCode, status, errorCode, errorMessage } = result;
-    return { exitCode, status, errorCode, errorMessage };
+    // TAN-11214：同一 agent 切到不同 AccountProfile 前，先 killProcessTree 旧进程并等其退出。
+    const started = await serializeStart(row.id, async () => {
+      await stopOtherProfileRuns(row.id, profileKey);
+      const pending =
+        input.sessionMode === 'resume'
+          ? (() => {
+              if (!input.upstreamSessionId) {
+                throw new RunServiceError(
+                  'VALIDATION_ERROR',
+                  '续接模式缺少上游会话 ID，请重新绑定原会话',
+                );
+              }
+              if (!adapter.capabilities().resumable) {
+                throw new RunServiceError(
+                  'VALIDATION_ERROR',
+                  `Agent ${row.id} 的适配器不支持会话续接`,
+                );
+              }
+              return adapter.resume(input.runId, 0, runInput);
+            })()
+          : adapter.start(runInput);
+      const entry: InflightProfileRun = {
+        agentId: row.id,
+        profileKey,
+        adapter,
+        runId: input.runId,
+        settled: pending.then(
+          () => undefined,
+          () => undefined,
+        ),
+      };
+      inflight.set(input.runId, entry);
+      return { pending, entry };
+    });
+    let result: Awaited<typeof started.pending>;
+    try {
+      result = await started.pending;
+    } finally {
+      if (inflight.get(input.runId) === started.entry) inflight.delete(input.runId);
+    }
+    const { exitCode, status, errorCode, errorMessage, faultCode, resetAt } = result;
+    return {
+      exitCode,
+      status,
+      errorCode,
+      errorMessage,
+      ...(faultCode ? { faultCode } : {}),
+      ...(resetAt ? { resetAt } : {}),
+    };
   };
 }
 

@@ -1,4 +1,5 @@
 /* TAN-11227：issue-detail 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
+@import './relay-trajectory.css';
 
 .detail-drawer {
   display: flex;

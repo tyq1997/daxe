@@ -140,3 +140,63 @@ test('MCP 配置：serverUrl + headers，不含明文令牌，工具白名单收
   assert.equal(server['type'], undefined);
   assert.doesNotMatch(JSON.stringify(config), /daxe_agent_[A-Za-z0-9]/);
 });
+
+test('TAN-11214：Antigravity 额度/限流重置时间与 401/403 熔断精准分类', () => {
+  const now = new Date('2026-12-20T00:00:00.000Z');
+  const quota = classifyAgyFailure({
+    stderr:
+      'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h24m51s. ' +
+      '{"reason":"QUOTA_EXHAUSTED","quotaResetTimeStamp":"2026-12-20T08:00:00Z"}',
+    now,
+  });
+  assert.equal(quota.code, 'QUOTA');
+  assert.equal(quota.faultCode, 'quota-exhausted');
+  assert.equal(quota.resetAt, '2026-12-20T08:00:00.000Z');
+
+  const rate = classifyAgyFailure({ stderr: 'HTTP 429 Too Many Requests\nRetry-After: 90', now });
+  assert.equal(rate.code, 'QUOTA');
+  assert.equal(rate.faultCode, 'rate-limited');
+  assert.equal(rate.resetAt, '2026-12-20T00:01:30.000Z');
+
+  const expired = classifyAgyFailure({
+    stderr: 'HTTP 401 Unauthorized: login expired. Please sign in again.',
+    now,
+  });
+  assert.equal(expired.code, 'AUTH');
+  assert.equal(expired.faultCode, 'credentials-missing');
+  assert.equal(expired.retryable, false);
+  assert.equal(expired.resetAt, undefined);
+
+  const forbidden = classifyAgyFailure({
+    stderr:
+      'HTTP 403 Forbidden: account disabled due to Terms of Service violation; rate limit exceeded',
+    now,
+  });
+  assert.equal(forbidden.code, 'PERMISSION');
+  assert.equal(forbidden.faultCode, 'permission-denied');
+  assert.equal(forbidden.retryable, false);
+  assert.equal(forbidden.resetAt, undefined);
+
+  // 泛化的沙箱 permission denied 不升级成账号风控。
+  const sandbox = classifyAgyFailure({ stderr: 'sandbox: permission denied', now });
+  assert.equal(sandbox.code, 'SANDBOX');
+  assert.equal(sandbox.faultCode, undefined);
+
+  const mapped = mapAgyEvent(
+    {
+      event: 'result',
+      result: {
+        status: 'ERROR',
+        error: 'HTTP 403 Forbidden: risk verification required',
+      },
+    } as never,
+    now,
+  );
+  const errorEvent = mapped.find((event) => event.type === 'error');
+  const payload = errorEvent?.payload as
+    | { code?: string; faultCode?: string; resetAt?: string; retryable?: boolean }
+    | undefined;
+  assert.equal(payload?.code, 'PERMISSION');
+  assert.equal(payload?.faultCode, 'permission-denied');
+  assert.equal(payload?.retryable, false);
+});

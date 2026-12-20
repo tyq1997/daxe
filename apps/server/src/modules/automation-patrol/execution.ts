@@ -13,6 +13,11 @@ import { PatrolBlock } from './repository.ts';
 import type { ExecutionActivityEvent } from './activity.ts';
 import type { SessionProbeState } from './handoff.ts';
 import { decideWorkBuddyRoute } from './line-health.ts';
+import {
+  AccountProfileRuntimeError,
+  defaultAccountProfilesRoot,
+  resolveAccountProfileRuntime,
+} from './account-relay-runtime.ts';
 import type { FailureCode, Issue, Runner, Session } from './contracts.ts';
 
 type Agent = AgentRecord & { name: string };
@@ -84,14 +89,16 @@ function pickModel(settings: NativeChatSettings, turn: Turn) {
 export class PatrolExecution {
   private readonly db: DbHandle;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly now: () => Date;
   private readonly catalogs = new Map<string, { configuration: string; until: number; request: Promise<NativeChatSettings> }>();
-  constructor(db: DbHandle, env: NodeJS.ProcessEnv) {
+  constructor(db: DbHandle, env: NodeJS.ProcessEnv, options: { now?: () => Date } = {}) {
     this.db = db;
     this.env = env;
+    this.now = options.now ?? (() => new Date());
   }
 
   agent(id: string): Agent | undefined {
-    return this.db.sqlite.prepare(`SELECT id, name, adapter_type AS adapterType, adapter_config AS adapterConfig,
+    return this.db.sqlite.prepare(`SELECT id, name, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig,
       command, args, cwd, device_id AS deviceId, team_id AS teamId, scope, health, env, enabled, model_ref AS modelRef
       FROM agents WHERE id=? AND coalesce(seed_source, '')!='seed'`).get(id) as Agent | undefined;
   }
@@ -149,10 +156,34 @@ export class PatrolExecution {
     };
   }
 
-  private provider(agent: Agent, directory: string) {
+  private profileOptions(agent: Agent, accountProfileId?: string) {
+    if (!accountProfileId) return {};
+    try {
+      const resolved = resolveAccountProfileRuntime(
+        this.db,
+        accountProfileId,
+        { agentId: agent.id, adapterType: agent.adapterType },
+        defaultAccountProfilesRoot(this.db, this.env),
+        this.now(),
+      );
+      return { profile: { env: resolved.env, home: resolved.launchHome } };
+    } catch (error) {
+      if (error instanceof AccountProfileRuntimeError) {
+        throw new PatrolBlock(error.message, '检查账号 Profile 的状态、归属与隔离目录后恢复轮巡。');
+      }
+      throw error;
+    }
+  }
+
+  private provider(agent: Agent, directory: string, accountProfileId?: string) {
     const access = resolveAgentAccess(agent.adapterType, parseJson(agent.adapterConfig, {}));
     assertCwdAllowed(directory, access.allowedDirs ?? []);
-    return nativeChatProvider(this.db, { ...agent, cwd: directory }, this.env);
+    return nativeChatProvider(
+      this.db,
+      { ...agent, cwd: directory },
+      this.env,
+      { cwd: directory, ...this.profileOptions(agent, accountProfileId) },
+    );
   }
 
   private markLocalWorkBuddyConnected(agentId: string) {
@@ -181,24 +212,44 @@ export class PatrolExecution {
     return provider.list(true);
   }
 
-  async sessionBusy(agent: Agent, sessionId: string): Promise<boolean | undefined> {
-    const provider = nativeChatProvider(this.db, agent, this.env);
+  async sessionBusy(agent: Agent, sessionId: string, accountProfileId?: string): Promise<boolean | undefined> {
+    const provider = nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
     return provider ? (await provider.read(sessionId)).busy : undefined;
   }
 
   /** 读取忙碌状态和最后一条消息时间，用来识别“只有心跳、没有新消息”的假活跃。 */
-  async sessionActivity(agent: Agent, sessionId: string): Promise<SessionProbeState | undefined> {
-    const provider = nativeChatProvider(this.db, agent, this.env);
+  async sessionActivity(agent: Agent, sessionId: string, accountProfileId?: string): Promise<SessionProbeState | undefined> {
+    const provider = nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
     if (!provider) return undefined;
     const snapshot = await provider.read(sessionId);
     const replies = snapshot.messages.filter(({ role, content }) => role === 'assistant' && content.trim());
     const lastMessage = replies.at(-1);
+    let lastMessageAt = lastMessage?.createdAt;
+    let lastMessageKey = lastMessage
+      ? `${replies.length}:${createHash('sha256').update(lastMessage.content).digest('hex')}`
+      : undefined;
+    // 远端桥接（external）在 Daxe 重启后会丢失内存中的 waitForRemoteChatOutbox 监听，
+    // 但远端桥接仍在持续续租 remote_chat_outbox.updated_at；将其作为进展时间戳暴露给巡检，
+    // 避免重启后 30 分钟误判「疑似执行卡死 / 无法确认原会话已停止」。
+    if (agent.adapterType === 'external' && snapshot.busy) {
+      try {
+        const runningOutbox = this.db.sqlite.prepare(
+          `SELECT id, updated_at AS updatedAt, progress_seq AS progressSeq FROM remote_chat_outbox
+           WHERE agent_id = ? AND session_id = ? AND status = 'running'
+           ORDER BY updated_at DESC LIMIT 1`,
+        ).get(agent.id, sessionId) as { id: string; updatedAt: string; progressSeq?: number } | undefined;
+        if (runningOutbox?.updatedAt && (!lastMessageAt || runningOutbox.updatedAt > lastMessageAt)) {
+          lastMessageAt = runningOutbox.updatedAt;
+          lastMessageKey = `remote-outbox:${runningOutbox.id}:${runningOutbox.progressSeq ?? 0}:${runningOutbox.updatedAt}`;
+        }
+      } catch { /* table may not exist yet in minimal test DBs */ }
+    }
     return {
       busy: snapshot.busy,
       messages: snapshot.messages.length,
-      ...(lastMessage ? {
-        lastMessageAt: lastMessage.createdAt,
-        lastMessageKey: `${replies.length}:${createHash('sha256').update(lastMessage.content).digest('hex')}`,
+      ...(lastMessageAt ? {
+        lastMessageAt,
+        ...(lastMessageKey ? { lastMessageKey } : {}),
       } : {}),
     };
   }
@@ -216,7 +267,9 @@ export class PatrolExecution {
       assertCwdAllowed(turn.directory, access.allowedDirs ?? []);
       return this.workbuddy(agent, turn);
     }
-    const provider = agent.adapterType === 'workbuddy' ? nativeChatProvider(this.db, agent, this.env) : this.provider(agent, turn.directory);
+    const provider = agent.adapterType === 'workbuddy'
+      ? nativeChatProvider(this.db, agent, this.env)
+      : this.provider(agent, turn.directory, turn.runner.accountProfileId);
     if (!provider) throw new PatrolBlock('这个智能体未接入可执行的会话接口', '检查本机 CLI、网关授权以及智能体连接状态。');
     if (turn.session) {
       const snapshot = await provider.read(turn.session.id);
@@ -304,6 +357,7 @@ export class PatrolExecution {
       permission: runner.permission, imagePaths: turn.imagePaths, signal: turn.signal,
       timeoutMs: patrolTurnLimit(),
       waitForReply: true,
+      auto: true,
       ...(turn.remoteGit ? { remoteGit: turn.remoteGit } : {}),
       onSession: (info) => {
         if (session && session.id !== info.id) throw new Error('智能体返回了不同的会话 ID');

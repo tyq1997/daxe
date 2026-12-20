@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { loadConfig, type AppConfig } from './config.ts';
 import { closeDatabase, openDatabase, resolveDbPath, type DbHandle } from './db/client.ts';
@@ -28,6 +28,8 @@ import { demoStatus, resetDemo, seedDemo } from './scripts/demo.ts';
 import { SseHub } from './lib/sse.ts';
 import { registerProviderRoutes } from './modules/providers/routes.ts';
 import { registerAgentRoutes } from './modules/agents/routes.ts';
+import { collectLanOrigins } from './modules/agents/remote-endpoints.ts';
+import { registerAccountRelayRoutes } from './modules/agents/account-relay-routes.ts';
 import { registerMemoryRelayRoutes, syncLocalMemoryRelaysOnce } from './modules/agent-memory/relay-routes.ts';
 import { registerAgentStatusRoutes } from './modules/agents/heartbeat.ts';
 import { registerCommentRoutes } from './modules/comments/routes.ts';
@@ -172,6 +174,7 @@ import {
 } from './modules/issues/smart-preview.ts';
 import { registerPatrolRoutes } from './modules/automation-patrol/routes.ts';
 import { PatrolService } from './modules/automation-patrol/service.ts';
+import { AccountRelayRuntime } from './modules/automation-patrol/account-relay-runtime.ts';
 import { startCloudBridge } from './modules/chat/cloud-bridge.ts';
 import {
   DesktopCloudManager,
@@ -1339,10 +1342,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return [...new Set(groups.flat().map(note => note.replace(/<\/?project-memory>/gi, '').slice(0, 900)))];
   };
   const nativeMemoryLeases = new Map<string, McpIdentity>();
+  /** Trae 的受管项目配置随会话工作区走；没有显式 cwd 时与 TraeChat 使用同一默认工作区。 */
+  const traeWorkspace = (cwd?: string | null): string =>
+    cwd?.trim() || join(dirname(getRunHandle().path), 'trae-chat');
+  const mcpPlatformKey = (agent: { adapterType: string; platformId?: string | null }): string =>
+    agent.platformId === 'grok' || agent.platformId === 'trae' ? agent.platformId : agent.adapterType;
   const automaticNativeMcp = (agent: {
     adapterType: string; adapterConfig: string | Record<string, unknown>; deviceId: string | null;
+    platformId?: string | null;
   }) => {
-    if (env['DAEX_ENABLE_LOCAL_MCP'] !== '1' || agent.deviceId || !['codex', 'dsh', 'antigravity'].includes(agent.adapterType)) return false;
+    if (env['DAEX_ENABLE_LOCAL_MCP'] !== '1' || agent.deviceId ||
+        !(['codex', 'dsh', 'antigravity'].includes(agent.adapterType) ||
+          agent.platformId === 'grok' || agent.platformId === 'trae')) return false;
     try {
       const config = typeof agent.adapterConfig === 'string' ? JSON.parse(agent.adapterConfig || '{}') : agent.adapterConfig;
       const runtime = config.runtime as { mcpChannel?: string } | undefined;
@@ -1350,7 +1361,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     } catch { return false; }
   };
   const ensureLocalAgentMcp = (
-    agent: { id: string; adapterType: string; deviceId: string | null; enabled: boolean; teamId?: string | null },
+    agent: {
+      id: string; adapterType: string; deviceId: string | null; enabled: boolean;
+      teamId?: string | null; platformId?: string | null; cwd?: string | null;
+    },
     userId: string,
     repair = false,
     throwOnError = false,
@@ -1360,7 +1374,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       env['NODE_ENV'] === 'test' ||
       agent.deviceId ||
       !agent.enabled ||
-      !['antigravity', 'codex', 'dsh', 'claude', 'gemini'].includes(agent.adapterType)
+      !(['antigravity', 'codex', 'dsh', 'claude', 'gemini'].includes(agent.adapterType) ||
+        agent.platformId === 'grok' || agent.platformId === 'trae')
     ) {
       return;
     }
@@ -1558,6 +1573,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           'dsh',
         );
         if (!repair) installClientMcpRouting('dsh', dshHome, true);
+      } else if (agent.platformId === 'grok') {
+        const grokHome = env['GROK_HOME'] || join(homedir(), '.grok');
+        upsertManagedBlock(
+          join(grokHome, 'config.toml'),
+          '# BEGIN Daxe MCP (managed)',
+          '# END Daxe MCP (managed)',
+          (token) => `[mcp_servers.daxe]\nurl = "${endpoint}"\nheaders = { Authorization = "Bearer ${token}" }`,
+          'grok',
+        );
+        if (!repair) installClientMcpRouting('grok', grokHome, true);
+      } else if (agent.platformId === 'trae') {
+        const workspace = traeWorkspace(agent.cwd);
+        // TAN-11242：Trae CLI 2.0 与 IDE 都会读取项目根 `.trae/mcp.json`。
+        // 只合并 daxe 这一项，保留同文件其它 MCP 服务、字段与用户令牌。
+        upsertJsonMcp([join(workspace, '.trae', 'mcp.json')], 'url', {}, 'trae');
+        // 修复/对账都要补齐 MCP 优先路由规则；受管标记块不会覆盖用户规则。
+        installClientMcpRouting('trae', workspace, true);
       }
       return changed ? '已更新本机 MCP 地址，请在客户端重载工具。' : '已复查本机配置，工具是否生效以客户端回报为准。';
     } catch (error) {
@@ -1702,8 +1734,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       maxConcurrency: options.mcpPatrol?.maxConcurrency,
       retryBaseMs: options.mcpPatrol?.retryBaseMs,
       expectedEndpoint: mcpLocalEndpoint,
-      readConfig: (adapterType) =>
-        readManagedMcpConfig(adapterType, { env, expectedEndpoint: mcpLocalEndpoint() }),
+      readConfig: (adapterType, agent) =>
+        readManagedMcpConfig(adapterType, {
+          env,
+          expectedEndpoint: mcpLocalEndpoint(),
+          workspace: adapterType === 'trae' ? traeWorkspace(agent?.cwd) : undefined,
+        }),
       resolveCredential: patrolCredential,
       probe: options.mcpPatrol?.probe,
       renewCredential: ({ agent, token, expiresAt }) => {
@@ -1741,31 +1777,43 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const getMcpRecovery = (): McpRecoveryService => {
     if (mcpRecovery) return mcpRecovery;
     mcpRecovery = new McpRecoveryService({
+      env,
       patrol: () => (mcpPatrolEnabled() ? getMcpPatrol() : undefined),
       loadAgent: (agentId) => {
         try {
-          return getRunHandle().sqlite.prepare(
-            `SELECT id, adapter_type AS adapterType, device_id AS deviceId, enabled,
-                    team_id AS teamId, owner_user_id AS ownerUserId, scope, adapter_config AS adapterConfig
+          const row = getRunHandle().sqlite.prepare(
+            `SELECT id, platform_id AS platformId, adapter_type AS adapterType, device_id AS deviceId, enabled,
+                    team_id AS teamId, owner_user_id AS ownerUserId, scope, cwd,
+                    adapter_config AS adapterConfig
                FROM agents WHERE id = ?`,
           ).get(agentId) as McpRecoveryAgent | undefined;
+          if (!row) return undefined;
+          return row.platformId === 'trae' && row.adapterType === 'acp' && !row.cwd?.trim()
+            ? { ...row, cwd: traeWorkspace() }
+            : row;
         } catch {
           return undefined;
         }
       },
-      readConfig: (adapterType) =>
-        readManagedMcpConfig(adapterType, { env, expectedEndpoint: mcpLocalEndpoint() }),
+      readConfig: (adapterType, agent) =>
+        readManagedMcpConfig(adapterType, {
+          env,
+          expectedEndpoint: mcpLocalEndpoint(),
+          workspace: adapterType === 'trae' ? traeWorkspace(agent?.cwd) : undefined,
+        }),
       repairConfig: (agent, reason) => {
         if (agent.deviceId || agent.scope !== 'local') {
           return { ok: false, note: '远程设备的配置不能在本地改写' };
         }
         const note = ensureLocalAgentMcp(
           {
-            id: agent.id,
-            adapterType: agent.adapterType,
-            deviceId: agent.deviceId,
-            enabled: true,
-            teamId: agent.teamId,
+              id: agent.id,
+              adapterType: agent.adapterType,
+              platformId: agent.platformId,
+              deviceId: agent.deviceId,
+              enabled: true,
+              teamId: agent.teamId,
+              cwd: agent.cwd,
           },
           agent.ownerUserId || 'local-user',
           true,
@@ -1831,12 +1879,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       lastMcpAuditAt = now;
       try {
         const rows = getRunHandle().sqlite.prepare(
-          `SELECT id, adapter_type AS adapterType, device_id AS deviceId, enabled, team_id AS teamId, owner_user_id AS ownerUserId
-           FROM agents WHERE enabled = 1 AND device_id IS NULL AND adapter_type IN ('antigravity', 'codex', 'dsh', 'claude', 'gemini')`,
-        ).all() as Array<{ id: string; adapterType: string; deviceId: string | null; enabled: number; teamId: string | null; ownerUserId: string | null }>;
+          `SELECT id, adapter_type AS adapterType, platform_id AS platformId, cwd,
+                  device_id AS deviceId, enabled, team_id AS teamId, owner_user_id AS ownerUserId
+           FROM agents WHERE enabled = 1 AND device_id IS NULL
+             AND (adapter_type IN ('antigravity', 'codex', 'dsh', 'claude', 'gemini')
+               OR (adapter_type = 'acp' AND platform_id IN ('grok', 'trae')))`,
+        ).all() as Array<{
+          id: string; adapterType: string; platformId: string | null; cwd: string | null;
+          deviceId: string | null; enabled: number; teamId: string | null; ownerUserId: string | null;
+        }>;
         for (const row of rows) {
           ensureLocalAgentMcp(
-            { id: row.id, adapterType: row.adapterType, deviceId: row.deviceId, enabled: Boolean(row.enabled), teamId: row.teamId },
+            {
+              id: row.id, adapterType: row.adapterType, platformId: row.platformId, cwd: row.cwd,
+              deviceId: row.deviceId, enabled: Boolean(row.enabled), teamId: row.teamId,
+            },
             row.ownerUserId || 'local-user',
           );
         }
@@ -1900,7 +1957,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const managedCodexAgent = (): AgentRecord | undefined => {
     if (!managedCodexToken) return;
     const rows = getRunHandle().sqlite.prepare(
-      `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
+      `SELECT id, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
               device_id AS deviceId, team_id AS teamId, env, enabled, model_ref AS modelRef
        FROM agents WHERE adapter_type = 'codex' AND enabled = 1 AND device_id IS NULL
        AND (cwd IS NULL OR trim(cwd) = '')`,
@@ -2671,7 +2728,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           id: agent.id,
           name: agent.name,
           teamName: teamName || null,
-          client: mcpPlatformForAgent(agent.adapterType),
+          client: mcpPlatformForAgent(mcpPlatformKey(agent)),
           health: publicMcpHealth(snapshot),
           recovery: mcpPatrolEnabled()
             ? getMcpRecovery().state(agent.id)
@@ -2748,7 +2805,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         reason: 'remote_evidence_requires_device_channel',
       });
     }
-    const agentPlatform = canonicalMcpPlatform(agent.adapterType);
+    const agentPlatform = canonicalMcpPlatform(mcpPlatformKey(agent));
     const reportedPlatform = body.platform ? canonicalMcpPlatform(body.platform) : agentPlatform;
     if (body.platform && (!reportedPlatform || reportedPlatform !== agentPlatform)) {
       throw appError('VALIDATION_ERROR', '回报的平台与智能体类型不一致', {
@@ -2949,6 +3006,47 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     db: () => getDemoHandle(),
     origin: () => String(env['DAEX_MCP_PUBLIC_ORIGIN'] ?? 'http://127.0.0.1:5181'),
   });
+
+  // TAN-11213：账号 Profile / 接力策略。目录根默认与数据库同级的 account-profiles/；
+  // 可用 DAEX_ACCOUNT_PROFILES_DIR 覆盖，但任何 profileDir 都必须严格落在该根目录内。
+  const accountRelayProfilesRoot = (): string => {
+    const configured = env['DAEX_ACCOUNT_PROFILES_DIR']?.trim();
+    if (configured) return resolve(configured);
+    const dbPath = env['DAEX_DB_PATH']?.trim() || resolveDbPath(env);
+    return resolve(dirname(dbPath), 'account-profiles');
+  };
+  const authorizeAccountRelayTeam = (
+    request: FastifyRequest,
+    teamId: string,
+    permission: 'team.read' | 'settings.update',
+  ): void => {
+    const actor = actorIdFromRequest(request, () => authService());
+    if (!actor) {
+      // 本地单租户模式：无 JWT 时沿用本地 token / 桌面运行态口径；带团队头的云端请求必须已登录。
+      const token = request.headers['x-daex-token'];
+      const localAllowed =
+        env['ELECTRON_RUN_AS_NODE'] === '1' ||
+        !config.authEnabled ||
+        (typeof token === 'string' && token === config.authToken);
+      if (!localAllowed) throw appError('UNAUTHORIZED', '请先登录 Daxe');
+      return;
+    }
+    try {
+      new TeamsService(getDemoHandle()).requirePermission(teamId, actor, permission);
+    } catch (error) {
+      if (error instanceof TeamError) {
+        throw appError(error.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', error.message);
+      }
+      throw error;
+    }
+  };
+  registerAccountRelayRoutes(app, {
+    db: getIssueHandle,
+    profilesRoot: accountRelayProfilesRoot,
+    authorizeTeam: authorizeAccountRelayTeam,
+    visibleTeamIds,
+  });
+
   function authorizeAgentTeam(request: unknown, teamId: string, permission: 'team.read' | 'settings.update' | 'issue.write' | 'run.execute'): string {
       const header = (request as { headers?: Record<string, unknown> }).headers?.authorization;
       const match = /^Bearer\s+(.+)$/i.exec(String(Array.isArray(header) ? header[0] : (header ?? '')).trim());
@@ -3253,9 +3351,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   });
   // TAN-11004：run 与派单共用同一套团队状态规则，避免目标状态口径不一致。
   const teamStateRules = () => createTeamStateRules(getRunHandle());
+  // TAN-11216：手动 Run 与自动轮巡共享同一个账号接力运行时（同一 AccountRelayScheduler），
+  // 这样同厂商订阅串行锁、粘性与冷却唤醒才能跨两种执行入口生效。
+  let accountRelayRuntime: AccountRelayRuntime | undefined;
+  const getAccountRelayRuntime = (): AccountRelayRuntime =>
+    (accountRelayRuntime ??= new AccountRelayRuntime(getRunHandle(), {
+      profilesRoot: accountRelayProfilesRoot(),
+      env,
+    }));
   let runService: RunService | undefined;
   const getRunService = () => runService ??= new RunService(getRunHandle(), {
     executorEnv: env,
+    profilesRoot: accountRelayProfilesRoot(),
+    accountRelay: getAccountRelayRuntime(),
     ...(options.runs?.executor ? { executor: options.runs.executor } : {}),
     ...(options.runs?.defaultTimeoutMs ? { defaultTimeoutMs: options.runs.defaultTimeoutMs } : {}),
     // TAN-11067 返修：授权 Worker run 取消时按 runId 下发停止指令（懒解析，避开构造顺序环）。
@@ -3459,6 +3567,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   let patrol: PatrolService | undefined;
   const getPatrol = () => patrol ??= new PatrolService({
     db: getRunHandle(), env, issues: () => getIssueServices().service,
+    accountRelay: getAccountRelayRuntime(),
     eligible: (issue) => getDispatcherService().eligibleForSchedule(issue),
     authorizeOwner: (teamId, actorId) => new TeamsService(getDemoHandle()).requirePermission(teamId, actorId, 'settings.update'),
     workspace: readDefaultWorkspace,
@@ -3912,6 +4021,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerAgentMemoryRoutes(app, {
     scanRelays,
     relayCloud: isRelayDesktop && cloudSession && centralAuthBaseUrl?.startsWith('https://') ? centralAuthBaseUrl : null,
+    remoteLanOrigins: () => {
+      const address = app.server.address();
+      const port = typeof address === 'object' && address ? address.port : config.port;
+      return collectLanOrigins(port);
+    },
     delegation: getMcpDelegation,
     onMcpConnect: seedMcpDelegationMemory,
     discoverLocalSources: options.localMemorySources,

@@ -1,0 +1,4 @@
+/* TAN-11217 路由按需样式入口：由 apps/web/scripts/build.mjs 编译到 dist/styles/。 */
+@import './partials/accounts.css';
+@import './partials/account-pool.css';
+@import './partials/relay-trajectory.css';

@@ -71,14 +71,16 @@ test('TAN-11199：阻塞卡片首屏展示分类、白话原因、证据与一�
     await act(async () => root.render(createElement(PatrolBlockers, {
       tasks: tasks.map(task => ({ ...task, automaticRecovery: true })), submit: async () => undefined, onAction, loadLog,
     })));
-    assert.equal(container.querySelector('.patrol__blockers'), null, '自动恢复时不弹出归因面板');
+    // Never pass a React DOM node into a strict equality diff. Its attached
+    // Fiber tree can exhaust the test worker while formatting a failure.
+    assert.equal(container.querySelectorAll('.patrol__blocker').length, 2, '自动恢复中的事项仍允许人工介入');
     await act(async () => root.render(createElement(PatrolBlockers, {
       tasks: [...tasks, { ...tasks[0]!, issueId: 'auto', automaticRecovery: true }],
       submit: async () => undefined, onAction, loadLog,
     })));
 
     const cards = [...container.querySelectorAll<HTMLElement>('.patrol__blocker')];
-    assert.equal(cards.length, 2);
+    assert.equal(cards.length, 3, '手动与自动恢复中的阻塞都要显示');
     const quota = cards[0]!;
     assert.match(quota.textContent ?? '', /额度不足 \/ 限流/);
     assert.match(quota.textContent ?? '', /原因总结/);

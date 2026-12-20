@@ -24,6 +24,7 @@ export type RoutePage =
   | 'teams'
   | 'agents'
   | 'automation'
+  | 'account-usage'
   | 'kb'
   | 'runs'
   | 'approvals'
@@ -136,6 +137,7 @@ function matchPage(path: string): RoutePage {
   if (path.startsWith('/search')) return 'search';
   if (path.startsWith('/agents')) return 'agents';
   if (path.startsWith('/automation')) return 'automation';
+  if (path === '/account-usage') return 'account-usage';
   if (path.startsWith('/kb')) return 'kb';
   if (path.startsWith('/runs')) return 'runs';
   if (path.startsWith('/approvals')) return 'approvals';
@@ -299,6 +301,7 @@ const PAGE_LABEL: Partial<Record<RoutePage, string>> = {
   teams: '团队',
   agents: '智能体',
   automation: '自动化',
+  'account-usage': '账户用量',
   kb: '记忆库',
   runs: '任务运行',
   approvals: '审批',

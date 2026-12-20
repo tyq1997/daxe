@@ -38,6 +38,20 @@ export function registerAuth(app: FastifyInstance, config: AppConfig): void {
     ) {
       return;
     }
+    // TAN-11213：账号 Profile / 接力策略的写接口也接受用户 JWT（路由内按团队角色鉴权）；
+    // 无 Bearer 的本地写入仍必须带 x-daex-token。
+    if (
+      (request.url === '/api/account-profiles' ||
+        request.url.startsWith('/api/account-profiles/') ||
+        request.url.startsWith('/api/account-profiles?') ||
+        request.url === '/api/relay-policies' ||
+        request.url.startsWith('/api/relay-policies/') ||
+        request.url.startsWith('/api/relay-policies?')) &&
+      typeof request.headers.authorization === 'string' &&
+      /^Bearer\s+\S+$/i.test(request.headers.authorization)
+    ) {
+      return;
+    }
     // AND-15：云端会话只接受用户 JWT（手机无本地单租户绕过），路由内校验团队与设备。
     if (request.url.startsWith('/api/chat/cloud/')) return;
     // 新用户可用 JWT 注册远程 Worker。注册入口会验证 JWT 和允许的接入方式。

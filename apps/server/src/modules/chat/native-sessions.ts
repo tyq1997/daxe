@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
-  CodexChat, DshAdapter, DshChatHistory, createDshChatSession, dshChatSettings, dshModelCatalog, sendDshChatTurn, mergeDshEnv, resolveExecutable,
+  CodexChat, DshAdapter, DshChatHistory, createDshChatSession, dshChatSettings, dshModelCatalog, sendDshChatTurn, mergeDshEnv, resolveExecutable, resolveGrokExecutable,
+  resolveTraeExecutable,
   WorkBuddyGatewayError, WorkBuddyHttpAdapter,
   type NativeChatMessage, type NativeChatSettings, type NativeChatSnapshot, type NativeChatSummary, type NativeChatTurn,
 } from '@daex/adapters';
-import { parseAgyArgs, resolveAgentAccess } from '@daex/core';
+import { findAgentPlatform, parseAgyArgs, resolveAgentAccess } from '@daex/core';
 import { isAuthorizedChatCwd } from './worktree-routes.ts';
 import { parseCodexExecArgs } from '@daex/core/codex-cli';
 import type { DbHandle } from '../../db/client.ts';
@@ -19,12 +20,16 @@ import { parseJson } from '../agents/view.ts';
 import { dshProbeEnv, dshRuntimeEnv, resolveLocalDsh, unwrapDshLauncher } from '../agents/dsh-runtime.ts';
 import { buildDshMcpPatch, parseDshRunArgs } from '@daex/core/dsh-cli';
 import { AntigravityChat } from './antigravity-chat.ts';
+import { GrokChat } from './grok-chat.ts';
 import { DshDesktopBridge } from './dsh-desktop-bridge.ts';
 import { RemoteWorkerChat } from './remote-chat.ts';
+import { TraeChat } from './trae-chat.ts';
 
 export interface AgentRecord {
   id: string;
   adapterType: string;
+  /** TAN-11241：平台选择器 ID（Trae 与 Grok 都是 adapterType=acp，需要靠它区分）。 */
+  platformId?: string | null;
   adapterConfig: string;
   args: string;
   command: string | null;
@@ -413,7 +418,16 @@ export function nativeChatProvider(
   db: DbHandle,
   agent: AgentRecord,
   env: NodeJS.ProcessEnv,
-  { forceDshProbe = false, cwd: cwdOverride }: { forceDshProbe?: boolean; cwd?: string } = {},
+  {
+    forceDshProbe = false,
+    cwd: cwdOverride,
+    profile,
+  }: {
+    forceDshProbe?: boolean;
+    cwd?: string;
+    /** TAN-11216：本次回合选中的账号 Profile 注入的隔离目录环境（不含凭据）。 */
+    profile?: { env?: Record<string, string>; home?: string | null };
+  } = {},
 ): ChatProvider | null {
   const allowedDirs = resolveAgentAccess(agent.adapterType, parseJson(agent.adapterConfig, {})).allowedDirs ?? [];
   const acceptCwd = (cwd: string) => isAuthorizedChatCwd(cwd, agent, db.path);
@@ -431,10 +445,46 @@ export function nativeChatProvider(
   if (agent.adapterType === 'external') {
     return new RemoteWorkerChat(db, agent);
   }
-  if (!['codex', 'dsh', 'antigravity'].includes(agent.adapterType)) return null;
-  if (agent.deviceId || (agent.adapterType !== 'codex' && agent.scope === 'remote')) return null;
+  const isGrok = agent.platformId === 'grok' ||
+    (!agent.platformId && agent.adapterType === 'acp' &&
+      /^grok(?:\.exe)?$/i.test(basename(agent.command?.trim() || '')));
+  const isTrae = agent.platformId === 'trae' ||
+    (!agent.platformId && agent.adapterType === 'acp' &&
+      /^(?:traecli|traex)(?:\.(?:cmd|exe|bat))?$/i.test(basename(agent.command?.trim() || '')));
+  if (!isGrok && !isTrae && !['codex', 'dsh', 'antigravity'].includes(agent.adapterType)) return null;
+  if (agent.deviceId ||
+      (agent.adapterType !== 'codex' && !isGrok && !isTrae && agent.scope === 'remote')) return null;
+  if ((isGrok || isTrae) && agent.scope === 'remote') return null;
+  if (isTrae) {
+    const cwd = cwdOverride?.trim() || agent.cwd?.trim() || join(dirname(db.path), 'trae-chat');
+    if (!cwdOverride && !agent.cwd) mkdirSync(cwd, { recursive: true });
+    const configured = agent.command?.trim() || 'traecli';
+    const traeEnv = safeEnv({ ...env, ...parseJson<Record<string, string>>(agent.env, {}) });
+    const binary = resolveTraeExecutable(configured, traeEnv) ?? configured;
+    const args = safeCommandSpec(configured, parseJson<string[]>(agent.args, [])).args;
+    return new TraeChat(db, agent.id, cwd, acceptCwd, { command: binary, args, env: traeEnv },
+      Boolean(agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated' && existsSync(binary)));
+  }
   const cwd = cwdOverride?.trim() || agent.cwd?.trim() || join(dirname(db.path), 'agent-chat');
   if (!cwdOverride && !agent.cwd) mkdirSync(cwd, { recursive: true });
+  if (isGrok) {
+    const overrides = parseJson<Record<string, string>>(agent.env, {});
+    const mergedEnv = safeEnv({ ...env, ...overrides });
+    const configured = agent.command?.trim() || 'grok';
+    const binary = resolveGrokExecutable(configured, mergedEnv) ?? configured;
+    const args = parseJson<string[]>(agent.args, []);
+    const defaults = findAgentPlatform('grok');
+    const canCreate = Boolean(
+      agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated' &&
+      existsSync(binary),
+    );
+    return new GrokChat(db, agent.id, cwd, acceptCwd, {
+      command: binary,
+      args: args.length > 0 ? args : defaults?.args ?? ['--no-auto-update', 'agent', 'stdio'],
+      env: mergedEnv,
+      ...(agent.modelRef ? { model: agent.modelRef } : {}),
+    }, canCreate);
+  }
   if (agent.adapterType === 'dsh') return new DshChat(agent, cwd, acceptCwd, mergeDshEnv(env), forceDshProbe);
   if (agent.adapterType === 'antigravity') {
     const configured = agent.command?.trim() || 'agy';
@@ -442,16 +492,28 @@ export function nativeChatProvider(
     const { options } = parseAgyArgs(safeCommandSpec(configured, parseJson<string[]>(agent.args, [])).args);
     return new AntigravityChat(db, agent.id, cwd, acceptCwd, {
       binary: binary ?? configured, cwd,
-      env: safeEnv({ ...env, ...parseJson<Record<string, string>>(agent.env, {}) }),
+      env: safeEnv({
+        ...env,
+        ...parseJson<Record<string, string>>(agent.env, {}),
+        ...(profile?.env ?? {}),
+      }),
       model: agent.modelRef || options.model,
       mode: options.mode, effort: options.effort, sandbox: options.sandbox, skipPermissions: options.skipPermissions,
-    }, Boolean(binary && existsSync(binary) && agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated'));
+    }, Boolean(binary && existsSync(binary) && agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated'),
+    profile?.home ?? undefined);
   }
   const { options } = parseCodexExecArgs(parseJson<string[]>(agent.args, []));
   const native = new CodexChat({
     readerScope: JSON.stringify([db.path, agent.id]),
     binary: safeCommandSpec(agent.command || 'codex').command,
-    cwd, env: safeEnv({ ...process.env, ...parseJson<Record<string, string>>(agent.env, {}) }), acceptCwd,
+    cwd,
+    env: safeEnv({
+      ...process.env,
+      ...env,
+      ...parseJson<Record<string, string>>(agent.env, {}),
+      ...(profile?.env ?? {}),
+    }),
+    acceptCwd,
     sandbox: options.sandbox ?? 'danger-full-access', approval: options.approval, model: agent.modelRef ?? undefined,
   });
   return {

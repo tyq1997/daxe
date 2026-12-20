@@ -1,7 +1,9 @@
-import { chatBridgeReady } from '../chat/remote-chat.ts';
+import { chatBridgeReady, readRemoteBridgeState } from '../chat/remote-chat.ts';
+import { remotePlatformFromConfig, type RemoteBridgePlatform } from '../chat/remote-bridges.ts';
+import { readRemoteLoad } from '../chat/remote-load.ts';
 import { officialWorkBuddyCli } from '../chat/workbuddy-cli-login.ts';
 import { accessSync, constants, statSync } from 'node:fs';
-import { resolveExecutable, resolveGrokExecutable } from '@daex/adapters';
+import { resolveExecutable, resolveGrokExecutable, resolveTraeExecutable } from '@daex/adapters';
 import { findAgentPlatform } from '@daex/core';
 import { and, desc, eq, inArray, isNull, or, ne } from 'drizzle-orm';
 import type { DbHandle } from '../../db/client.ts';
@@ -74,6 +76,8 @@ export interface AgentHealthFacts {
   authenticated: boolean | 'unknown';
   authDetail?: string | null;
   authCheckedAt?: string | null;
+  /** TAN-11232：远端 WorkBuddy 未登录时的专属修复按钮文案。 */
+  authFixLabel?: string | null;
   sessionReady: boolean | 'warn' | 'unknown';
   sessionLatencyMs?: number | null;
   sessionDetail?: string | null;
@@ -161,7 +165,7 @@ export function deriveAgentHealthMatrix(
             summary: '未登录或凭据无效',
             detail: facts.authDetail ?? '请完成账号登录或配置有效 API Key',
             lastCheckedAt: facts.authCheckedAt ?? null,
-            fixAction: { label: '去登录', action: 'login' },
+          fixAction: { label: facts.authFixLabel?.trim() || '去登录', action: 'login' },
           }
         : {
             key: 'authenticated',
@@ -456,6 +460,7 @@ export interface AgentStatusSnapshot {
   status: AgentStatus;
   enabled: boolean;
   chatBridgeReady?: boolean;
+  remoteLoad?: ReturnType<typeof readRemoteLoad>;
   /** 桌面库上报的可选模型与默认模型（设备 Agent）。 */
   models?: string[];
   defaultModel?: string | null;
@@ -492,6 +497,8 @@ export interface AgentStatusRow {
   updatedAt?: string | null;
   localCliAvailable?: boolean;
   adapterType?: string;
+  adapterConfig?: string | null;
+  platformConfig?: string | null;
   teamId?: string | null;
   localAgentId?: string | null;
   enabled: boolean | number;
@@ -509,6 +516,14 @@ export function isLocalWorkBuddyCli(
   row: Pick<AgentStatusRow, 'adapterType' | 'scope' | 'deviceId' | 'command'>,
 ): boolean {
   return row.adapterType === 'workbuddy' && row.scope === 'local' && !row.deviceId;
+}
+
+/** TAN-11232/11237/11244：远端桥接平台通过 adapterConfig.remotePlatform 显式标记。 */
+function remotePlatformOfRow(
+  row: Pick<AgentStatusRow, 'adapterType' | 'adapterConfig' | 'platformConfig'>,
+): RemoteBridgePlatform | null {
+  if (row.adapterType !== 'external') return null;
+  return remotePlatformFromConfig(row.adapterConfig ?? null, row.platformConfig ?? null);
 }
 
 export interface RunLite {
@@ -645,7 +660,8 @@ export class AgentStatusService {
     const catalog = this.options.capabilities?.catalog(agent.id, agent.version);
     if (agent.enabled && agent.scope === 'local' && !agent.deviceId && catalog?.models.length &&
         !['missing', 'unauthenticated'].includes(agent.health)) {
-      if (!snapshot.models?.length) snapshot.models = [...catalog.models];
+      // 实时 ACP/CLI 模型目录优先于创建时的默认候选；探测失败时 catalog 为空，保留已存候选。
+      snapshot.models = [...catalog.models];
       if (!snapshot.defaultModel && catalog.defaultModel && snapshot.models.includes(catalog.defaultModel)) {
         snapshot.defaultModel = catalog.defaultModel;
       }
@@ -653,6 +669,7 @@ export class AgentStatusService {
     // 设备绑定 Agent 的桥接状态来自桌面快照；本机 external 才用服务端真实轮询记录。
     if (snapshot.adapterType === 'external' && !snapshot.deviceId) {
       snapshot.chatBridgeReady = chatBridgeReady(this.handle, snapshot.agentId);
+      snapshot.remoteLoad = readRemoteLoad(this.handle, snapshot.agentId, this.now().getTime());
     }
     if (!snapshot.currentIssueId) return snapshot;
     const row = this.handle.sqlite
@@ -671,6 +688,8 @@ export class AgentStatusService {
         id: agents.id,
         name: agents.name,
         adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+        platformConfig: agents.platformConfig,
         platformId: agents.platformId,
         command: agents.command,
         deviceId: agents.deviceId,
@@ -742,6 +761,7 @@ export class AgentStatusService {
     }
     const localGrok = row.platformId === 'grok' && row.scope === 'local';
     if (localGrok && row.health !== 'connected') return row;
+    const localTrae = row.platformId === 'trae' && row.scope === 'local';
     const localWorkBuddy = isLocalWorkBuddyCli(row);
     if (localWorkBuddy && !row.command?.trim()) {
       if (
@@ -760,15 +780,20 @@ export class AgentStatusService {
     }
     if (localWorkBuddy && (!row.enabled || row.health !== 'connected')) return row;
     const localAgy = row.adapterType === 'antigravity' && row.scope === 'local';
-    if (row.adapterType !== 'codex' && !localWorkBuddy && !localAgy && !localGrok) return row;
+    if (row.adapterType !== 'codex' && !localWorkBuddy && !localAgy && !localGrok && !localTrae) return row;
     if (localAgy && (row.health !== 'connected' || !row.command?.trim())) {
+      return { ...row, localCliAvailable: false };
+    }
+    if (localTrae && (row.health !== 'connected' || !row.command?.trim())) {
       return { ...row, localCliAvailable: false };
     }
     let localCliAvailable = false;
     try {
-      const path = localGrok
-        ? resolveGrokExecutable(row.command?.trim() || undefined)
-        : resolveExecutable(row.command?.trim() || 'codex');
+      const path = localTrae
+        ? resolveTraeExecutable(row.command?.trim() || 'traecli')
+        : localGrok
+          ? resolveGrokExecutable(row.command?.trim() || undefined)
+          : resolveExecutable(row.command?.trim() || 'codex');
       if (path && statSync(path).isFile()) {
         accessSync(path, constants.X_OK);
         localCliAvailable = true;
@@ -883,9 +908,62 @@ export class AgentStatusService {
     // 会话回执独立于 CLI 探测。未探测或可选服务未配置均不能推断用户已退出。
     const authRejected = row.health === 'unauthenticated' &&
       !(recentReply && Date.parse(evidence.replyAt ?? '') > Date.parse(row.updatedAt ?? ''));
-    const authenticated: boolean | 'unknown' = authRejected ? false
+    let authenticated: boolean | 'unknown' = authRejected ? false
       : recentReply || snapshot.chatBridgeReady || (row.health === 'connected' && row.adapterType !== 'external')
         ? true : 'unknown';
+    let authDetail: string | null = row.healthDetail;
+    let authFixLabel: string | undefined;
+    let remoteAuthCheckedAt: string | null = null;
+    const remotePlatform = remotePlatformOfRow(row);
+    if (remotePlatform && remotePlatform !== 'dsh') {
+      const remoteAuth = readRemoteBridgeState(this.handle, row.id, remotePlatform);
+      if (remoteAuth.authState === 'signed-in') {
+        authenticated = true;
+        authDetail = remotePlatform === 'workbuddy'
+          ? '远端 WorkBuddy 已登录（signed-in）'
+          : remotePlatform === 'codex'
+            ? '远端 Codex 已登录（signed-in）'
+            : remotePlatform === 'antigravity'
+              ? '远端 Antigravity 已登录，已复用远端桌面端 agy 登录态（signed-in）'
+              : '远端 Trae 已登录（signed-in）';
+        remoteAuthCheckedAt = remoteAuth.updatedAt;
+      } else if (remoteAuth.authState === 'signed-out' || remoteAuth.authState === 'missing') {
+        authenticated = false;
+        if (remotePlatform === 'workbuddy') {
+          authDetail = remoteAuth.authState === 'missing'
+            ? '未检测到远端 WorkBuddy CLI，点击远程扫码登录'
+            : '远端 WorkBuddy 未登录，点击远程扫码登录';
+          authFixLabel = '远程扫码登录';
+        } else if (remotePlatform === 'codex') {
+          authDetail = remoteAuth.authState === 'missing'
+            ? '未检测到远端 Codex CLI，请在远端安装后点击远程设备码登录'
+            : '远端 Codex 未登录，点击远程设备码登录并输入设备码';
+          authFixLabel = '远程设备码登录';
+        } else if (remotePlatform === 'antigravity') {
+          authDetail = remoteAuth.authState === 'missing'
+            ? '未检测到远端 Antigravity CLI（agy），请在远端安装后执行 agy login'
+            : '远端 Antigravity 未登录，请在远端终端执行 agy login 完成 Google 授权';
+          authFixLabel = '查看 agy 登录指引';
+        } else {
+          authDetail = remoteAuth.authState === 'missing'
+            ? '未检测到远端 Trae CLI（traecli），请在远端安装 TRAE CLI 2.0 并执行 traecli login'
+            : '远端 Trae 未登录，请在远端终端执行 traecli login 完成登录';
+          authFixLabel = '查看 Trae 登录引导';
+        }
+        remoteAuthCheckedAt = remoteAuth.updatedAt;
+      } else if (remoteAuth.authState === 'installing') {
+        authenticated = 'unknown';
+        authDetail = '远端 WorkBuddy CLI 正在自动安装，完成后会自动检测登录态';
+        remoteAuthCheckedAt = remoteAuth.updatedAt;
+      } else {
+        authenticated = 'unknown';
+        const platformLabel = remotePlatform === 'workbuddy' ? 'WorkBuddy'
+          : remotePlatform === 'codex' ? 'Codex'
+            : remotePlatform === 'antigravity' ? 'Antigravity' : 'Trae';
+        authDetail = `等待远端 ${platformLabel} 上报登录状态`;
+        remoteAuthCheckedAt = remoteAuth.updatedAt;
+      }
+    }
     let sessionReady: boolean | 'unknown' = 'unknown';
     let sessionCheckedAt = conn?.probedAt ?? null;
     let sessionDetail = conn?.probeDetail ?? null;
@@ -1024,8 +1102,9 @@ export class AgentStatusService {
         installedDetail: row.healthDetail,
         installedCheckedAt: checkedAt,
         authenticated,
-        authDetail: row.healthDetail,
-        authCheckedAt: recentReply && !authRejected ? evidence.replyAt : checkedAt,
+        authDetail,
+        authFixLabel: authFixLabel ?? null,
+        authCheckedAt: remoteAuthCheckedAt ?? (recentReply && !authRejected ? evidence.replyAt : checkedAt),
         sessionReady,
         sessionDetail,
         sessionCheckedAt,

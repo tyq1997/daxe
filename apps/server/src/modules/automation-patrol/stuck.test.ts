@@ -8,6 +8,8 @@ import test from 'node:test';
 import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { IssueService } from '../issues/service.ts';
+import { ensureRemoteChatTables } from '../chat/remote-chat.ts';
+import { readRemoteLoad, recordRemoteLoad, RemoteLoad } from '../chat/remote-load.ts';
 import { classifyFailure } from './recovery.ts';
 import { Settings, type Task } from './contracts.ts';
 import { DEFAULT_EXECUTION_LIMITS, PatrolCancelled, PatrolStalled, evaluateExecution,
@@ -375,6 +377,84 @@ test('已提交但丢回执：停止后从工作树补收交付，仍走审核�
     assert.ok(f.service.logs('team').some(({ action }) => action === '审核通过'));
     assert.ok(f.service.logs('team').some(({ action }) => action === '已合并到 dev'));
     assert.ok(f.service.logs('team').some(({ action }) => action === '开始验证子进程'));
+  } finally { await f.close(); }
+});
+
+test('DSH 宿主内存退出码优先于中继网络报错，单独 504 不推断内存不足', () => {
+  assert.match(classifyFailure('dsh desktop host exited with 3758096392: HTTP 504').suggestion, /内存分配失败/);
+  assert.equal(classifyFailure('云端中继 HTTP 504').code, 'network-transient');
+  assert.equal(classifyFailure('DSH 未返回本次请求的文本回复').code, 'session-interrupted');
+});
+
+test('远程负载过期不作为实时数据，重连标出上次失联前的内存压力', async () => {
+  const f = await fixture();
+  try {
+    const sample = RemoteLoad.parse({ cpu: 41, availableMiB: 18000, totalMiB: 32768, rssMiB: 4096,
+      heapPercent: 95, pressure: 'memory', active: 6, slots: 0, instance: '53579f0a-987e-4e39-b25e-7e21836cd215' });
+    const now = f.now.getTime();
+    recordRemoteLoad(f.db, 'worker', sample, now);
+    assert.equal(readRemoteLoad(f.db, 'worker', now + 91000)?.stale, true);
+    recordRemoteLoad(f.db, 'worker', { ...sample, active: 0, pressure: 'normal', heapPercent: 5,
+      instance: '479f47a4-a870-4862-bfd0-a21ca4338d95' }, now + 95000);
+    assert.match(readRemoteLoad(f.db, 'worker', now + 95001)?.incident ?? '', /重新启动.*6 个会话.*内存紧张/);
+  } finally { await f.close(); }
+});
+
+test('远程桥接离线后只跟踪原请求，重新续租解除误阻塞，不开第二会话', { timeout: 60000 }, async () => {
+  const f = await fixture();
+  try {
+    ensureRemoteChatTables(f.db);
+    const old = at(f.now, minutes(45));
+    const stop = at(f.now, minutes(10));
+    const sql = f.db.sqlite;
+    sql.prepare("INSERT INTO remote_chat_outbox(id,agent_id,session_id,prompt,status,created_at,updated_at) VALUES('rout-1','worker','original-session','test','running',?,?)").run(old, old);
+    insertTask(f, { phase: 'blocked',
+      trace: { acceptedAt: old, lastProgressAt: old, lastActivityAt: stop, sessionProgressKey: 'remote-outbox:rout-1:' + old,
+        stall: { kind: 'no-progress', detectedAt: stop, evidence: '远程无进展' }, stopRequestedBy: 'daxe', stopRequestedAt: stop },
+      blocker: { reason: '疑似卡死', suggestion: '等待', resume: 'rework', at: stop, code: 'execution-stalled', mode: 'manual', attempts: 1 } });
+    await f.tick();
+    assert.match(f.service.task('team', f.issue.id)?.blocker?.reason ?? '', /远程桥接失联/);
+    sql.prepare("UPDATE remote_chat_outbox SET updated_at=? WHERE id='rout-1'").run(f.now.toISOString());
+    await f.tick();
+    const resumed = f.service.task('team', f.issue.id);
+    assert.equal(resumed?.phase, 'working');
+    assert.equal(resumed?.session?.id, 'original-session');
+    assert.equal(resumed?.trace?.stopRequestedAt, undefined);
+    assert.equal(resumed?.remoteWait, undefined);
+    insertTask(f, { phase: 'blocked',
+      trace: { acceptedAt: old, lastProgressAt: old, lastActivityAt: stop, sessionProgressKey: 'remote-outbox:rout-1:' + old,
+        stall: { kind: 'no-progress', detectedAt: stop, evidence: '远程无进展' }, stopRequestedBy: 'daxe',
+        stopRequestedAt: stop, stopConfirmedAt: f.now.toISOString() },
+      blocker: { reason: '疑似卡死', suggestion: '等待', resume: 'rework', at: stop, code: 'unknown', mode: 'manual', attempts: 1 } });
+    sql.prepare("UPDATE remote_chat_outbox SET status='failed',error='DSH 未返回本次请求的文本回复' WHERE id='rout-1'").run();
+    await f.tick();
+    assert.equal(f.service.task('team', f.issue.id)?.phase, 'working');
+    assert.equal(f.turns.length, 0);
+  } finally { await f.close(); }
+});
+
+test('旧 DSH 终态无文本按原会话中断恢复，清掉过期离线提示，仍走验收', { timeout: 60000 }, async () => {
+  const f = await fixture();
+  try {
+    const directory = join(f.root, 'remote-interruption');
+    git(f.repo, 'worktree', 'add', '--detach', directory, f.base);
+    const reason = 'DSH 未返回本次请求的文本回复';
+    const old = at(f.now, minutes(8));
+    ensureRemoteChatTables(f.db);
+    f.db.sqlite.prepare("INSERT INTO remote_chat_outbox(id,agent_id,session_id,prompt,status,error,created_at,updated_at) VALUES('rout-2','worker','original-session','test','failed',?,?,?)").run(reason,old,old);
+    const first = { code: 'unknown' as const, mode: 'auto' as const, summary: reason, suggestion: '重试', at: old, attempt: 1 };
+    insertTask(f, { phase: 'blocked', worktree: directory, remoteWait: '远程桥接失联',
+      session: { agentId: 'worker', id: 'original-session', directory },
+      trace: { acceptedAt: old, lastActivityAt: old, sessionProgressKey: 'remote-outbox:rout-2:' + old },
+      blocker: { reason, suggestion: '重试', resume: 'rework', at: old, code: 'unknown', mode: 'auto', attempts: 1 },
+      recovery: { code: 'unknown', mode: 'auto', attempts: 1, first, last: first, nextRetryAt: old } });
+    f.setBusy(false);
+    await f.tick();
+    const task = f.service.task('team', f.issue.id)!;
+    assert.equal(task.remoteWait, undefined);
+    assert.equal(f.turns.find(({ mode }) => mode === 'work')?.session, 'original-session');
+    assert.equal(f.verifications, 1);
+    assert.equal(task.phase, 'done');
   } finally { await f.close(); }
 });
 

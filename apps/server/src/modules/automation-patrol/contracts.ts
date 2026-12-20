@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { ExecutionTrace } from './activity.ts';
 import type { ExecutionLease, HandoffRecord, ReconciliationReport } from './handoff.ts';
+import type { AccountRelayAuditEvent } from './account-relay-trajectory.ts';
 import type { TestReportSummary } from './test-report.ts';
 
 export const Id = z.string().trim().min(1).max(160);
@@ -9,6 +10,8 @@ export const Runner = z.object({
   model: Id.optional(),
   effort: Id.optional(),
   permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).default('danger-full-access'),
+  /** TAN-11216：本次执行/接力选中的账号 Profile（缺省按接力策略自动选择）。 */
+  accountProfileId: Id.optional(),
 }).strict();
 
 export const Settings = z.object({
@@ -217,6 +220,8 @@ export type Task = {
   linearDone?: boolean;
   feedback?: string;
   blocker?: Blocker;
+  remoteWait?: string;
+  remoteRecoveryPaused?: boolean;
   /** 最近一次阻塞的失败分类、原始失败与最近一次失败；旧记录没有此字段时按阻塞原因补算。 */
   recovery?: PatrolRecovery;
   /** TAN-11162：接收、首个响应、有效进展、验证子进程、停止确认等执行证据。 */
@@ -227,6 +232,18 @@ export type Task = {
   handoff?: HandoffRecord;
   /** TAN-11167：自动安全接力累计次数，防止重启或连续故障引发重复接力。 */
   handoffCount?: number;
+  /** TAN-11216：当前/最近一次执行选中的账号 Profile。 */
+  accountProfileId?: string;
+  /** TAN-11216：账号额度耗尽触发的自动接力累计次数（按任务，跨重启持久化）。 */
+  accountRelayCount?: number;
+  /** TAN-11216：最近一次账号接力结果，供阻塞/等待与界面观测。 */
+  accountRelay?: {
+    count?: number;
+    lastFaultCode?: string | null;
+    lastMode?: 'native-resume' | 'cross-tool-handoff';
+    earliestResetAt?: string | null;
+    lastEvent?: AccountRelayAuditEvent;
+  };
   /** TAN-11199：一键切换备用模型后的单事项模型覆盖，避免改动整条轮巡配置。 */
   modelOverride?: { agentId: string; model: string; at: string };
   /** TAN-11167：最近一次恢复前对账结论。 */

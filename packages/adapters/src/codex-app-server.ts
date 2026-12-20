@@ -31,6 +31,9 @@ import {
   codexAppServerRequest,
   codexAppServerThreadStartParams,
   codexAppServerTurnStartParams,
+  detectAccountFault,
+  resetAtFromError,
+  resetAtFromText,
   type CodexApproval,
   type CodexSandbox,
 } from '@daex/core';
@@ -319,7 +322,11 @@ function errorMessage(value: unknown): string | undefined {
 
 type AppServerFailure = Extract<RunEventInput, { type: 'error' }>['payload'];
 
-function classifyAppServerFailure(error: unknown, stderr?: string): AppServerFailure {
+function classifyAppServerFailure(
+  error: unknown,
+  stderr?: string,
+  now: Date = new Date(),
+): AppServerFailure {
   const text = [errorMessage(error), stderr].filter(Boolean).join('\n');
   const info = isRecord(error) ? error['codexErrorInfo'] : undefined;
   const httpErrors = [
@@ -339,7 +346,16 @@ function classifyAppServerFailure(error: unknown, stderr?: string): AppServerFai
       : Number(
           text.match(/\b(?:HTTP(?: status(?: code)?)?|unexpected status(?: code)?)\s*[:=]?\s*([45]\d\d)\b/i)?.[1],
         );
-  const legacy = classifyCodexFailure({ stderr: text }).code;
+  const legacy = classifyCodexFailure({ stderr: text, now }).code;
+  let faultCode = detectAccountFault(text);
+  if (info === 'usageLimitExceeded') faultCode = 'quota-exhausted';
+  else if (info === 'rateLimitExceeded' && faultCode !== 'quota-exhausted') {
+    faultCode = 'rate-limited';
+  }
+  const resetAt =
+    faultCode === 'quota-exhausted' || faultCode === 'rate-limited'
+      ? resetAtFromError(error, now) ?? resetAtFromText(text, now)
+      : undefined;
   const hasStatus = Number.isInteger(status);
   const prefix = hasStatus ? `HTTP ${status}，` : '';
 
@@ -351,16 +367,39 @@ function classifyAppServerFailure(error: unknown, stderr?: string): AppServerFai
     return { code: 'INVALID_REQUEST', message: `${prefix}Codex 模型请求被拒绝`, retryable: false };
   }
   if (
-    status === 401 || status === 403 ||
+    status === 403 ||
+    faultCode === 'permission-denied' ||
+    (!hasStatus && info === 'forbidden')
+  ) {
+    return {
+      code: 'PERMISSION',
+      message: `${prefix}Codex 账号权限受限或被风控拦截`,
+      retryable: false,
+      faultCode: 'permission-denied',
+    };
+  }
+  if (
+    status === 401 ||
     (!hasStatus && (info === 'unauthorized' || legacy === 'AUTH'))
   ) {
-    return { code: 'AUTH', message: `${prefix}Codex 未登录或模型凭据无效`, retryable: false };
+    return {
+      code: 'AUTH',
+      message: `${prefix}Codex 未登录或模型凭据无效`,
+      retryable: false,
+      faultCode: 'credentials-missing',
+    };
   }
   if (
     status === 429 ||
     (!hasStatus && (info === 'usageLimitExceeded' || info === 'rateLimitExceeded' || legacy === 'QUOTA'))
   ) {
-    return { code: 'QUOTA', message: `${prefix}Codex 模型配额不足或请求受限`, retryable: true };
+    return {
+      code: 'QUOTA',
+      message: `${prefix}Codex 模型配额不足或请求受限`,
+      retryable: true,
+      ...(faultCode ? { faultCode } : {}),
+      ...(resetAt ? { resetAt } : {}),
+    };
   }
   if (transport || status >= 500 || info === 'internalServerError' || legacy === 'NETWORK') {
     return { code: 'NETWORK', message: `${prefix}Codex 模型服务连接失败`, retryable: true };
@@ -522,7 +561,15 @@ export function mapAppServerNotification(
         ? (context.reportedFailure ?? classified)
         : classified;
       events.push({ type: 'error', payload: failure });
-      events.push({ type: 'done', payload: { status: 'failed', exitCode: null } });
+      events.push({
+        type: 'done',
+        payload: {
+          status: 'failed',
+          exitCode: null,
+          ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+          ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+        },
+      });
       result.failure = failure;
       result.terminal = 'failed';
     } else if (status === 'interrupted') {
@@ -539,7 +586,15 @@ export function mapAppServerNotification(
     const failure = classifyAppServerFailure(params['error'] ?? params['message']);
     if (params['terminal'] === true && params['willRetry'] !== true) {
       events.push({ type: 'error', payload: failure });
-      events.push({ type: 'done', payload: { status: 'failed', exitCode: null } });
+      events.push({
+        type: 'done',
+        payload: {
+          status: 'failed',
+          exitCode: null,
+          ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+          ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+        },
+      });
       result.failure = failure;
       result.terminal = 'failed';
     } else if (params['willRetry'] === false) {
@@ -1230,8 +1285,23 @@ export class CodexAppServerAdapter implements AgentAdapter {
       if (settled) return;
       const failure = reportedFailure ?? classifyAppServerFailure(message, stderr);
       input.emit({ type: 'error', payload: failure });
-      input.emit({ type: 'done', payload: { status: 'failed', exitCode } });
-      finish({ exitCode, status: 'failed', errorCode: failure.code, errorMessage: failure.message });
+      input.emit({
+        type: 'done',
+        payload: {
+          status: 'failed',
+          exitCode,
+          ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+          ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+        },
+      });
+      finish({
+        exitCode,
+        status: 'failed',
+        errorCode: failure.code,
+        errorMessage: failure.message,
+        ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+        ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+      });
     };
 
     const handleNotification = (message: CodexAppServerMessage): void => {
@@ -1261,6 +1331,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
             status: 'failed',
             errorCode: mapped.failure.code,
             errorMessage: mapped.failure.message,
+            ...(mapped.failure.faultCode ? { faultCode: mapped.failure.faultCode } : {}),
+            ...(mapped.failure.resetAt ? { resetAt: mapped.failure.resetAt } : {}),
           });
         } else if (mapped.terminal === 'interrupted') {
           finish({ exitCode: null, status: 'canceled', errorMessage: 'Codex 当前轮次已中断' });

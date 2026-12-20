@@ -8,7 +8,9 @@ export * from './domain/project.ts';
 export * from './domain/chat-command.ts';
 export * from './domain/comment.ts';
 export * from './domain/user.ts';
+export * from './domain/account-relay.ts';
 export * from './agent/index.ts';
+export * from './agent/faults.ts';
 export * from './agent/codex-cli.ts';
 export * from './agent/dsh-cli.ts';
 export * from './agent/antigravity-cli.ts';
@@ -21,6 +23,7 @@ import { IssueSchema } from './domain/issue.ts';
 import { ProjectSchema, MilestoneSchema, CycleSchema, LabelSchema, TeamSchema } from './domain/project.ts';
 import { CommentSchema, ActivitySchema, RelationSchema } from './domain/comment.ts';
 import { UserSchema } from './domain/user.ts';
+import { AccountProfileSchema, RelayPolicySchema } from './domain/account-relay.ts';
 import { AgentSchema, RunSchema, RunEventSchema, ApprovalSchema } from './agent/index.ts';
 import { ProviderSchema, ModelSchema, ApiKeySchema } from './provider/index.ts';
 
@@ -66,6 +69,8 @@ export const schemas = {
   provider: ProviderSchema,
   model: ModelSchema,
   apiKey: ApiKeySchema,
+  accountProfile: AccountProfileSchema,
+  relayPolicy: RelayPolicySchema,
 } as const;
 
 export type SchemaName = keyof typeof schemas;

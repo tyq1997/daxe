@@ -596,7 +596,7 @@ test('MCP 轮巡管理工具（create_patrol_task / update_patrol_capacity / set
   assert.equal(created1Replay.patrolId, created1.patrolId);
   assert.equal(errorCode(await call(ownerClientA, 'create_patrol_task', { ...baseCreateArgs, name: '改动名称' })), 'CONFLICT');
 
-  // 3) 创建第二条轮巡（启用），自动暂停第一条并保留。
+  // 3) 创建第二条轮巡（启用），同团队允许同时运行多条轮巡，不会暂停第一条。
   const created2 = payload(await call(ownerClientA, 'create_patrol_task', {
     teamId: teamA.id,
     name: 'Daxe 第二条轮巡',
@@ -610,7 +610,7 @@ test('MCP 轮巡管理工具（create_patrol_task / update_patrol_capacity / set
   const listed = payload(await call(ownerClientA, 'list_patrol_tasks', { teamId: teamA.id }));
   const row1 = listed.items.find((item: { id: string }) => item.id === created1.patrolId);
   const row2 = listed.items.find((item: { id: string }) => item.id === created2.patrolId);
-  assert.equal(row1.enabled, false);
+  assert.equal(row1.enabled, true);
   assert.equal(row2.enabled, true);
 
   f.handle.sqlite.prepare(`INSERT INTO automation_patrol_tasks (issue_id, team_id, project_id, phase, data)
@@ -622,6 +622,12 @@ test('MCP 轮巡管理工具（create_patrol_task / update_patrol_capacity / set
   })).items;
   assert.equal((await blockedIn(created1.patrolId)).length, 1);
   assert.deepEqual(await blockedIn(created2.patrolId), []);
+  const activeBlockers = async () => payload(await call(ownerClientA, 'list_patrol_blockers', { teamId: teamA.id })).items;
+  assert.equal((await activeBlockers()).length, 1);
+  const setArchived = f.handle.sqlite.prepare('UPDATE automation_patrol_configs SET archived_at=? WHERE id=?');
+  setArchived.run(new Date().toISOString(), created1.patrolId);
+  assert.deepEqual(await activeBlockers(), [], '已归档轮巡的历史阻塞不混入当前队列');
+  setArchived.run(null, created1.patrolId);
 
   // 4) set_patrol_enabled：权限校验、跨团队拒绝、暂停幂等（先暂停再调并发，避免在无真实仓库的单测里触发后台扫描）。
   assert.equal(errorCode(await call(memberClientA, 'set_patrol_enabled', { teamId: teamA.id, patrolId: created2.patrolId, enabled: false })), 'FORBIDDEN');
@@ -664,14 +670,14 @@ test('MCP 轮巡管理工具（create_patrol_task / update_patrol_capacity / set
   }));
   assert.equal(capCleared.capacity.devices.local, undefined);
 
-  // 6) 重新启用第一条轮巡，自动保持同团队仅一条启用。
-  const reenabled1 = payload(await call(ownerClientA, 'set_patrol_enabled', {
-    teamId: teamA.id, patrolId: created1.patrolId, enabled: true,
+  // 6) 重新启用第二条轮巡，同团队允许多条轮巡同时启用（不暂停第一条）。
+  const reenabled2 = payload(await call(ownerClientA, 'set_patrol_enabled', {
+    teamId: teamA.id, patrolId: created2.patrolId, enabled: true,
   }));
-  assert.equal(reenabled1.enabled, true);
-  assert.equal(reenabled1.changed, true);
+  assert.equal(reenabled2.enabled, true);
+  assert.equal(reenabled2.changed, true);
 
   const listedAfter = payload(await call(ownerClientA, 'list_patrol_tasks', { teamId: teamA.id }));
   assert.equal(listedAfter.items.find((item: { id: string }) => item.id === created1.patrolId).enabled, true);
-  assert.equal(listedAfter.items.find((item: { id: string }) => item.id === created2.patrolId).enabled, false);
+  assert.equal(listedAfter.items.find((item: { id: string }) => item.id === created2.patrolId).enabled, true);
 });

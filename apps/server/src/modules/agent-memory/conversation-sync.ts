@@ -115,7 +115,7 @@ export function conversationSync(db: () => DbHandle, memory: () => MemoryBackend
 
   async function run() {
     backlog = false;
-    const agents = db().sqlite.prepare(`SELECT a.id,a.adapter_type AS adapterType,a.adapter_config AS adapterConfig,
+    const agents = db().sqlite.prepare(`SELECT a.id,a.platform_id AS platformId,a.adapter_type AS adapterType,a.adapter_config AS adapterConfig,
       a.args,a.command,a.cwd,a.device_id AS deviceId,m.team_id AS teamId,a.scope,a.env,a.enabled,a.model_ref AS modelRef
       FROM agents a JOIN agent_memory_connections m ON m.agent_id=a.id AND (m.team_id=a.team_id OR a.team_id IS NULL)
       WHERE a.enabled=1 AND a.scope='local' AND a.device_id IS NULL AND a.owner_user_id=m.user_id

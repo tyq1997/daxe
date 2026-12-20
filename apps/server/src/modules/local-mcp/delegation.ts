@@ -139,7 +139,7 @@ export class McpDelegation {
 
   private nativeAgentRecord(agentId: string): NativeAgentRecord | undefined {
     return this.db.sqlite.prepare(
-      `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
+      `SELECT id, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
               device_id AS deviceId, scope, health, last_heartbeat_at AS lastHeartbeatAt,
               team_id AS teamId, env, enabled, model_ref AS modelRef FROM agents WHERE id = ?`,
     ).get(agentId) as NativeAgentRecord | undefined;

@@ -31,6 +31,8 @@ import { readCurrentTeam } from '../teams/team-context.ts';
 import { DeliverablesPanel } from './DeliverablesPanel.tsx';
 import { DiffInspector } from './DiffInspector.tsx';
 import { TerminalLogsPanel } from './TerminalLogsPanel.tsx';
+import { RelayTrajectory } from '../accounts/RelayTrajectory.tsx';
+import { extractRelayEvents, isAccountRelayLogAction } from '../accounts/relay-events.ts';
 import {
   adjacentQueueIssue,
   buildTerminalLines,
@@ -135,6 +137,8 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
   const [sessionCwd, setSessionCwd] = useState<string>('');
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionLoading, setSessionLoading] = useState(false);
+  const sessionScrollRef = useRef<HTMLDivElement | null>(null);
+  const sessionFollowRef = useRef(true);
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [delivery, setDelivery] = useState<IssueDeliveryResponse | null>(null);
   const [rawDiff, setRawDiff] = useState('');
@@ -713,6 +717,8 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
     [delivery?.testReport, runEvents, runDetail?.log, timeline],
   );
 
+  const relayEvents = useMemo(() => extractRelayEvents(timeline), [timeline]);
+
   const deliverables = useMemo(
     () =>
       extractDeliverables({
@@ -734,6 +740,23 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
   const gridStyle = {
     '--wb-right-w': `${rightWidth}px`,
   } as CSSProperties;
+
+  useEffect(() => {
+    sessionFollowRef.current = true;
+  }, [selectedIssueId, selectedItem?.sessionId]);
+
+  useEffect(() => {
+    if (!sessionFollowRef.current) return;
+    const el = sessionScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(() => {
+      if (sessionFollowRef.current && sessionScrollRef.current) {
+        sessionScrollRef.current.scrollTop = sessionScrollRef.current.scrollHeight;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [selectedIssueId, selectedItem?.sessionId, sessionMessages]);
 
   return (
     <div className="wb-root" data-testid="unified-workbench">
@@ -1020,7 +1043,15 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
             )}
           </div>
 
-          <div className="wb-scroll">
+          <div
+            className="wb-scroll"
+            ref={sessionScrollRef}
+            onScroll={() => {
+              const el = sessionScrollRef.current;
+              if (!el) return;
+              sessionFollowRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+            }}
+          >
             {!selectedItem ? (
               <div className="wb-empty">
                 <strong>未选中事项</strong>
@@ -1146,7 +1177,10 @@ export function UnifiedWorkbench({ currentTeamId }: UnifiedWorkbenchProps): Reac
                           : ' 暂无原生对话记录，下方展示可用执行动态。'}
                       </div>
                     </div>
-                    {timeline.map((evt) => (
+                    {relayEvents.length > 0 && (
+                      <RelayTrajectory events={relayEvents} compact />
+                    )}
+                    {timeline.filter((evt) => !isAccountRelayLogAction(evt.action)).map((evt) => (
                       <div key={evt.id} className="wb-tool">
                         <div className="wb-row" style={{ justifyContent: 'space-between' }}>
                           <strong>{evt.action}</strong>

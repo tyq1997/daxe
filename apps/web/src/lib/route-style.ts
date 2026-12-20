@@ -14,6 +14,7 @@
  */
 
 export const ROUTE_STYLE_NAMES = [
+  'accounts',
   'admin',
   'agents',
   'chat',

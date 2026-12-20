@@ -11,6 +11,8 @@ interface NativeAcpProcess {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** Windows 批处理 shim 经 cmd.exe 启动时，参数串需要原样传给 cmd /s /c。 */
+  windowsVerbatimArguments?: boolean;
 }
 
 interface AcpInitialize {
@@ -41,6 +43,7 @@ export async function withNativeAcp<T>(processSpec: NativeAcpProcess, handlersFo
   signal?.throwIfAborted();
   const child = spawn(processSpec.command, processSpec.args, {
     cwd: processSpec.cwd, env: processSpec.env, windowsHide: true, stdio: 'pipe', detached: process.platform !== 'win32',
+    ...(processSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
   processSpec.onProcess?.(child);
   // eslint-disable-next-line prefer-const -- handlers is assigned after the channel closure is created
@@ -94,8 +97,12 @@ export function workBuddyMemoryAllowedTools(memory: TurnMemory) {
     .filter(tool => memory.tools?.includes(tool)).map(workBuddyToolId);
 }
 
+export function hasNativeAcpMemory(memory: TurnMemory) {
+  return Boolean(memory?.teamMemory || memory?.tools?.some(tool => delegationTools.includes(tool)));
+}
+
 export function nativeAcpMemoryServers(memory: TurnMemory, init: AcpInitialize) {
-  if (!memory?.teamMemory && !memory?.tools?.some(tool => delegationTools.includes(tool))) return [];
+  if (!memory || !hasNativeAcpMemory(memory)) return [];
   if (!init.agentCapabilities?.mcpCapabilities?.http) throw new Error('当前 ACP 版本未提供 HTTP MCP 支持');
   return [{ type: 'http', name: memoryServer, url: memory.url,
     headers: [{ name: 'Authorization', value: 'Bearer ' + memory.token }] }];

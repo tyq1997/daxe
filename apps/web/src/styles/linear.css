@@ -1,3 +1,24 @@
+/* Linear 资源接入与标签/角色视觉（TAN-10995）
+ * 字体、图标、空状态 SVG 来自 docs/linear-ui-assets（Linear 1.32.8 客户端素材）；
+ * 仅用于 1:1 UI 复刻，不使用 Linear 商标文案。 */
+
+@font-face {
+  font-family: 'Inter';
+  src: url('./assets/linear/fonts/InterVariable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Inter';
+  src: url('./assets/linear/fonts/InterVariable-Italic.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* ---------- 标签：pill / 颜色点 / 筛选 ---------- */
 .label-pill,
 .label-chip {
   display: inline-flex;
@@ -131,7 +152,7 @@
   text-align: center;
   color: var(--muted);
   font-size: 12px;
-  background: none;
+  background: url('./assets/linear/empty/IssuesEmptyStateIcon.svg') center top / 72px no-repeat;
   padding-top: 88px;
   opacity: 0.9;
 }

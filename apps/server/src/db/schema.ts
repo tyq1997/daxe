@@ -1733,3 +1733,67 @@ export const forumRoleAssignments = sqliteTable(
     index('idx_forum_role_assignments_role').on(table.role, table.userId),
   ],
 );
+
+/**
+ * TAN-11213：账号接力 Profile。
+ * 原生 CLI + Profile 目录隔离；本表刻意不包含任何 token / apiKey 字段，
+ * 登录态永远留在 profile_dir 内由原生 CLI 自行维护。
+ */
+export const agentAccountProfiles = sqliteTable(
+  'agent_account_profiles',
+  {
+    id: text('id').primaryKey(),
+    teamId: text('team_id').notNull(),
+    agentId: text('agent_id').notNull(),
+    provider: text('provider').notNull(),
+    label: text('label').notNull(),
+    profileDir: text('profile_dir').notNull(),
+    sessionShareMode: text('session_share_mode').notNull().default('isolated'),
+    billingType: text('billing_type').notNull().default('subscription'),
+    priority: integer('priority').notNull().default(100),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    state: text('state').notNull().default('healthy'),
+    cooldownUntil: text('cooldown_until'),
+    lastFaultCode: text('last_fault_code'),
+    lastErrorSummary: text('last_error_summary'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [
+    index('idx_agent_account_profiles_team').on(table.teamId, table.priority),
+    index('idx_agent_account_profiles_agent').on(table.agentId),
+    index('idx_agent_account_profiles_provider').on(table.provider, table.enabled, table.state),
+    uniqueIndex('idx_agent_account_profiles_profile_dir').on(table.profileDir),
+  ],
+);
+
+export type AgentAccountProfileRow = typeof agentAccountProfiles.$inferSelect;
+
+/**
+ * TAN-11213：团队 / 项目级接力链策略。
+ * candidates 与 allowed_error_codes 以 JSON 文本落库（沿用仓库无 JSONB 的约定）。
+ */
+export const relayPolicies = sqliteTable(
+  'relay_policies',
+  {
+    id: text('id').primaryKey(),
+    teamId: text('team_id'),
+    projectId: text('project_id'),
+    orderingStrategy: text('ordering_strategy').notNull().default('cross-tool-first'),
+    candidatesJson: text('candidates_json').notNull().default('[]'),
+    maxConcurrentPerVendor: integer('max_concurrent_per_vendor').notNull().default(1),
+    allowedErrorCodesJson: text('allowed_error_codes_json')
+      .notNull()
+      .default('["quota-exhausted","rate-limited"]'),
+    maxRelaysPerTask: integer('max_relays_per_task').notNull().default(3),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [
+    index('idx_relay_policies_team').on(table.teamId),
+    index('idx_relay_policies_project').on(table.projectId),
+  ],
+);
+
+export type RelayPolicyRow = typeof relayPolicies.$inferSelect;

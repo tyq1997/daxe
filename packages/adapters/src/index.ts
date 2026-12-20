@@ -17,6 +17,18 @@ export {
 export { CodexAdapter } from './codex.ts';
 export * from './codex-chat.ts';
 export { workBuddyAcpSession, workBuddyCliAuth } from './workbuddy-acp.ts';
+export {
+  classifyTraeLogin,
+  isTraeLoggedIn,
+  isTraeLoggedOutText,
+  parseTraeVersion,
+  resolveTraeExecutable,
+  traeAcpArgs,
+  traeAcpMemoryServers,
+  traeAcpSession,
+  traeModelSettings,
+} from './trae-acp.ts';
+export type { TraeAcpOptions, TraeAcpSessionResult } from './trae-acp.ts';
 export { createDshChatSession, dshChatSettings, dshModelCatalog, DshWriterBusyError, sendDshChatTurn } from './dsh-chat-settings.ts';
 /** TAN-11057：App Server 原生线程（独立模块，exec 入口保持兼容）。 */
 export {
@@ -96,6 +108,8 @@ export type {
 export { GeminiCliAdapter } from './gemini.ts';
 export { AntigravityAdapter, createAntigravityAdapter } from './antigravity.ts';
 export { antigravityAcpTurn } from './antigravity-acp.ts';
+export { grokAcpModels, grokAcpTurn, grokAuthMethod } from './grok-acp.ts';
+export type { GrokAcpProcessOptions, GrokAcpTurnOptions } from './grok-acp.ts';
 export type { AntigravityAdapterOptions, AntigravityDetection } from './antigravity.ts';
 export { SuperAgentAdapter } from './superagent.ts';
 export type { SuperAgentAdapterConfig, SuperAgentProbe } from './superagent.ts';

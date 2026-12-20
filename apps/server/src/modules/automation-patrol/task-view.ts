@@ -26,6 +26,7 @@ export function taskSummary(task: Task, processing = false, verifying = processi
   return {
     issueId: task.issueId, identifier: task.identifier, title: task.title, projectId: task.projectId, capacityWait: task.capacityWait,
     projectName: task.projectName, phase: task.phase, repairs: task.repairs,
+    remoteWait: task.remoteWait,
     active: mergeRepairing || (processing && Boolean(task.activity?.startedAt) && (task.phase === 'working' || task.phase === 'reviewing')),
     mergeRepairing, mergeRepairPending: task.mergeRepair?.pending === true, mergeRepairAttempts: task.mergeRepair?.attempts,
     mergeDiagnosis: task.mergeDiagnosis ? {

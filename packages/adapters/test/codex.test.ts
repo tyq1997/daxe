@@ -474,3 +474,164 @@ test('start：无尾换行的 usage 也不会丢', async () => {
   const usage = events.find((event) => event.type === 'usage');
   assert.deepEqual(usage?.payload, { inputTokens: 1, outputTokens: 2 });
 });
+
+test('TAN-11214：额度/限流与 401/403 分类输出 faultCode + resetAt，403 不误判限流', () => {
+  const now = new Date('2026-12-20T00:00:00.000Z');
+  const quota = classifyCodexFailure({
+    stderr: "You've hit your usage limit. upgrade or reset at 2026-12-20T08:00:00Z",
+    now,
+  });
+  assert.equal(quota.code, 'QUOTA');
+  assert.equal(quota.faultCode, 'quota-exhausted');
+  assert.equal(quota.resetAt, '2026-12-20T08:00:00.000Z');
+
+  const rate = classifyCodexFailure({
+    stderr: 'HTTP 429 Too Many Requests\nRetry-After: 90\n{"reset_at":"2026-12-20T00:05:00Z"}',
+    now,
+  });
+  assert.equal(rate.code, 'QUOTA');
+  assert.equal(rate.faultCode, 'rate-limited');
+  assert.equal(rate.resetAt, '2026-12-20T00:05:00.000Z');
+
+  const monthly = classifyCodexFailure({ stderr: '429 rate limit exceeded; Retry-After: 30', now });
+  assert.equal(monthly.faultCode, 'rate-limited');
+  assert.equal(monthly.resetAt, '2026-12-20T00:00:30.000Z');
+
+  // 429 里明确是 insufficient_quota：仍是可接力的额度耗尽，而不是普通限流。
+  const quota429 = classifyCodexFailure({
+    stderr: 'HTTP 429\n{"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}',
+    now,
+  });
+  assert.equal(quota429.faultCode, 'quota-exhausted');
+
+  const expired = classifyCodexFailure({
+    stderr: 'HTTP 401 Unauthorized: login expired; please run codex login',
+    now,
+  });
+  assert.equal(expired.code, 'AUTH');
+  assert.equal(expired.faultCode, 'credentials-missing');
+  assert.equal(expired.retryable, false);
+  assert.equal(expired.resetAt, undefined);
+
+  const forbidden = classifyCodexFailure({
+    stderr: 'HTTP 403 Forbidden: account disabled due to Terms of Service violation; rate limit exceeded',
+    now,
+  });
+  assert.equal(forbidden.code, 'PERMISSION');
+  assert.equal(forbidden.faultCode, 'permission-denied');
+  assert.equal(forbidden.retryable, false);
+  assert.equal(forbidden.resetAt, undefined);
+
+  const sandbox = classifyCodexFailure({
+    stderr: 'sandbox: read-only file system: permission denied',
+    now,
+  });
+  assert.equal(sandbox.code, 'SANDBOX');
+  assert.equal(sandbox.faultCode, undefined);
+});
+
+test('TAN-11214：error RunEvent 携带 faultCode/resetAt，退出码 0 的 turn.failed 也不能当成功', async () => {
+  const child = new FakeChild();
+  const { events, input } = collector();
+  const adapter = new CodexAdapter({ spawnImpl: () => child as never });
+  const run = adapter.start(input('run-usage-limit'));
+  child.stdout.write(
+    '{"type":"turn.failed","message":"usage limit reached; reset_at 2026-12-20T08:00:00Z"}\n',
+  );
+  child.exit(0);
+  const result = await run;
+
+  const error = payloadOf(
+    events.find((event) => event.type === 'error'),
+    'error',
+  );
+  assert.equal(error.faultCode, 'quota-exhausted');
+  assert.equal(error.resetAt, '2026-12-20T08:00:00.000Z');
+  assert.equal(result.status, 'failed');
+  assert.equal(result.faultCode, 'quota-exhausted');
+  assert.equal(result.resetAt, '2026-12-20T08:00:00.000Z');
+
+  const mapped = mapCodexEvent(
+    {
+      type: 'item.completed',
+      item: { type: 'error', message: 'HTTP 429 Too Many Requests; Retry-After: 30' },
+    },
+    new Date('2026-12-20T00:00:00.000Z'),
+  );
+  const mappedError = payloadOf(mapped[0], 'error');
+  assert.equal(mappedError.faultCode, 'rate-limited');
+  assert.equal(mappedError.resetAt, '2026-12-20T00:00:30.000Z');
+});
+
+test('TAN-11214：可重试连接 error 后收到 turn.completed 仍按成功处理，不携带 faultCode', async () => {
+  const child = new FakeChild();
+  const { input } = collector();
+  const adapter = new CodexAdapter({ spawnImpl: () => child as never });
+  const run = adapter.start(input('run-reconnect-recovered'));
+  child.stdout.write(
+    '{"type":"item.completed","item":{"type":"error","message":"stream disconnected; retrying"}}\n',
+  );
+  child.stdout.write('{"type":"turn.completed"}\n');
+  child.exit(0);
+  const result = await run;
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.status, undefined);
+  assert.equal(result.faultCode, undefined);
+  assert.equal(result.resetAt, undefined);
+});
+
+test('TAN-11214：Codex 捕获 thread_id 并用原生 `exec resume <UUID>` 续接', async () => {
+  await assert.rejects(
+    () => new CodexAdapter().resume('missing', 0, collector().input('missing')),
+    /sessionId/,
+  );
+
+  const first = new FakeChild();
+  const second = new FakeChild();
+  const specs: string[][] = [];
+  let launched = 0;
+  const adapter = new CodexAdapter({
+    spawnImpl: (spec) => {
+      specs.push([...(spec.args ?? [])]);
+      launched += 1;
+      return (launched === 1 ? first : second) as never;
+    },
+  });
+  const started = adapter.start(collector().input('run-resume'));
+  first.stdout.write('{"type":"thread.started","thread_id":"019e1fb4-7133-7fd3-a0c5-5676d856a7ff"}\n');
+  first.exit(0);
+  await started;
+  assert.equal(adapter.sessionId('run-resume'), '019e1fb4-7133-7fd3-a0c5-5676d856a7ff');
+  assert.equal(adapter.capabilities().resumable, true);
+
+  const resumed = adapter.resume('run-resume', 0, collector().input('run-resume'));
+  second.exit(0);
+  const result = await resumed;
+  assert.equal(result.exitCode, 0);
+  const resumeArgs = specs[1] ?? [];
+  assert.deepEqual(resumeArgs.slice(0, 3), ['exec', 'resume', '--json']);
+  assert.equal(resumeArgs.includes('019e1fb4-7133-7fd3-a0c5-5676d856a7ff'), true);
+  assert.equal(resumeArgs.at(-1), '-');
+  assert.equal(resumeArgs.includes('exec resume'), false);
+});
+
+test('TAN-11214：不同 CodexAdapter 的 CODEX_HOME 环境互不串号，且不污染 process.env', async () => {
+  const before = process.env.CODEX_HOME;
+  const seen: Array<Record<string, unknown>> = [];
+  for (const home of ['/profiles/codex-a', '/profiles/codex-b']) {
+    const child = new FakeChild();
+    const adapter = new CodexAdapter({
+      env: { CODEX_HOME: home },
+      spawnImpl: (_spec, options) => {
+        seen.push({ ...(options.env as Record<string, unknown>) });
+        return child as never;
+      },
+    });
+    const run = adapter.start(collector().input(`run-${home}`));
+    child.exit(0);
+    await run;
+  }
+  assert.equal(seen[0]?.CODEX_HOME, '/profiles/codex-a');
+  assert.equal(seen[1]?.CODEX_HOME, '/profiles/codex-b');
+  assert.equal(process.env.CODEX_HOME, before);
+});

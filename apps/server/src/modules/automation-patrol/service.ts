@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readRemoteLoad, remoteTurn } from '../chat/remote-load.ts';
 import { ACTIVE_SESSION_LEASE_SQL, PatrolCapacity, CapacityWait, type Metrics, type Request as CapacityRequest, type Workload } from './capacity.ts';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -37,12 +38,18 @@ import { contains, deleteRemoteBranch, deliverySha, fetchDev, fetchRemoteDeliver
   PatrolMergeConflict, PatrolMergeTestFailure, provisionRepository, pruneStaleVerificationTrees, remoteOriginUrl, repositoryOptionsIn, repositoryKey, reviewWorktree, sameRepository,
   closeVerificationTrees, verifyMergedProject, withRepositoryWorktree, worktreeStamp } from './repository.ts';
 import {
-  buildHandoffRecord, buildVerificationEvidence, createLease, decideReconciliation, formatHandoffPromptSection,
+  buildAccountRelayHandoffRecord, buildHandoffRecord, buildVerificationEvidence, createLease, decideReconciliation, formatHandoffPromptSection,
   isLeaseHeldBy, isRejectedCommit, isSessionUnrecoverable, leaseDurationMs, renewLease, revokeLease,
   type ExecutionLease, type HandoffRecord, type LeaseKind, type ReconciliationReport, type SessionProbeState,
 } from './handoff.ts';
+import { AccountRelayRuntime } from './account-relay-runtime.ts';
+import {
+  buildAccountRelayAudit,
+  type AccountRelayAuditEvent,
+  type AccountRelayMode,
+} from './account-relay-trajectory.ts';
 import { PatrolWakeQueue, percentile, type PatrolWakeBatch, type PatrolWakeEvent, type PatrolWakeKind } from './wake.ts';
-import { LineHealthRegistry, extractQuotaResetAt, isLineFault, lineId, lineLabel, maskedLineLabel, parseModelRoute, summarizeQuotaStatus, type LineAvailability, type LineHealth, type LineKey, type PatrolQuotaStatus, type PatrolQuotaSwitch } from './line-health.ts';
+import { LineHealthRegistry, classifyProfileFailure, extractQuotaResetAt, isLineFault, lineId, lineLabel, maskedLineLabel, parseModelRoute, summarizeQuotaStatus, type LineAvailability, type LineHealth, type LineKey, type PatrolQuotaStatus, type PatrolQuotaSwitch } from './line-health.ts';
 import { orderScanIssues, planPatrolQueue, type PatrolQueueEntry, type PatrolQueueIssue, type PatrolQueuePlan } from './priority.ts';
 import { changeSurface, DEFAULT_OVERLAP_WAIT_MS, OverlapCoordinator } from './overlap.ts';
 import { readVerificationCacheStats, type VerificationCacheReport } from './verification-cache.ts';
@@ -91,6 +98,8 @@ interface Dependencies {
   storageIssue?: (paths: readonly string[]) => string | undefined;
   /** TAN-11164：核心文件重叠的错峰等待上限；测试可缩短到毫秒。 */
   overlapWaitMs?: number;
+  /** TAN-11216：与 RunService 共享的账号接力运行时（同一 AccountRelayScheduler）。 */
+  accountRelay?: AccountRelayRuntime;
 }
 
 const message = (value: unknown) => redactSecrets(value instanceof Error ? value.message : String(value)).slice(0, 1600);
@@ -161,6 +170,7 @@ export class PatrolService {
   private readonly wakeQueue: PatrolWakeQueue;
   /** TAN-11200：团队/项目/智能体预算硬拦截；100% 时暂停新派单，审批解锁后自动恢复。 */
   private readonly budget: BudgetService;
+  private readonly accountRelay: AccountRelayRuntime;
   private readonly wakeSamples = new Map<string, number[]>();
   private readonly wakeContext = new Map<string, { at: number; kinds: Set<PatrolWakeKind>; dispatches: number }>();
   private timer?: ReturnType<typeof setInterval>;
@@ -182,8 +192,12 @@ export class PatrolService {
         ? { ignoreResources: true }
         : {}),
     });
-    this.execution = deps.execution ?? new PatrolExecution(deps.db, deps.env);
     this.now = deps.now ?? (() => new Date());
+    this.execution = deps.execution ?? new PatrolExecution(deps.db, deps.env, { now: () => this.now() });
+    this.accountRelay = deps.accountRelay ?? new AccountRelayRuntime(deps.db, {
+      now: () => this.now(),
+      env: deps.env,
+    });
     this.random = deps.random ?? Math.random;
     this.limits = { ...DEFAULT_EXECUTION_LIMITS, ...deps.activityLimits };
     this.control = new PatrolControl({
@@ -784,13 +798,6 @@ export class PatrolService {
       SET enabled=?, settings=json_set(settings,'$.enabled',json(?)), next_at=coalesce(?,next_at), version=version+1
       WHERE id=?`)
       .run(Number(enabled), String(enabled), enabled ? at.getTime() : null, config.id);
-    if (enabled) {
-      // 同一团队只保留一条启用中的轮巡：启用这条时，把其它轮巡置为暂停。
-      this.db.prepare(`UPDATE automation_patrol_configs
-        SET enabled=0, settings=json_set(settings,'$.enabled',json('false')), version=version+1
-        WHERE team_id=? AND id<>? AND archived_at IS NULL
-          AND (enabled=1 OR json_extract(settings,'$.enabled')=1)`).run(config.teamId, config.id);
-    }
     this.record(config.id, enabled ? '开始轮巡' : '暂停轮巡',
       `操作者 ${ownerId} · ${at.toISOString()} · ${enabled
         ? '已恢复扫描，立即复核依赖、在途会话与待执行队列，不重复派单。'
@@ -997,6 +1004,7 @@ export class PatrolService {
 
   private resumeBlockedAction(config: PatrolConfig, task: Task, action: BlockerRecoveryAction) {
     const at = this.now();
+    if (task.remoteRecoveryPaused) this.update(config.teamId, task, { remoteRecoveryPaused: undefined });
     // 停止请求未确认前只排期，由 scan 的 confirmStopBeforeRecovery 核实空闲后再恢复。
     if (task.trace?.stopRequestedAt && !task.trace.stopConfirmedAt) {
       const recovery = task.recovery ?? this.ensureRecovery(config.teamId, task);
@@ -1271,13 +1279,13 @@ export class PatrolService {
   }
 
   /**
-   * 新建一条轮巡并按 settings.enabled 启动。同一团队此前的轮巡自动暂停并保留（各自保留名称、
-   * 项目/事项范围与设置），从此不再把新配置绑到旧轮巡上。
+   * 新建一条轮巡并按 settings.enabled 启动。同团队可同时启用不限数量的轮巡（各自保留名称、
+   * 项目/里程碑/事项范围与设置，互不暂停）。
    */
   createPatrol(teamId: string, ownerId: string, input: { requestId?: string; name?: string; settings: Settings }) {
     this.checkSettings(teamId, ownerId, input.settings);
     const name = (input.name ?? '').trim().slice(0, 80);
-    // 智能建单的确认回执可重试。按建单批次去重，不重复暂停团队的其他轮巡。
+    // 智能建单的确认回执可重试，按建单批次幂等去重。
     const id = input.requestId
       ? this.smartPatrolId(teamId, ownerId, input.requestId)
       : randomUUID();
@@ -1295,15 +1303,10 @@ export class PatrolService {
     }
     if (input.settings.enabled) this.checkProjectRepositoryDescriptions(teamId, input.settings);
     const at = this.now().getTime();
-    this.db.transaction(() => {
-      this.db.prepare(`UPDATE automation_patrol_configs
-        SET enabled=0, settings=json_set(settings,'$.enabled',json('false')), version=version+1
-        WHERE team_id=? AND archived_at IS NULL AND (enabled=1 OR json_extract(settings,'$.enabled')=1)`).run(teamId);
-      this.db.prepare(`INSERT INTO automation_patrol_configs(id,team_id,name,owner_id,settings,enabled,next_at,version)
-        VALUES(?,?,?,?,?,?,?,1)`)
-        .run(id, teamId, name, ownerId, JSON.stringify(input.settings), Number(input.settings.enabled), at);
-    }).immediate();
-    this.record(id, '新建轮巡', `名称：${name || '未命名'} · 操作者 ${ownerId} · 已暂停此前的轮巡并保留。`);
+    this.db.prepare(`INSERT INTO automation_patrol_configs(id,team_id,name,owner_id,settings,enabled,next_at,version)
+      VALUES(?,?,?,?,?,?,?,1)`)
+      .run(id, teamId, name, ownerId, JSON.stringify(input.settings), Number(input.settings.enabled), at);
+    this.record(id, '新建轮巡', `名称：${name || '未命名'} · 操作者 ${ownerId} · 不影响同团队其他运行中的轮巡。`);
     if (input.settings.enabled && this.started) void this.wakeOnce(id, 'settings');
     return this.config(id);
   }
@@ -1461,6 +1464,7 @@ export class PatrolService {
     const items: Record<string, {
       stage?: 'dependency' | 'capacity' | 'dispatch' | 'executing' | 'verifying' | 'merging' | 'retry' | 'repair';
       reason?: string;
+      blockers?: Array<{ id: string; identifier: string; title?: string; state: string }>;
       downstream?: number;
       nextRetryAt?: string;
     }> = {};
@@ -1468,10 +1472,28 @@ export class PatrolService {
     if (config) {
       const scoped = this.scopeIssues(teamId, config.settings).map(({ issueId }) => issueId);
       const plan = this.planQueue(teamId, scoped, createTeamStateRules(this.deps.db));
+      const blockerIds = [...new Set(plan.entries.flatMap((entry) => entry.blockers.map((b) => b.id)))];
+      const titleById = new Map<string, string>();
+      if (blockerIds.length) {
+        const placeholders = blockerIds.map(() => '?').join(',');
+        for (const row of this.db.prepare(`SELECT id, title FROM issues WHERE id IN (${placeholders})`).all(...blockerIds) as Array<{ id: string; title: string }>) {
+          titleById.set(row.id, row.title);
+        }
+      }
       for (const entry of plan.entries) {
         const downstream = entry.downstream > 0 ? entry.downstream : undefined;
         if (!entry.executable) {
-          items[entry.issue.id] = { stage: 'dependency', reason: entry.reason, ...(downstream ? { downstream } : {}) };
+          const blockers = entry.blockers.length
+            ? entry.blockers.map(({ id, identifier, state }) => ({
+              id, identifier, ...(titleById.has(id) ? { title: titleById.get(id) } : {}), state,
+            }))
+            : undefined;
+          items[entry.issue.id] = {
+            stage: 'dependency',
+            reason: entry.reason,
+            ...(blockers ? { blockers } : {}),
+            ...(downstream ? { downstream } : {}),
+          };
         } else if (downstream || entry.aged) {
           items[entry.issue.id] = { ...(downstream ? { downstream } : {}), ...(entry.aged ? { reason: entry.reason } : {}) };
         }
@@ -1571,6 +1593,45 @@ export class PatrolService {
   }
 
   /**
+   * TAN-11216：账号接力轨迹审计。
+   * - 轮巡日志：action 以「账号接力」开头（TAN-11217 UI 按此前缀与 detail JSON 读取）；
+   * - 事项评论/活动时间线：同一脱敏轨迹的人可读摘要 + 结构化 JSON。
+   */
+  private recordAccountRelayAudit(
+    teamId: string,
+    issue: Issue,
+    task: Task,
+    event: AccountRelayAuditEvent,
+    options: { action?: string; comment?: boolean } = {},
+  ) {
+    const action =
+      options.action ??
+      (event.result === 'exhausted'
+        ? '账号接力：全部候选耗尽'
+        : event.fallbackFrom
+          ? '账号接力：原生 Resume 失败降级'
+          : event.result === 'failed'
+            ? '账号接力：风控熔断转人工'
+            : '账号接力');
+    this.record(teamId, action, JSON.stringify(event), task);
+    if (options.comment === false) return;
+    try {
+      const detail =
+        event.result === 'exhausted' || !event.targetProfileLabel
+          ? `账号接力：${event.sourceProfileLabel} 触发 ${event.faultCode}，所有候选账号当前不可用（${event.reason ?? '等待恢复'}）${event.earliestResetAt ? `；最早恢复时间 ${event.earliestResetAt}` : ''}。`
+          : event.result === 'failed'
+            ? `账号熔断：${event.sourceProfileLabel} 触发 ${event.faultCode}，已转人工处理，不自动换号重试。`
+            : `账号接力：${event.sourceProfileLabel}（${event.sourceProvider ?? '未知工具'}）触发 ${event.faultCode} → ${event.targetProfileLabel}（${event.targetProvider ?? '未知工具'}）· 模式 ${event.mode}${event.sourceCooldownUntil ? ` · 原账号冷却至 ${event.sourceCooldownUntil}` : ''}${event.sessionRef ? ` · 新会话 ${event.sessionRef}` : ''} · 租约纪元 ${event.leaseEpoch ?? '未知'}`;
+      this.deps.issues().addComment(issue.id, `${detail}\n\n\`\`\`json\n${JSON.stringify(event)}\n\`\`\``, {
+        type: 'agent',
+        id: 'daxe-account-relay',
+      });
+    } catch {
+      // 审计评论失败不能破坏正在进行的接力动作；轮巡日志仍然落盘。
+    }
+  }
+
+  /**
    * AND-13：轮巡结果通知配置所有者与事项创建者。
    * 同一阻塞回合（recovery.first.at）只提醒一次；不复制日志正文。
    */
@@ -1606,6 +1667,8 @@ export class PatrolService {
   }
 
   private update(teamId: string, task: Task, patch: Partial<Task>) {
+    // A wait belongs to the observed turn, never to its result or a new phase.
+    if (task.remoteWait && patch.phase && !('remoteWait' in patch)) delete task.remoteWait;
     Object.assign(task, patch);
     this.db.prepare('UPDATE automation_patrol_tasks SET phase=?,data=? WHERE team_id=? AND issue_id=?')
       .run(task.phase, JSON.stringify(task), this.teamOf(teamId), task.issueId);
@@ -1712,6 +1775,7 @@ export class PatrolService {
     if (!task?.blocker || task.phase !== 'blocked' || (config && !this.ownsTask(config, task))) {
       throw appError('NOT_FOUND', '阻塞事项不存在');
     }
+    if (task.trace?.sessionProgressKey?.startsWith('remote-outbox:')) this.update(teamId, task, { remoteRecoveryPaused: true });
     if (task.recovery?.exhausted && !task.resolution?.auto) return task;
     const current = task.recovery ?? this.ensureRecovery(teamId, task);
     const recovery = current
@@ -1825,10 +1889,11 @@ export class PatrolService {
     const runner = task.activity?.runner ?? task.runner;
     if (!sessionId || !runner) return undefined;
     const agent = this.authorizedAgent(teamId, ownerId, runner);
+    const accountProfileId = task.accountProfileId ?? runner.accountProfileId ?? task.activity?.runner?.accountProfileId;
     const read = async (): Promise<SessionProbeState | undefined> => {
-      const probe = await this.execution.sessionActivity?.(agent, sessionId);
+      const probe = await this.execution.sessionActivity?.(agent, sessionId, accountProfileId);
       if (probe) return probe;
-      if (this.execution.sessionBusy) return { busy: await this.execution.sessionBusy(agent, sessionId) };
+      if (this.execution.sessionBusy) return { busy: await this.execution.sessionBusy(agent, sessionId, accountProfileId) };
       return undefined;
     };
     const timeout = new AbortController();
@@ -1932,8 +1997,16 @@ export class PatrolService {
     const probe = options.probe !== undefined
       ? options.probe
       : await this.probeSession(teamId, ownerId, task).catch(() => undefined);
-    const directory = task.worktree ?? task.session?.directory ?? '';
+    const directory = task.worktree || task.session?.directory || '';
     const base = task.base ?? remoteHead;
+    // 远端（external）智能体在 Daxe 重启后离线完成并推送了远端交付分支时，先同步到本机隔离目录再对账。
+    if (probe?.busy === false && task.runner) {
+      const runnerAgent = this.execution.agent(task.runner.agentId);
+      if (runnerAgent?.adapterType === 'external') {
+        const remoteBranch = `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`;
+        await fetchRemoteDelivery(repo, directory, remoteBranch, base).catch(() => undefined);
+      }
+    }
     const worktree = directory
       ? await inspectWorktree(directory, base)
       : { exists: false, directory: '', dirty: false, uncommittedFiles: [] };
@@ -2041,7 +2114,7 @@ export class PatrolService {
    * 工作树指纹只在变化时续期有效进展；同一状态反复采样不算活动。
    */
   private async sampleWorktree(teamId: string, task: Task) {
-    const directory = task.worktree ?? task.session?.directory;
+    const directory = task.worktree || task.session?.directory || '';
     if (!directory) return;
     const stamp = await worktreeStamp(directory).catch(() => undefined);
     if (!stamp) return;
@@ -2064,12 +2137,16 @@ export class PatrolService {
    * 会话已停止但回执丢失时，从隔离目录取回干净提交并进入审核。
    * 只有基线包含该提交、工作树干净时才认交付，绝不把用户取消/未提交改动当成功。
    */
-  private async recoverDelivery(teamId: string, task: Task) {
+  private async recoverDelivery(teamId: string, task: Task, issue?: Issue) {
     if (task.phase !== 'working') return false;
-    const directory = task.worktree ?? task.session?.directory;
+    const directory = task.worktree || task.session?.directory || '';
     const repo = task.repository;
     const base = task.base;
     if (!directory || !repo || !base) return false;
+    if (issue && task.runner && this.execution.agent(task.runner.agentId)?.adapterType === 'external') {
+      const remoteBranch = `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`;
+      await fetchRemoteDelivery(repo, directory, remoteBranch, base).catch(() => undefined);
+    }
     const head = await deliverySha(directory, base).catch(() => undefined);
     if (!head || !await contains(directory, base, head).catch(() => false)) return false;
     const imported = await importCommit(repo, directory, head).catch(() => false);
@@ -2104,6 +2181,7 @@ export class PatrolService {
       return false;
     }
 
+    if (this.trackRemoteOutage(teamId, task)) return false;
     if (trace.stopRequestedAt && !trace.stopConfirmedAt) {
       if (busy === false) {
         task.trace = { ...trace, stopConfirmedAt: at, lastActivityAt: at };
@@ -2216,7 +2294,7 @@ export class PatrolService {
           return false;
         }
       }
-      if (await this.recoverDelivery(teamId, task)) return true;
+      if (await this.recoverDelivery(teamId, task, issue)) return true;
       this.block(teamId, task, new PatrolBlock('上次操作中断，原会话状态待核实',
         '检查原会话和交付提交后提交恢复说明。'), this.resumeAfterInterruption(task));
       return false;
@@ -2313,7 +2391,7 @@ export class PatrolService {
     const controller = this.taskControllers.get(task.issueId);
     if (!controller || controller.signal.aborted) return;
     const trace = this.traceFor(task);
-    if (trace.stopRequestedAt) return;
+    if (trace.stopRequestedAt || this.trackRemoteOutage(teamId, task)) return;
     await this.sampleWorktree(teamId, task);
     const probe = await this.probeSession(teamId, ownerId, task).catch(() => undefined);
     if (controller.signal.aborted || task.trace?.stopRequestedAt) return;
@@ -2334,6 +2412,7 @@ export class PatrolService {
    * 停止请求未确认前，阻塞事项不得重新派单。确认空闲后才放行退避恢复。
    */
   private async confirmStopBeforeRecovery(teamId: string, ownerId: string, task: Task): Promise<boolean> {
+    if (this.trackRemoteOutage(teamId, task)) return false;
     const trace = task.trace;
     if (trace?.stopConfirmedAt) return true;
     if (!trace?.stopRequestedAt) {
@@ -2380,6 +2459,50 @@ export class PatrolService {
       this.record(teamId, '无法确认原会话停止',
         '保留阻塞记录并转人工；确认会话结束后再提交处理说明，不会自动开第二会话。', task);
     }
+    return false;
+  }
+
+  // A remote lease is owned by the original outbox ID. Disconnection does not
+  // establish that DSH stopped; never spawn a second turn or acknowledge it here.
+  private trackRemoteOutage(teamId: string, task: Task): boolean {
+    const trace = task.trace;
+    if (task.remoteWait && task.phase === 'blocked' && task.blocker?.reason !== task.remoteWait)
+      this.update(teamId, task, { remoteWait: undefined });
+    if (!task.session || !trace || trace.cancelRequestedAt || !trace.sessionProgressKey?.startsWith('remote-outbox:') ||
+        task.session.agentId !== task.runner?.agentId || task.pendingArchive || task.mergeRepair?.pending ||
+        task.phase === 'reviewing' || task.resolution || task.remoteRecoveryPaused) return false;
+    const blocked = task.phase === 'blocked';
+    if (blocked && (!task.blocker || trace.stopRequestedBy !== 'daxe' || !trace.stopRequestedAt ||
+        trace.stall?.kind !== 'no-progress' || !['execution-stalled', 'unknown'].includes(task.blocker.code ?? '') ||
+        task.blocker.resume === 'awaiting_review')) return false;
+    if (!blocked && trace.stopRequestedAt) return false;
+    const now = this.now().getTime();
+    const remote = remoteTurn(this.deps.db, task.session.agentId, task.session.id, now);
+    if (!remote || !trace.sessionProgressKey?.startsWith('remote-outbox:' + remote.id + ':')) return false;
+    if (remote.reason) {
+      if (task.remoteWait !== remote.reason) {
+        this.update(teamId, task, { remoteWait: remote.reason, ...(blocked && task.blocker ? {
+          blocker: { ...task.blocker, reason: remote.reason, suggestion: '保留原会话和工作树，等待桥接恢复。无需重复派单。' },
+        } : {}) });
+        this.record(teamId, '等待远程桥接', remote.reason, task);
+      }
+      return true;
+    }
+    const returned = remote.status === 'done' || (remote.status === 'failed' && remote.missingReply);
+    if (blocked && trace.stopRequestedAt && Date.parse(remote.updatedAt) > Date.parse(trace.stopRequestedAt) &&
+        ((!trace.stopConfirmedAt && remote.status === 'running' && remote.fresh) || returned)) {
+      this.update(teamId, task, {
+        phase: 'working', blocker: undefined, recovery: undefined, remoteWait: undefined,
+        trace: { ...trace, stopRequestedAt: undefined, stopRequestedBy: undefined, stopConfirmedAt: undefined, stall: undefined,
+          lastActivityAt: remote.updatedAt, lastProgressAt: remote.updatedAt,
+          sessionProgressKey: 'remote-outbox:' + remote.id + ':' + remote.updatedAt },
+      });
+      this.record(teamId, '远程原会话恢复', remote.missingReply
+        ? '远端重连后未返回文本，先核对原分支和工作树，再按原会话恢复。'
+        : '原请求已续租或返回，继续跟踪结果并核对交付，不重新派单。', task);
+      return true;
+    }
+    if (task.remoteWait) this.update(teamId, task, { remoteWait: undefined });
     return false;
   }
 
@@ -2651,7 +2774,15 @@ export class PatrolService {
       if (++scanned % 25 === 0) await yieldToEventLoop();
       if (this.controller.signal.aborted || !selected.has(issue.projectId)) continue;
       let task = previous.get(issue.id);
-      if (task && !this.ownsTask(config, task)) continue;
+      if (task && !this.ownsTask(config, task)) {
+        const currentOwner = task.patrolId ? this.config(task.patrolId) : null;
+        if (!currentOwner || !currentOwner.settings.enabled) {
+          this.update(teamId, task, { patrolId: config.id });
+          task = { ...task, patrolId: config.id };
+        } else {
+          continue;
+        }
+      }
       // TAN-11193：上次因离线未能写回的负责人，在后续扫描中补齐；不覆盖用户显式改派。
       if (task?.assigneePending && !this.active.has(issue.id)) this.retryPendingAssignee(teamId, issue, task);
       if (this.active.has(issue.id)) {
@@ -2663,6 +2794,7 @@ export class PatrolService {
       }
       const candidates = this.projectRunners(settings, issue);
       if (task && task.projectId !== issue.projectId) continue;
+      if (task?.phase === 'blocked' && this.trackRemoteOutage(teamId, task) && task.phase === 'blocked') continue;
       if (task && ['working', 'reviewing'].includes(task.phase)) {
         const recovered = await this.inspectRunning(teamId, ownerId, settings, issue, task);
         // 只有通过恢复前对账进入下一阶段（审核/合并/完成/接力）时才继续本轮；否则等待停止确认。
@@ -3460,8 +3592,24 @@ export class PatrolService {
     // 用户或旧版本的自动恢复已排队，让正常流程处理，避免同轮重复派单。
     if (task.resolution && !task.resolutionReceipt?.failure) return;
     const due = recovery.nextRetryAt ? Date.parse(recovery.nextRetryAt) : Number.NaN;
-    if (Number.isFinite(due) && this.now().getTime() < due) return;
+    if (Number.isFinite(due) && this.now().getTime() < due) {
+      this.scheduleSoon(task.patrolId ?? teamId, due - this.now().getTime());
+      return;
+    }
     const attempt = recovery.attempts;
+    // Upgrade interrupted turns from older builds only after the original
+    // request has reached a terminal state. Keep the original retry budget.
+    if (recovery.code === 'unknown' && recovery.mode === 'auto' && task.session &&
+        task.session.agentId === task.runner?.agentId && !task.remoteRecoveryPaused && !task.trace?.cancelRequestedAt &&
+        task.blocker.reason === 'DSH 未返回本次请求的文本回复' && ['ready', 'rework'].includes(task.blocker.resume)) {
+      const remote = remoteTurn(this.deps.db, task.session.agentId, task.session.id, this.now().getTime());
+      if (remote?.status === 'failed' && remote.missingReply && task.trace?.sessionProgressKey?.startsWith('remote-outbox:' + remote.id + ':')) {
+        this.update(teamId, task, { phase: task.blocker.resume, blocker: undefined, activity: undefined,
+          autoResolve: attempt, recovery: { ...recovery, code: 'session-interrupted', nextRetryAt: undefined } });
+        this.record(teamId, '远程回合中断', '原请求已结束，核对工作树并从原会话继续。', task);
+        return;
+      }
+    }
     if (recovery.code === 'unknown' || recovery.code === 'repository-invalid' ||
         (recovery.code === 'network-transient' && attempt === 2 && /^Git 操作失败（(?:clone|fetch)）/.test(task.blocker.reason)) ||
         (recovery.mode === 'manual' && canAutoUnblock(recovery.code))) {
@@ -3854,11 +4002,15 @@ export class PatrolService {
       throw this.mergeRepairBlock(task);
     }
     const agent = this.authorizedAgent(teamId, ownerId, runner);
-    const directory = session.directory || task.worktree;
+    const isRemoteExternal = agent.adapterType === 'external';
+    let directory = session.directory || task.worktree || '';
+    if ((!directory || !(await inspectWorktree(directory, base)).exists) && isRemoteExternal) {
+      directory = await preparePatrolWorktree(this.root, repo, issue.id, base);
+      this.update(teamId, task, { worktree: directory });
+    }
     if (!directory) {
       throw new PatrolBlock('合并返修缺少本地隔离目录', '检查原任务的隔离工作树是否存在后重试。');
     }
-    const isRemoteExternal = agent.adapterType === 'external';
     const remoteBranch = isRemoteExternal
       ? `patrol/${issue.identifier.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}-${issue.id.slice(0, 8)}`
       : undefined;
@@ -4101,7 +4253,7 @@ export class PatrolService {
     if (resume === 'working') resume = 'ready';
     else if (resume === 'reviewing') resume = 'awaiting_review';
     try {
-      const existingDirectory = task.worktree ?? task.session?.directory;
+      const existingDirectory = task.worktree || task.session?.directory || undefined;
       const shortage = this.checkStorage(...(existingDirectory ? [existingDirectory] : []));
       if (shortage) throw new PatrolBlock(shortage, storageFullSuggestion, { failureCode: 'storage-full' });
       // A broken checkout cannot host a repair session. Ask the dispatcher for a
@@ -4168,8 +4320,11 @@ export class PatrolService {
         const previous = auto
           ? (task.session && task.session.agentId === runner.agentId ? task.session : undefined)
           : (task.resolutionSession?.agentId === runner.agentId ? task.resolutionSession : undefined);
-        const worktree = auto ? (task.worktree ?? task.session?.directory) : undefined;
-        const directory = worktree ?? previous?.directory ?? await preparePatrolWorktree(this.root, repo, 'resolution|' + issue.id, base);
+        const worktree = auto ? (task.worktree || task.session?.directory || undefined) : undefined;
+        let directory = worktree || previous?.directory || await preparePatrolWorktree(this.root, repo, 'resolution|' + issue.id, base);
+        if (!(await inspectWorktree(directory, base)).exists) {
+          directory = await preparePatrolWorktree(this.root, repo, 'resolution|' + issue.id, base);
+        }
         // Each issue already has an active-task guard and its own resolution directory.
         // The shared capacity manager controls concurrency; a stalled dispatcher must
         // not hold a global lock across unrelated issues or teams.
@@ -4212,6 +4367,8 @@ export class PatrolService {
           ...(manualResolution ? {
             recovery: undefined,
             handoffCount: 0,
+            accountRelayCount: 0,
+            accountRelay: undefined,
             ...(task.handoff?.status === 'blocked' ? { handoff: undefined } : {}),
           } : {}),
           resolutionReceipt: { ...task.resolutionReceipt, status: 'resolved',
@@ -4309,7 +4466,12 @@ export class PatrolService {
             throw new PatrolBlock('升级配置与原执行模型相同', '为返修指定更强的模型或其他智能体。');
           }
           let agent = this.authorizedAgent(teamId, ownerId, runner);
-          const directory = same?.directory ?? task.worktree ?? task.session?.directory ?? await preparePatrolWorktree(this.root, repo, issue.id, base);
+          let directory = same?.directory || task.worktree || task.session?.directory || await preparePatrolWorktree(this.root, repo, issue.id, base);
+          if (!(await inspectWorktree(directory, base)).exists) {
+            directory = await preparePatrolWorktree(this.root, repo, issue.id, base);
+            this.update(teamId, task, { worktree: directory });
+            this.record(teamId, '自动重建隔离工作树', `原目录缺失或无效，已按基线 ${base.slice(0, 12)} 重建中转目录。`, task);
+          }
           if (!await sameRepository(repo, directory)) {
             this.record(teamId, '隔离目录已脱离项目仓库', '按独立仓库继续，交付时再把提交取回项目仓库。', task);
           }
@@ -4336,11 +4498,123 @@ export class PatrolService {
           }
           const priorHead = task.head ?? base;
           if (escalating && task.session) this.update(teamId, task, { pastSessions: [...(task.pastSessions ?? []), task.session], session: undefined });
-          const extraNote = settings.instructions?.trim() ? `\n\n额外指令备注：${settings.instructions.trim()}` : '';
+          let extraNote = settings.instructions?.trim() ? `\n\n额外指令备注：${settings.instructions.trim()}` : '';
+          const incidentAt = same && agent.adapterType === 'external' && task.recovery
+            ? readRemoteLoad(this.deps.db, same.agentId, this.now().getTime())?.incidentAt : undefined;
+          if (incidentAt && this.now().getTime() - Date.parse(incidentAt) < 3600000) {
+            extraNote += '\n远程宿主近期中断过。先核对已有修改、提交和测试进程，保留未提交工作。复跑验证前先检查最新 origin/dev 是否已修复失败用例或内存问题，优先用已修复版本分批验证，避免重复启动高内存测试。';
+          }
           let attemptRunner = runner;
           let attemptAgent = agent;
           let attemptSession = same;
           let activeHandoff = preparedHandoff;
+          // TAN-11216：账号接力状态（任务级计数持久化；本轮流中继上下文保存在闭包）。
+          const relayScope = `account-relay:patrol:${this.teamOf(teamId)}:${issue.id}`;
+          const relayPolicy = this.accountRelay.policyFor(teamId, issue.projectId);
+          let attemptProfileId: string | undefined = attemptRunner.accountProfileId ?? task.accountProfileId;
+          let relayCount = task.accountRelayCount ?? 0;
+          let activeRelayMode: AccountRelayMode | undefined;
+          let pendingNativeHandoff: HandoffRecord | undefined;
+          let relayMeta: AccountRelayAuditEvent | undefined;
+          if (relayPolicy?.enabled) {
+            const preferred = attemptRunner.accountProfileId ?? task.accountProfileId;
+            const initialSelection = this.accountRelay.select({
+              policy: relayPolicy,
+              sessionKey: relayScope,
+              taskId: issue.id,
+              teamId,
+              issueId: issue.id,
+              ...(preferred ? { currentProfileId: preferred } : {}),
+              relayCount,
+              now: this.now(),
+            });
+            if (!initialSelection.ok) {
+              const sourceProfile = preferred ? this.accountRelay.profile(preferred) : undefined;
+              const event = buildAccountRelayAudit({
+                sourceProfileId: sourceProfile?.id ?? preferred ?? null,
+                sourceProfileLabel: sourceProfile?.label ?? preferred ?? '默认账号',
+                sourceProvider: sourceProfile?.provider ?? attemptAgent.adapterType ?? null,
+                faultCode: 'quota-exhausted',
+                mode: 'cross-tool-handoff',
+                result: 'exhausted',
+                earliestResetAt: initialSelection.earliestResetAt,
+                sourceCooldownUntil: sourceProfile?.cooldownUntil ?? null,
+                leaseEpoch: task.lease?.epoch ?? null,
+                relayIndex: relayCount,
+                reason: initialSelection.message,
+              });
+              this.update(teamId, task, {
+                accountRelayCount: relayCount,
+                accountRelay: {
+                  count: relayCount,
+                  lastFaultCode: 'quota-exhausted',
+                  lastMode: 'cross-tool-handoff',
+                  earliestResetAt: initialSelection.earliestResetAt ?? null,
+                  lastEvent: event,
+                },
+              });
+              this.recordAccountRelayAudit(teamId, issue, task, event);
+              const earliest = initialSelection.earliestResetAt;
+              const reason = `账号接力：${initialSelection.message}${earliest ? `（重置时间：${earliest}）` : ''}`;
+              const suggestion = earliest
+                ? '等待账号恢复后自动重试；也可切换账号或人工重置。'
+                : '请人工重置或重新登录账号后恢复轮巡。';
+              if (earliest) {
+                this.block(teamId, task, new PatrolBlock(reason, suggestion, {
+                  failureCode: 'quota-exhausted',
+                  retryAfterMs: Math.max(0, Date.parse(earliest) - this.now().getTime()),
+                }), this.recoverableStage(resume));
+              } else {
+                this.blockManual(teamId, task, reason, suggestion, this.recoverableStage(resume));
+              }
+              return;
+            }
+            const selected = initialSelection.profile;
+            attemptProfileId = selected.id;
+            const selectedAgentId = selected.agentId ?? attemptRunner.agentId;
+            if (selectedAgentId !== attemptRunner.agentId) {
+              attemptRunner = { ...attemptRunner, agentId: selectedAgentId, accountProfileId: selected.id };
+              delete attemptRunner.model;
+              delete attemptRunner.effort;
+              attemptAgent = this.authorizedAgent(teamId, ownerId, attemptRunner);
+              if (attemptSession && attemptSession.agentId !== attemptAgent.id) {
+                // 初始自动选号跨工具：保留旧工作树与上下文，改为新会话 Handoff。
+                const initialWorktree = await inspectWorktree(directory, task.base ?? base).catch(() => ({
+                  exists: false,
+                  directory,
+                  dirty: false,
+                  uncommittedFiles: [],
+                }));
+                activeHandoff = buildAccountRelayHandoffRecord({
+                  issue: {
+                    id: issue.id,
+                    identifier: issue.identifier,
+                    title: issue.title,
+                    projectId: issue.projectId,
+                    projectName: issue.projectName,
+                  },
+                  originalSession: {
+                    id: attemptSession.id,
+                    agentId: attemptSession.agentId,
+                    directory: attemptSession.directory,
+                  },
+                  repository: repo,
+                  worktree: initialWorktree,
+                  branch: 'dev',
+                  base: task.base ?? base,
+                  leaseEpoch: (task.lease?.epoch ?? 0) + 1,
+                  reason: '账号接力策略选定其他工具的可用账号，保留工作树并注入 Handoff 上下文。',
+                  faultCode: 'quota-exhausted',
+                  now: this.now(),
+                  status: 'prepared',
+                });
+                attemptSession = undefined;
+                activeRelayMode = 'cross-tool-handoff';
+              }
+            } else {
+              attemptRunner = { ...attemptRunner, accountProfileId: selected.id };
+            }
+          }
           let switches = 0;
           const attempted = new Set<string>([lineId(this.runnerLine(teamId, attemptRunner) ?? {
             teamId, agentId: attemptRunner.agentId, provider: '', account: '', model: attemptRunner.model ?? '',
@@ -4380,6 +4654,7 @@ export class PatrolService {
               if (!this.updateWithLease(teamId, task, lease.token, {
                 phase: 'working', attemptedAt: dispatchStartedAt, worktree: directory, base: task.base ?? base,
                 agentName: attemptAgent.name, runner: attemptRunner, activity: { agentName: attemptAgent.name, runner: attemptRunner },
+                accountProfileId: attemptProfileId, accountRelayCount: relayCount,
                 trace: { lastActivityAt: dispatchStartedAt,
                   ...(task.trace?.stopConfirmedAt ? { stopConfirmedAt: task.trace.stopConfirmedAt } : {}),
                   ...(dispatchStamp ? { worktree: dispatchStamp.key } : {}) },
@@ -4415,6 +4690,18 @@ export class PatrolService {
                     session, runner: applied,
                     ...(isHandoffTurn && activeHandoff ? { handoff: activeHandoff } : {}),
                   }, '执行 onSession 更新');
+                  if (relayMeta && !relayMeta.sessionRef) {
+                    const activeEvent = buildAccountRelayAudit({
+                      ...relayMeta,
+                      sessionRef: session.id,
+                      leaseEpoch: lease.epoch,
+                      result: 'succeeded',
+                    });
+                    relayMeta = activeEvent;
+                    this.recordAccountRelayAudit(teamId, issue, task, activeEvent, {
+                      action: '账号接力：新会话已建立',
+                    });
+                  }
                 },
                 onStarted: (applied) => {
                   const startedAt = this.now().toISOString();
@@ -4451,6 +4738,324 @@ export class PatrolService {
                 }
                 this.revokeTaskLease(teamId, task, '等待并发名额，暂未启动执行');
                 throw error;
+              }
+              // TAN-11216：账号级故障（quota/rate/403）由 AccountRelayScheduler 统一编排。
+              const profileFailure = classifyProfileFailure(error);
+              const relayFault = profileFailure.fault;
+              const failureText = message(error);
+              const relayBusy = /仍在运行|still running|已有.{0,12}(?:执行|回合)|session.{0,8}busy/i.test(failureText);
+              const relayAbortish =
+                error instanceof PatrolStalled ||
+                error instanceof PatrolCancelled ||
+                (error instanceof Error && /^(TimeoutError|AbortError|CanceledError)$/i.test(error.name));
+
+              // 分支 A 失败降级：原生 resume 失败（会话损坏/模型不兼容等）→ 同目标账号新会话 + 上下文 Handoff。
+              if (
+                activeRelayMode === 'native-resume' &&
+                attemptSession &&
+                pendingNativeHandoff &&
+                relayFault !== 'quota-exhausted' &&
+                relayFault !== 'rate-limited' &&
+                relayFault !== 'permission-denied' &&
+                relayFault !== 'credentials-missing' &&
+                !relayBusy &&
+                !relayAbortish
+              ) {
+                const handoff = pendingNativeHandoff;
+                const previous = relayMeta;
+                const fallbackEvent = buildAccountRelayAudit({
+                  sourceProfileId: previous?.sourceProfileId ?? null,
+                  sourceProfileLabel: previous?.sourceProfileLabel ?? '未知账号',
+                  sourceProvider: previous?.sourceProvider ?? null,
+                  targetProfileId: previous?.targetProfileId ?? attemptProfileId ?? null,
+                  targetProfileLabel: previous?.targetProfileLabel ?? null,
+                  targetProvider: previous?.targetProvider ?? null,
+                  faultCode: previous?.faultCode ?? 'quota-exhausted',
+                  mode: 'cross-tool-handoff',
+                  result: 'succeeded',
+                  fallbackFrom: 'native-resume',
+                  earliestResetAt: null,
+                  sourceCooldownUntil: previous?.sourceCooldownUntil ?? null,
+                  sessionRef: null,
+                  leaseEpoch: lease.epoch + 1,
+                  relayIndex: previous?.relayIndex ?? relayCount,
+                  targetAgentId: attemptAgent.id,
+                  handoffId: handoff.id,
+                  reason: `原生 Resume 失败（${failureText.slice(0, 200)}），自动降级为上下文 Handoff`,
+                });
+                pendingNativeHandoff = undefined;
+                activeHandoff = handoff;
+                attemptSession = undefined;
+                activeRelayMode = 'cross-tool-handoff';
+                relayMeta = fallbackEvent;
+                if (!this.updateWithLease(teamId, task, lease.token, {
+                  handoff,
+                  accountRelayCount: relayCount,
+                  accountProfileId: attemptProfileId,
+                  accountRelay: {
+                    count: relayCount,
+                    lastFaultCode: fallbackEvent.faultCode,
+                    lastMode: 'cross-tool-handoff',
+                    earliestResetAt: null,
+                    lastEvent: fallbackEvent,
+                  },
+                }, '账号接力降级上下文 Handoff')) return;
+                this.recordAccountRelayAudit(teamId, issue, task, fallbackEvent);
+                continue;
+              }
+
+              // 403 风控 / 401 凭据失效：立即熔断并转人工，绝不继续换号硬撞。
+              if (
+                attemptProfileId &&
+                (relayFault === 'permission-denied' || relayFault === 'credentials-missing')
+              ) {
+                const source = this.accountRelay.profile(attemptProfileId);
+                if (source) {
+                  const recorded = this.accountRelay.recordFailure(attemptProfileId, error, {
+                    sessionKey: relayScope,
+                    taskId: issue.id,
+                    deviceId: source.deviceId,
+                    ...(relayPolicy ? { policy: relayPolicy } : {}),
+                    relayCount,
+                    fault: relayFault,
+                    now: this.now(),
+                  });
+                  const riskEvent = buildAccountRelayAudit({
+                    sourceProfileId: source.id,
+                    sourceProfileLabel: source.label,
+                    sourceProvider: source.provider,
+                    faultCode: relayFault === 'permission-denied' ? 'risk-blocked' : 'auth-expired',
+                    mode: 'cross-tool-handoff',
+                    result: 'failed',
+                    earliestResetAt: null,
+                    sourceCooldownUntil: recorded.lifecycle?.cooldownUntil ?? null,
+                    leaseEpoch: lease.epoch,
+                    relayIndex: relayCount,
+                    reason: '403 风控/权限拒绝或 401 凭据失效：已熔断并转人工，不触发账号接力',
+                  });
+                  this.revokeTaskLease(teamId, task, '账号风控/凭据熔断');
+                  this.update(teamId, task, {
+                    accountRelayCount: relayCount,
+                    accountProfileId: attemptProfileId,
+                    accountRelay: {
+                      count: relayCount,
+                      lastFaultCode: riskEvent.faultCode,
+                      lastMode: 'cross-tool-handoff',
+                      earliestResetAt: null,
+                      lastEvent: riskEvent,
+                    },
+                  });
+                  this.recordAccountRelayAudit(teamId, issue, task, riskEvent, {
+                    action: '账号风控熔断',
+                  });
+                  this.blockManual(
+                    teamId,
+                    task,
+                    `账号风控熔断（${source.label}）：${failureText}`,
+                    '立即停止换号重试；请人工确认风控/权限或重新登录探测成功后再恢复轮巡。',
+                    this.recoverableStage(resume),
+                  );
+                  return;
+                }
+              }
+
+              // 分支 B 跨工具 Handoff / 分支 A 同工具原生 Resume。
+              if (
+                attemptProfileId &&
+                (relayFault === 'quota-exhausted' || relayFault === 'rate-limited')
+              ) {
+                const source = this.accountRelay.profile(attemptProfileId);
+                if (source) {
+                  const policyApplicable = Boolean(
+                    relayPolicy?.enabled && relayPolicy.allowedErrorCodes?.includes(relayFault),
+                  );
+                  if (!policyApplicable) {
+                    // 不命中策略白名单：只记录该账号健康状态，不自动换号。
+                    this.accountRelay.recordFailure(attemptProfileId, error, {
+                      sessionKey: relayScope,
+                      taskId: issue.id,
+                      deviceId: source.deviceId,
+                      ...(relayPolicy ? { policy: relayPolicy } : {}),
+                      relayCount,
+                      fault: relayFault,
+                      now: this.now(),
+                    });
+                  } else if (relayPolicy) {
+                    const failureResult = this.accountRelay.recordFailure(attemptProfileId, error, {
+                      sessionKey: relayScope,
+                      taskId: issue.id,
+                      deviceId: source.deviceId,
+                      policy: relayPolicy,
+                      relayCount,
+                      fault: relayFault,
+                      now: this.now(),
+                    });
+                    const sourceCooldown = failureResult.lifecycle?.cooldownUntil ?? failureResult.earliestResetAt ?? null;
+                    const selection = this.accountRelay.select({
+                      policy: relayPolicy,
+                      sessionKey: relayScope,
+                      taskId: issue.id,
+                      teamId,
+                      issueId: issue.id,
+                      currentProfileId: attemptProfileId,
+                      currentProvider: source.provider,
+                      errorCode: relayFault,
+                      relayCount,
+                      now: this.now(),
+                    });
+                    const sourceBase = {
+                      sourceProfileId: source.id,
+                      sourceProfileLabel: source.label,
+                      sourceProvider: source.provider,
+                      faultCode: relayFault,
+                      sourceCooldownUntil: sourceCooldown,
+                    };
+                    if (!selection.ok) {
+                      const earliest = selection.earliestResetAt;
+                      const exhaustedEvent = buildAccountRelayAudit({
+                        ...sourceBase,
+                        mode: 'cross-tool-handoff',
+                        result: 'exhausted',
+                        earliestResetAt: earliest,
+                        leaseEpoch: lease.epoch,
+                        relayIndex: relayCount,
+                        reason: selection.message,
+                      });
+                      this.revokeTaskLease(teamId, task, `账号接力：${selection.reason}`);
+                      this.update(teamId, task, {
+                        accountRelayCount: relayCount,
+                        accountRelay: {
+                          count: relayCount,
+                          lastFaultCode: relayFault,
+                          lastMode: 'cross-tool-handoff',
+                          earliestResetAt: earliest ?? null,
+                          lastEvent: exhaustedEvent,
+                        },
+                      });
+                      this.recordAccountRelayAudit(teamId, issue, task, exhaustedEvent);
+                      const reason = `账号接力：${selection.message}${earliest ? `（重置时间：${earliest}）` : ''}`;
+                      const suggestion = earliest
+                        ? '等待账号恢复后自动重试；也可切换账号或人工重置。'
+                        : '请人工重置或重新登录账号后恢复轮巡。';
+                      if (earliest) {
+                        this.block(teamId, task, new PatrolBlock(reason, suggestion, {
+                          failureCode: relayFault,
+                          retryAfterMs: Math.max(0, Date.parse(earliest) - this.now().getTime()),
+                        }), this.recoverableStage(resume));
+                      } else {
+                        this.blockManual(teamId, task, reason, suggestion, this.recoverableStage(resume));
+                      }
+                      return;
+                    }
+                    const target = selection.profile;
+                    const targetAgentId = target.agentId ?? attemptAgent.id;
+                    const targetAgent = this.authorizedAgent(teamId, ownerId, {
+                      agentId: targetAgentId,
+                      permission: attemptRunner.permission,
+                    });
+                    const sourceSession = attemptSession ?? task.session;
+                    const nativeCandidate = sourceSession?.id;
+                    const sameTool =
+                      target.provider === source.provider &&
+                      (target.provider === 'codex' ||
+                        target.provider === 'antigravity' ||
+                        target.provider === 'claude');
+                    const mode: AccountRelayMode =
+                      sameTool && nativeCandidate ? 'native-resume' : 'cross-tool-handoff';
+                    const handoffWorktree = await inspectWorktree(directory, task.base ?? base).catch(() => ({
+                      exists: false,
+                      directory,
+                      dirty: false,
+                      uncommittedFiles: [] as string[],
+                    }));
+                    const errorTail = (error as { tailOutput?: unknown } | null)?.tailOutput;
+                    const conversationSummary =
+                      typeof errorTail === 'string' && errorTail.trim() ? errorTail : failureText;
+                    const nextEpoch = lease.epoch + 1;
+                    const handoffRecord = buildAccountRelayHandoffRecord({
+                      issue: {
+                        id: issue.id,
+                        identifier: issue.identifier,
+                        title: issue.title,
+                        projectId: issue.projectId,
+                        projectName: issue.projectName,
+                      },
+                      originalSession: {
+                        id: sourceSession?.id ?? 'unknown',
+                        agentId: sourceSession?.agentId ?? attemptAgent.id,
+                        directory: sourceSession?.directory ?? directory,
+                      },
+                      repository: repo,
+                      worktree: handoffWorktree,
+                      branch: 'dev',
+                      base: task.base ?? base,
+                      leaseEpoch: nextEpoch,
+                      reason: `账号 ${relayFault} 触发安全接力；旧执行进程已结束，保留工作树与未提交改动。`,
+                      faultCode: relayFault,
+                      conversationSummary,
+                      now: this.now(),
+                      status: 'prepared',
+                    });
+                    const switchEvent = buildAccountRelayAudit({
+                      ...sourceBase,
+                      targetProfileId: target.id,
+                      targetProfileLabel: target.label,
+                      targetProvider: target.provider,
+                      mode,
+                      result: 'succeeded',
+                      earliestResetAt: null,
+                      sessionRef: mode === 'native-resume' ? nativeCandidate ?? null : null,
+                      leaseEpoch: nextEpoch,
+                      relayIndex: relayCount + 1,
+                      targetAgentId,
+                      handoffId: handoffRecord.id,
+                    });
+                    relayCount += 1;
+                    const switched = this.updateWithLease(teamId, task, lease.token, {
+                      accountRelayCount: relayCount,
+                      accountProfileId: target.id,
+                      ...(mode === 'cross-tool-handoff' ? { handoff: handoffRecord } : {}),
+                      accountRelay: {
+                        count: relayCount,
+                        lastFaultCode: relayFault,
+                        lastMode: mode,
+                        earliestResetAt: null,
+                        lastEvent: switchEvent,
+                      },
+                    }, '账号接力切换目标账号');
+                    if (!switched) return;
+                    attemptProfileId = target.id;
+                    if (targetAgentId === attemptRunner.agentId) {
+                      attemptRunner = { ...attemptRunner, accountProfileId: target.id };
+                    } else {
+                      attemptRunner = { ...attemptRunner, agentId: targetAgentId, accountProfileId: target.id };
+                      delete attemptRunner.model;
+                      delete attemptRunner.effort;
+                    }
+                    attemptAgent = targetAgent;
+                    relayMeta = switchEvent;
+                    if (mode === 'native-resume') {
+                      const baseSession = attemptSession ?? task.session;
+                      if (baseSession) {
+                        attemptSession = {
+                          id: baseSession.id,
+                          agentId: targetAgentId,
+                          directory: baseSession.directory,
+                        };
+                      }
+                      pendingNativeHandoff = handoffRecord;
+                      activeHandoff = undefined;
+                      activeRelayMode = 'native-resume';
+                    } else {
+                      attemptSession = undefined;
+                      activeHandoff = handoffRecord;
+                      pendingNativeHandoff = undefined;
+                      activeRelayMode = 'cross-tool-handoff';
+                    }
+                    this.recordAccountRelayAudit(teamId, issue, task, switchEvent);
+                    continue;
+                  }
+                }
               }
               if (attemptSession && isSessionUnrecoverable(error)) {
                 const verifyProbe = await this.probeSession(teamId, ownerId, task).catch(() => undefined);
@@ -4549,6 +5154,18 @@ export class PatrolService {
           if (reconciledAdvance) {
             resume = reconciledAdvance;
           } else if (result) {
+            if (attemptProfileId) {
+              try {
+                this.accountRelay.recordSuccess(attemptProfileId);
+              } catch {
+                // 账号健康回写失败不能推翻已经收到的执行结果。
+              }
+            }
+            try {
+              this.accountRelay.release(relayScope, { keepSticky: true });
+            } catch {
+              // 调度器租约释放失败由过期时间兜底。
+            }
             if (activeLeaseToken && !this.hasActiveLease(teamId, task.issueId, activeLeaseToken)) {
               this.rejectStaleWrite(teamId, task, activeLeaseToken, '旧执行器完成回写');
               return;
@@ -4611,7 +5228,8 @@ export class PatrolService {
           return;
         }
         const chosen = settings.reviewer === 'dispatch' ? settings.dispatch : settings.reviewer;
-        const head = task.head ?? (task.session ? await deliverySha(task.session.directory, base) : undefined);
+        const reviewDir = task.worktree || task.session?.directory || '';
+        const head = task.head ?? (reviewDir ? await deliverySha(reviewDir, base) : undefined);
         if (!head) throw new PatrolBlock('没有可审核的交付提交', '核对原会话和完整交付 SHA。');
         const remoteContainsHead = await contains(repo, head, base);
         const verificationEvidence = buildVerificationEvidence(task, head, remoteContainsHead);
@@ -4842,7 +5460,7 @@ export class PatrolService {
           mergeDiagnosis: undefined, recovery: undefined });
         this.record(patrolId, '已合并到 dev', `远端确认包含 ${evidence.head} · ${result.merged}`, task);
         this.notify(patrolId, { kind: 'merge', issueId: issue.id, key: 'merge|' + result.merged });
-        this.notify(patrolId, { kind: 'dependency', issueId: issue.id, key: 'dependency|' + result.merged });
+        this.notify(teamId, { kind: 'dependency', issueId: issue.id, key: 'dependency|' + result.merged });
         resume = 'merged';
       }
       if (resume === 'merged') {
@@ -4902,7 +5520,7 @@ export class PatrolService {
       }
       if (reason instanceof PatrolCancelled || error instanceof PatrolCancelled ||
           (controller.signal.aborted && task.trace?.cancelRequestedAt)) {
-        const directory = task.worktree ?? task.session?.directory;
+        const directory = task.worktree || task.session?.directory || undefined;
         const head = directory ? await headCommit(directory).catch(() => undefined) : undefined;
         if (head && head !== task.base) {
           const at = this.now().toISOString();
@@ -4930,7 +5548,7 @@ export class PatrolService {
       if (timedOut || /未收到可核实的会话回执/.test(message(error))) {
         // 超时/回执丢失后先核对工作树的干净提交；有交付就进入审核，不把已落盘的成果当失败。
         const idle = await this.sessionIdleForDelivery(teamId, ownerId, task);
-        if (idle && task.phase === 'working' && await this.recoverDelivery(patrolId, task)) return;
+        if (idle && task.phase === 'working' && await this.recoverDelivery(patrolId, task, issue)) return;
         if (!timedOut) {
           this.block(patrolId, task, error, this.recoverableStage(resume));
           return;
@@ -4955,6 +5573,11 @@ export class PatrolService {
       }
       this.block(patrolId, task, error, this.recoverableStage(resume));
     } finally {
+      try {
+        this.accountRelay.release(`account-relay:patrol:${this.teamOf(teamId)}:${issue.id}`, { keepSticky: true });
+      } catch {
+        // 账号接力租约即使释放失败也由过期/后续释放兜底。
+      }
       if (this.activeTasks.get(issue.id) === task) this.activeTasks.delete(issue.id);
       if (this.taskControllers.get(issue.id) === controller) this.taskControllers.delete(issue.id);
       this.traceWrites.delete(teamId + '|' + issue.id);

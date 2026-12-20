@@ -1,2 +1,3 @@
 /* TAN-11227 路由按需样式入口：由 apps/web/scripts/build.mjs 编译到 dist/styles/。 */
 @import './partials/agents.css';
+@import './partials/account-pool.css';

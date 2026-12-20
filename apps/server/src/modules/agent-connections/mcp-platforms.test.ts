@@ -14,7 +14,7 @@ test('TAN-11172：五个原生客户端都有明确的能力矩阵与未验证�
     items.map((item) => item.platform),
     [...MCP_PLATFORM_IDS],
   );
-  for (const platform of ['codex', 'claude', 'antigravity', 'gemini', 'workbuddy'] as const) {
+  for (const platform of ['codex', 'claude', 'antigravity', 'gemini', 'grok', 'workbuddy'] as const) {
     const item = mcpPlatformForAgent(platform);
     assert.ok(item, `${platform} 缺少能力矩阵`);
     assert.equal(item.platform, platform);
@@ -25,6 +25,7 @@ test('TAN-11172：五个原生客户端都有明确的能力矩阵与未验证�
   }
   assert.equal(mcpPlatformForAgent('deepseek-harness')?.platform, 'dsh');
   assert.equal(canonicalMcpPlatform('claude-code'), 'claude');
+  assert.equal(canonicalMcpPlatform('grok-build'), 'grok');
   assert.equal(mcpPlatformForAgent('custom-cli'), null);
 });
 
@@ -68,4 +69,47 @@ test('TAN-11172：WorkBuddy 没有原生 MCP 运行时证据时保持尚未验�
   assert.equal(workbuddy.safeReload, 'unsupported');
   assert.equal(workbuddy.verification, 'unsupported');
   assert.match(workbuddy.unverifiedReason, /尚未验证/);
+});
+
+test('Grok 识别原生 server__tool 与 Daxe tool 前缀，且未收到回报时不得显示已验证', () => {
+  const grok = mcpPlatformForAgent('grok');
+  assert.ok(grok);
+  assert.equal(grok.onDemandInjection, true);
+  assert.equal(grok.safeReload, 'new_session');
+  assert.equal(grok.verification, 'client_report_required');
+  assert.match(grok.onDemandInjectionNote, /mcpServers/);
+  const tools = classifyPlatformTools('grok', [
+    'daxe__get_workspace_info',
+    'daxe__search_issues',
+    'daxe_memory__search_team_memory',
+    'mcp__daxe__list_agents',
+  ]);
+  assert.equal(tools.belongsToDaxe, true);
+  assert.deepEqual(tools.keyToolsMissing, []);
+  assert.deepEqual(tools.keyToolsFound, ['get_workspace_info', 'search_issues', 'list_agents']);
+});
+
+test('TAN-11242：Trae 能力矩阵、工具前缀与未验证语义齐全', () => {
+  const trae = mcpPlatformForAgent('trae');
+  assert.ok(trae);
+  assert.equal(trae.platform, 'trae');
+  assert.equal(trae.label, 'Trae');
+  assert.equal(trae.onDemandInjection, true);
+  assert.equal(trae.safeReload, 'new_session');
+  assert.equal(trae.verification, 'client_report_required');
+  assert.match(trae.onDemandInjectionNote, /mcpServers/);
+  assert.match(trae.onDemandInjectionNote, /\.trae\/mcp\.json/);
+  assert.equal(canonicalMcpPlatform('traecli'), 'trae');
+  assert.equal(canonicalMcpPlatform('trae-cli'), 'trae');
+  const tools = classifyPlatformTools('trae', [
+    'mcp__daxe__get_workspace_info',
+    'daxe_memory__list_agents',
+    'daxe__search_issues',
+    'mcp_daxe_claim_issue',
+    'other_tool',
+  ]);
+  assert.equal(tools.belongsToDaxe, true);
+  assert.deepEqual(tools.keyToolsMissing, []);
+  assert.deepEqual(tools.keyToolsFound, ['get_workspace_info', 'search_issues', 'list_agents']);
+  assert.ok(tools.unrecognized.includes('other_tool'));
 });

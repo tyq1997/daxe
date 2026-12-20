@@ -25,7 +25,7 @@ test('失败原因码稳定：瞬断/限流/仓库锁/依赖/权限/凭据/用�
   const cases: Array<[string, string, string]> = [
     ['fetch failed: ECONNRESET', 'network-transient', 'auto'],
     // Gitee 在 Windows schannel 下的 TLS 握手失败属瞬时网络故障，不能按 unknown 消耗返修次数。
-    [`Git 操作失败（fetch）：fatal: unable to access 'https://gitee.com/ExampleTeam/sample.git/': schannel: failed to receive handshake, SSL/TLS connection failed`, 'network-transient', 'auto'],
+    [`Git 操作失败（fetch）：fatal: unable to access 'https://gitee.com/Tanyongquan/daex.git/': schannel: failed to receive handshake, SSL/TLS connection failed`, 'network-transient', 'auto'],
     // Antigravity 模型探测要联网拉取，实测 12-48 秒，超时后报 Command failed，应可重试而不是消耗返修次数。
     [`Command failed: C:\\Users\\x\\AppData\\Local\\agy\\bin\\agy.exe models`, 'network-transient', 'auto'],
     ['429 Too Many Requests', 'rate-limited', 'auto'],
@@ -58,6 +58,67 @@ test('限流遵循服务端等待时间，消息与响应头都能解析', () =>
     headers: { 'retry-after': '7' },
   }));
   assert.equal(fromHeaders.retryAfterMs, 7_000);
+});
+
+test('TAN-11214：403 风控/401 登录过期/额度耗尽/限流严格区分，并解析 resetAt', () => {
+  const now = new Date('2026-12-20T00:00:00.000Z');
+  const quota = classifyFailure(
+    new Error(
+      'HTTP 429 {"error":{"type":"insufficient_quota","message":"quota exceeded; reset_at: 2026-12-20T08:00:00Z"}}',
+    ),
+    now,
+  );
+  assert.equal(quota.code, 'quota-exhausted');
+  assert.equal(quota.mode, 'manual');
+  assert.equal(quota.faultCode, 'quota-exhausted');
+  assert.equal(quota.resetAt, '2026-12-20T08:00:00.000Z');
+
+  const rate = classifyFailure(new Error('HTTP 429 Too Many Requests; Retry-After: 90'), now);
+  assert.equal(rate.code, 'rate-limited');
+  assert.equal(rate.mode, 'auto');
+  assert.equal(rate.faultCode, 'rate-limited');
+  assert.equal(rate.retryAfterMs, 90_000);
+  assert.equal(rate.resetAt, '2026-12-20T00:01:30.000Z');
+
+  const weekly = classifyFailure(
+    new Error("You've reached your weekly limit. Resets in 2d 3h."),
+    now,
+  );
+  assert.equal(weekly.code, 'quota-exhausted');
+  assert.equal(weekly.resetAt, '2026-12-22T03:00:00.000Z');
+
+  const expired = classifyFailure(new Error('HTTP 401 Unauthorized: login expired'), now);
+  assert.equal(expired.code, 'credentials-missing');
+  assert.equal(expired.mode, 'manual');
+  assert.equal(expired.faultCode, 'credentials-missing');
+  assert.equal(expired.resetAt, undefined);
+
+  // 即使同一个 403 回执里夹带 rate limit / Retry-After，也必须按风控熔断处理。
+  const forbidden = classifyFailure(
+    new Error(
+      'HTTP 403 Forbidden: account disabled due to Terms of Service violation; rate limit exceeded; Retry-After: 60',
+    ),
+    now,
+  );
+  assert.equal(forbidden.code, 'permission-denied');
+  assert.equal(forbidden.mode, 'manual');
+  assert.equal(forbidden.faultCode, 'permission-denied');
+  assert.equal(forbidden.resetAt, undefined);
+
+  assert.equal(
+    classifyFailure(new Error('Country, region, or territory not supported'), now).code,
+    'permission-denied',
+  );
+  // 适配器已经给出结构化故障码时，以结构化信号为准。
+  const structured = classifyFailure(
+    Object.assign(new Error('opaque upstream failure'), {
+      faultCode: 'rate-limited',
+      resetAt: '2026-12-20T01:00:00Z',
+    }),
+    now,
+  );
+  assert.equal(structured.code, 'rate-limited');
+  assert.equal(structured.resetAt, '2026-12-20T01:00:00.000Z');
 });
 
 test('虚拟时钟下按 30 秒、2 分钟、5 分钟加抖动退避，第 4 次失败后耗尽', () => {

@@ -19,8 +19,34 @@ import { CodexMemoryTrust } from './CodexMemoryTrust.tsx';
 import { createApiClient } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
 import { WorkBuddyCliLogin } from './WorkBuddyCliLogin.tsx';
+import { GrokLoginGuide } from './GrokLoginGuide.tsx';
+import { ChatAgentIcon } from '../chat/ChatAgentIcon.tsx';
 import { AgentMemoryImportFields, useAgentMemoryImport, type AgentMemoryImport } from './AgentMemoryImport.tsx';
-import { remotePrompt, type DshRelay } from './remote-bootstrap.ts';
+import {
+  remoteAntigravityCommand,
+  remoteAntigravityPrompt,
+  remoteCodexCommand,
+  remoteCodexLoginCommand,
+  remoteCodexPrompt,
+  remotePrompt,
+  remoteTraeCommand,
+  remoteTraeLoginCommand,
+  remoteTraePrompt,
+  remoteWorkBuddyCommand,
+  remoteWorkBuddyLoginCommand,
+  remoteWorkBuddyPrompt,
+  type DshRelay,
+  type RemoteWorkBuddyCommands,
+} from './remote-bootstrap.ts';
+import { useRemoteLogin } from './remote-login.ts';
+import { RemoteLoginPanel } from './RemoteLoginPanel.tsx';
+import {
+  REMOTE_PLATFORM_OPTIONS,
+  isRemoteLoginPlatform,
+  remoteLoginPlatformLabel,
+  remotePlatformOption,
+  type RemoteBridgePlatform,
+} from './remote-platforms.ts';
 import { agentTeamHeaders } from './team-auth.ts';
 import {
   AGY_MODE_LABEL,
@@ -50,8 +76,6 @@ import type {
   OpenClawProfileResponse,
   OpenClawVerifyResponse,
 } from './types.ts';
-
-const GROK_IMPORT_LABEL = 'Grok（暂不可用）';
 
 const CUSTOM_PLATFORMS = [
   { id: 'custom', label: '自定义命令' },
@@ -130,11 +154,21 @@ export function AgentForm({
   const [localWizardIndex, setLocalWizardIndex] = useState(0);
   const [localWizardError, setLocalWizardError] = useState('');
   const [batchMessage, setBatchMessage] = useState('');
+  const [grokChecking, setGrokChecking] = useState(false);
+  const [grokDetected, setGrokDetected] = useState<string>('unknown');
+  const [grokDetail, setGrokDetail] = useState<string | null>(null);
   const [addMode, setAddMode] = useState<'local' | 'remote' | 'other'>(initial?.platformId ? 'other' : 'local');
-  const [remotePlatform, setRemotePlatform] = useState<'dsh'>('dsh');
+  const [remotePlatform, setRemotePlatform] = useState<RemoteBridgePlatform>('dsh');
   const [remoteName, setRemoteName] = useState('远程 DSH');
+  const [remoteNameEdited, setRemoteNameEdited] = useState(false);
   const [remoteTeamId, setRemoteTeamId] = useState(defaultTeamId || addToTeam || teams[0]?.id || '');
-  const [remoteTarget, setRemoteTarget] = useState<{ id: string; name: string; teamId: string } | null>(null);
+  const [remoteTarget, setRemoteTarget] = useState<{
+    id: string;
+    name: string;
+    teamId: string;
+    platform: RemoteBridgePlatform;
+  } | null>(null);
+  const [remoteCodexHome, setRemoteCodexHome] = useState('');
   const [remoteEndpoints, setRemoteEndpoints] = useState<{
     publicOrigin: string | null;
     lanOrigins: string[];
@@ -155,8 +189,21 @@ export function AgentForm({
     agentId: string;
     name: string;
     cloud: string | null;
+    platform: RemoteBridgePlatform;
+    teamId: string;
     promptText: string;
+    commands: RemoteWorkBuddyCommands | null;
+    codexHome?: string;
   } | null>(null);
+  const [remoteShell, setRemoteShell] = useState<'powershell' | 'bash'>('powershell');
+  const remoteLoginActive = Boolean(remoteResult && isRemoteLoginPlatform(remoteResult.platform));
+  const remoteLogin = useRemoteLogin({
+    agentId: remoteLoginActive ? remoteResult!.agentId : null,
+    teamId: remoteLoginActive ? (remoteResult!.teamId || null) : null,
+    platform: remoteLoginActive && isRemoteLoginPlatform(remoteResult!.platform) ? remoteResult!.platform : 'workbuddy',
+    enabled: remoteConnState === 'connected' && remoteLoginActive,
+    onSignedIn: () => { void onBatchCreated?.(); },
+  });
   const [scanError, setScanError] = useState('');
   const [platformChoice, setPlatformChoice] = useState(() =>
     initial?.platformId || (initial?.command || initial?.adapterType === 'external' ? initial.adapterType : ''),
@@ -344,6 +391,21 @@ export function AgentForm({
     if (mode === 'edit' && agentId && values.platformId === 'coze') void loadCozeProfile();
   }, [mode, agentId, values.platformId]);
 
+  useEffect(() => {
+    if (mode !== 'edit' || !agentId ||
+        (values.platformId !== 'grok' && initial?.platformId !== 'grok')) return;
+    let cancelled = false;
+    createApiClient({ onError: () => {} })
+      .get<{ health?: string; healthDetail?: string | null }>(`/api/agents/${encodeURIComponent(agentId)}`)
+      .then((result) => {
+        if (cancelled) return;
+        setGrokDetected(result.health ?? 'unknown');
+        setGrokDetail(result.healthDetail ?? null);
+      })
+      .catch(() => { if (!cancelled) setGrokDetected('unknown'); });
+    return () => { cancelled = true; };
+  }, [mode, agentId, values.platformId, initial?.platformId]);
+
   /** TAN-11026：绑定 / 检测 / 停用 / 重连团队记忆（主密钥不下发到前端）。 */
   const memoryAction = async (kind: 'bind' | 'check' | 'disconnect' | 'reconnect'): Promise<void> => {
     if (!agentId) return;
@@ -444,7 +506,8 @@ export function AgentForm({
         platformId: platform?.id ?? '',
         adapterType,
         accessMode: worker ? 'authorized-worker' : adapterType === 'acp' ? 'acp' : 'installed-cli',
-        mcpChannel: ['codex', 'dsh', 'antigravity'].includes(adapterType) ? 'native'
+        mcpChannel: (['codex', 'dsh', 'antigravity'].includes(adapterType) ||
+          platform?.id === 'grok' || platform?.id === 'trae') ? 'native'
           : platform?.connection === 'bridge' || worker ? 'bridge' : 'none',
         command: detectedCommand ?? platform?.command ?? preset?.command ?? '',
         args: args.join(' '),
@@ -484,6 +547,50 @@ export function AgentForm({
       setScanError(error instanceof Error ? error.message : '检查失败，请重试');
     } finally {
       setCheckingInstalled(false);
+    }
+  };
+
+  /** Grok 未登录时只重新跑服务端探测，不自动打开浏览器或伪造登录态。 */
+  const redetectGrok = async (): Promise<void> => {
+    if (grokChecking) return;
+    setGrokChecking(true);
+    setScanError('');
+    setActionResult('');
+    try {
+      if (mode === 'edit' && agentId) {
+        const result = await createApiClient({ onError: () => {} })
+          .post<{ health: string; healthDetail?: string | null }>(
+            `/api/agents/${encodeURIComponent(agentId)}/probe`, {},
+          );
+        setGrokDetected(result.health);
+        setGrokDetail(result.healthDetail ?? null);
+        setActionResult(result.health === 'connected'
+          ? 'Grok 登录检测通过'
+          : result.healthDetail || 'Grok 尚未登录，请完成 grok login 后重试');
+        return;
+      }
+      const result = await createApiClient({ onError: () => {} })
+        .post<{ items: InstalledAgent[] }>('/api/agents/detect-installed', { presetKey: 'grok' });
+      const grok = result.items.find((item) => item.id === 'grok');
+      if (!grok) {
+        setLocalWizardError('未找到 Grok 检测结果，请确认已安装 grok CLI');
+        return;
+      }
+      setGrokDetected(grok.status);
+      setGrokDetail(grok.detail ?? null);
+      setInstalledAgents((previous) => previous
+        ? previous.map((item) => item.id === 'grok' ? grok : item)
+        : previous);
+      setLocalWizardQueue((previous) => previous.map((item, index) =>
+        index === localWizardIndex && item.agent.id === 'grok'
+          ? { ...item, agent: { ...item.agent, ...grok } }
+          : item));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Grok 重新检测失败';
+      if (mode === 'edit') setActionResult(message);
+      else setLocalWizardError(message);
+    } finally {
+      setGrokChecking(false);
     }
   };
 
@@ -663,6 +770,23 @@ export function AgentForm({
     void onBatchCreated?.();
   };
 
+  const switchRemotePlatform = (next: RemoteBridgePlatform): void => {
+    if (next === remotePlatform) return;
+    const previousOption = remotePlatformOption(remotePlatform);
+    const nextOption = remotePlatformOption(next);
+    setRemotePlatform(next);
+    setRemoteResult(null);
+    setRemoteError('');
+    setRemoteCopied('');
+    setRemoteConnState('idle');
+    setRemoteConnAttempts(0);
+    setRemoteConnDetail('');
+    if (!remoteNameEdited &&
+        (remoteName === '' || remoteName === previousOption?.defaultName || remoteName === nextOption?.defaultName)) {
+      if (nextOption?.defaultName) setRemoteName(nextOption.defaultName);
+    }
+  };
+
   const scrollEditorToBottom = (): void => {
     requestAnimationFrame(() => {
       const el = editorBodyRef.current;
@@ -685,8 +809,12 @@ export function AgentForm({
     const editing = mode === 'edit' && agentId && initial?.adapterType === 'external';
     const teamId = editing ? initial.teamId ?? '' : remoteTeamId;
     const cleanName = (editing ? initial.name : remoteName).trim();
+    const platform = remotePlatform;
+    const platformLabel = remotePlatformOption(platform)?.label ?? '远程 DSH';
+    const codexHome = platform === 'codex' ? remoteCodexHome.trim() : '';
     const existing = editing ? { id: agentId!, name: cleanName } :
-      remoteTarget?.name === cleanName && remoteTarget.teamId === teamId ? remoteTarget : null;
+      remoteTarget?.name === cleanName && remoteTarget.teamId === teamId &&
+      remoteTarget.platform === platform ? remoteTarget : null;
     if (existing && !window.confirm('重新生成将立即撤销此智能体旧密钥，需在远端更新配置。继续吗？')) return;
     if (!cleanName) {
       setRemoteError('请填写远程智能体名称');
@@ -722,19 +850,40 @@ export function AgentForm({
       }
       const created = existing ?? await client.post<{ id: string; name: string }>(
         '/api/agents', {
-          name: cleanName, description: '远程 DSH 智能体（局域网直连与云端中继）',
+          name: cleanName,
+          description: `${platformLabel} 智能体（局域网直连与云端中继）`,
           adapterType: 'external', scope: 'remote', autoProcessMode: 'assigned', enabled: true,
           ...(teamId ? { teamId } : {}),
         }, { headers },
       );
-      setRemoteTarget({ ...created, teamId });
+      setRemoteTarget({ ...created, teamId, platform });
       setRemoteResult(null);
       const issued = await client.post<{ relay: DshRelay; bridgeSha256: string }>(
-        `/api/agents/${encodeURIComponent(created.id)}/worker-key`, { relay: true }, { headers },
+        `/api/agents/${encodeURIComponent(created.id)}/worker-key`, { relay: true, platform }, { headers },
       );
       if (!issued.relay) throw Error('请更新 Daxe 桌面端以使用云端中继');
-      const promptText = remotePrompt(created, issued.relay, endpoints?.lanOrigins ?? [], issued.bridgeSha256);
-      setRemoteResult({ agentId: created.id, name: cleanName, cloud: issued.relay.cloud, promptText });
+      const origins = [...new Set([...(issued.relay.lan ?? []), ...(endpoints?.lanOrigins ?? [])])];
+      let promptText: string;
+      let commands: RemoteWorkBuddyCommands | null = null;
+      if (platform === 'workbuddy') {
+        promptText = remoteWorkBuddyPrompt(created, issued.relay, origins, issued.bridgeSha256);
+        commands = remoteWorkBuddyCommand(created, issued.relay, origins, issued.bridgeSha256);
+      } else if (platform === 'codex') {
+        promptText = remoteCodexPrompt(created, issued.relay, origins, issued.bridgeSha256, codexHome || undefined);
+        commands = remoteCodexCommand(created, issued.relay, origins, issued.bridgeSha256, codexHome || undefined);
+      } else if (platform === 'antigravity') {
+        promptText = remoteAntigravityPrompt(created, issued.relay, origins, issued.bridgeSha256);
+        commands = remoteAntigravityCommand(created, issued.relay, origins, issued.bridgeSha256);
+      } else if (platform === 'trae') {
+        promptText = remoteTraePrompt(created, issued.relay, origins, issued.bridgeSha256);
+        commands = remoteTraeCommand(created, issued.relay, origins, issued.bridgeSha256);
+      } else {
+        promptText = remotePrompt(created, issued.relay, origins, issued.bridgeSha256);
+      }
+      setRemoteResult({
+        agentId: created.id, name: cleanName, cloud: issued.relay.cloud,
+        platform, teamId, promptText, commands, ...(codexHome ? { codexHome } : {}),
+      });
       await onBatchCreated?.();
     } catch (error) {
       setRemoteError(error instanceof Error ? error.message : '生成远程接入配置失败');
@@ -815,6 +964,9 @@ export function AgentForm({
   const eligibleLabels = labels.filter((label) => !label.teamId || !values.teamId || label.teamId === values.teamId);
   const selectedLabels = values.autoProcessLabels.split(',').filter(Boolean);
   const creating = mode === 'create';
+  const platformBrandId = creating ? platformChoice : (values.platformId || values.adapterType);
+  const platformBrandName = findAgentPlatform(platformBrandId)?.label ??
+    presets.find(({ key }) => key === platformBrandId)?.name ?? platformBrandId;
   const localDetection = typeof window !== 'undefined' &&
     ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
   const needsTeam = bridgePlatform || Boolean(selectedPlatform?.requiresTeam || addToTeam);
@@ -834,97 +986,296 @@ export function AgentForm({
       {errors['teamId'] && <small className="field-error" role="alert">{errors['teamId']}</small>}
     </label>
   );
-  const remotePanel = remoteResult && (
-    <div className="agent-remote-result" data-testid="remote-bootstrap-result">
-      <p role="status">「{remoteResult.name}」接入配置已生成。请仅私下发送给目标 DSH，勿公开提示词或文件。</p>
-      <small className="muted">{remoteResult.cloud
-        ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
-        : '仅局域网可用。请检查桌面端云服务配置。'}</small>
-      <details>
-        <summary>查看接入提示词（含密钥）</summary>
-        <textarea readOnly rows={10} translate="no" className="agent-remote-prompt" value={remoteResult.promptText} />
-      </details>
-      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
-        <button
-          type="button"
-          className="lw-secondary"
-          onClick={() => void copyText(remoteResult.promptText, '接入提示词')}
-        >
-          复制提示词
-        </button>
-        <button
-          type="button"
-          className="lw-secondary"
-          onClick={() => downloadTextFile(`daxe-remote-dsh-${remoteResult.name}.md`, remoteResult.promptText)}
-        >
-          下载提示词文件 (.md)
-        </button>
-        <button
-          type="button"
-          className="lw-primary"
-          data-testid="remote-confirm-sent-btn"
-          disabled={remoteConnState === 'checking'}
-          onClick={confirmRemotePromptSent}
-        >
-          {remoteConnState === 'checking'
-            ? '正在检测连接…'
-            : remoteConnState === 'failed'
-              ? '重新检测连接'
-              : '我已发送提示词'}
-        </button>
-        {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
-      </div>
-      {remoteConnState !== 'idle' && (
-        <div
-          role="status"
-          data-testid="remote-conn-status"
-          style={{
-            marginTop: '10px',
-            padding: '10px 12px',
-            borderRadius: '8px',
-            border: remoteConnState === 'connected'
-              ? '1px solid #16a34a'
-              : remoteConnState === 'failed'
-                ? '1px solid #d97706'
-                : '1px solid var(--border-subtle, #e5e7eb)',
-            background: remoteConnState === 'connected'
-              ? 'rgba(22, 163, 74, 0.08)'
-              : remoteConnState === 'failed'
-                ? 'rgba(217, 119, 6, 0.08)'
-                : 'rgba(15, 23, 42, 0.03)',
-            fontSize: '13px',
-            lineHeight: 1.5,
-          }}
-        >
-          {remoteConnState === 'checking' && (
-            <span>
-              已添加「{remoteResult.name}」到智能体列表，正在等待远程桥接插件连续轮询…（第 {remoteConnAttempts}/12 次检测）
-            </span>
-          )}
-          {remoteConnState === 'connected' && (
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ color: '#15803d', fontWeight: 600 }}>
-                已连接！远程智能体「{remoteResult.name}」已成功接入 Daxe{remoteConnDetail ? `（${remoteConnDetail}）` : ''}
-              </span>
-              <button type="button" className="lw-primary" onClick={onCancel}>
-                完成
-              </button>
-            </div>
-          )}
-          {remoteConnState === 'failed' && (
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ color: '#b45309' }}>
-                暂未连接成功：{remoteConnDetail || '未检测到远程智能体心跳'}（已保留在智能体列表中，可稍后重测）
-              </span>
-              <button type="button" className="lw-secondary" onClick={onCancel}>
-                先关闭
-              </button>
-            </div>
-          )}
+  const remoteShellLabel = remoteShell === 'powershell' ? 'PowerShell' : 'Bash';
+  const remoteConnectionStatus = remoteResult && remoteConnState !== 'idle' && (
+    <div
+      role="status"
+      data-testid="remote-conn-status"
+      style={{
+        marginTop: '10px',
+        padding: '10px 12px',
+        borderRadius: '8px',
+        border: remoteConnState === 'connected'
+          ? '1px solid #16a34a'
+          : remoteConnState === 'failed'
+            ? '1px solid #d97706'
+            : '1px solid var(--border-subtle, #e5e7eb)',
+        background: remoteConnState === 'connected'
+          ? 'rgba(22, 163, 74, 0.08)'
+          : remoteConnState === 'failed'
+            ? 'rgba(217, 119, 6, 0.08)'
+            : 'rgba(15, 23, 42, 0.03)',
+        fontSize: '13px',
+        lineHeight: 1.5,
+      }}
+    >
+      {remoteConnState === 'checking' && (
+        <span>
+          已添加「{remoteResult.name}」到智能体列表，正在等待
+          {remoteResult.platform === 'workbuddy' ? '远程 WorkBuddy 桥接插件' : '远程桥接插件'}
+          连续轮询…（第 {remoteConnAttempts}/12 次检测）
+        </span>
+      )}
+      {remoteConnState === 'connected' && isRemoteLoginPlatform(remoteResult.platform) && (
+        <span style={{ color: '#15803d', fontWeight: 600 }}>
+          已连接！远程 {remoteLoginPlatformLabel(remoteResult.platform)}「{remoteResult.name}」已上线
+          {remoteConnDetail ? `（${remoteConnDetail}）` : ''}
+          ，无需重新配置桥接。
+        </span>
+      )}
+      {remoteConnState === 'connected' && remoteResult.platform === 'dsh' && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <span style={{ color: '#15803d', fontWeight: 600 }}>
+            已连接！远程智能体「{remoteResult.name}」已成功接入 Daxe{remoteConnDetail ? `（${remoteConnDetail}）` : ''}
+          </span>
+          <button type="button" className="lw-primary" onClick={onCancel}>
+            完成
+          </button>
         </div>
       )}
-      <div ref={remoteBottomRef} />
+      {remoteConnState === 'failed' && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <span style={{ color: '#b45309' }}>
+            暂未连接成功：{remoteConnDetail || '未检测到远程智能体心跳'}（已保留在智能体列表中，可稍后重测）
+          </span>
+          <button type="button" className="lw-secondary" onClick={onCancel}>
+            先关闭
+          </button>
+        </div>
+      )}
     </div>
+  );
+  let remoteLoginFallback: JSX.Element | undefined;
+  if (remoteResult?.platform === 'workbuddy') {
+    remoteLoginFallback = (
+      <details className="agent-remote-wb-fallback" data-testid="remote-wb-login-fallback">
+        <summary>远端终端兜底命令（--login）</summary>
+        <p className="muted" style={{ margin: '6px 0' }}>
+          若扫码按钮无响应，请在远端主机终端执行（需要已安装 Node.js &gt;= 22）：
+        </p>
+        <pre className="agent-remote-wb-command" data-testid="remote-wb-login-fallback-bash">
+          {remoteWorkBuddyLoginCommand('bash')}
+        </pre>
+        <pre className="agent-remote-wb-command" data-testid="remote-wb-login-fallback-powershell">
+          {remoteWorkBuddyLoginCommand('powershell')}
+        </pre>
+        <button
+          type="button"
+          className="lw-secondary"
+          onClick={() => void copyText(remoteWorkBuddyLoginCommand(remoteShell), '远端终端兜底命令')}
+        >
+          复制兜底命令（{remoteShellLabel}）
+        </button>
+      </details>
+    );
+  } else if (remoteResult?.platform === 'codex') {
+    remoteLoginFallback = (
+      <details className="agent-remote-wb-fallback" data-testid="remote-codex-login-fallback">
+        <summary>远端 API Key / --login 兜底说明</summary>
+        <p className="muted" style={{ margin: '6px 0' }}>
+          如果远端 Codex 已经登录（CODEX_HOME 下的 auth.json）或已在远端环境变量配置 OPENAI_API_KEY，
+          桥接会直接复用，无需再次登录；请勿把 API Key 发到对话、日志或命令行参数里。
+        </p>
+        <p className="muted" style={{ margin: '6px 0' }}>
+          兜底：在远端主机终端执行以下命令（需要已安装 Node.js &gt;= 22），桥接会以交互方式运行
+          codex login --device-auth 并显示验证地址与设备码。当前 CODEX_HOME：
+          {remoteResult.codexHome || '沿用远端 CODEX_HOME 或 ~/.codex'}。
+        </p>
+        <pre className="agent-remote-wb-command" data-testid="remote-codex-login-fallback-bash">
+          {remoteCodexLoginCommand('bash')}
+        </pre>
+        <pre className="agent-remote-wb-command" data-testid="remote-codex-login-fallback-powershell">
+          {remoteCodexLoginCommand('powershell')}
+        </pre>
+        <button
+          type="button"
+          className="lw-secondary"
+          onClick={() => void copyText(remoteCodexLoginCommand(remoteShell), '远端 Codex 兜底命令')}
+        >
+          复制兜底命令（{remoteShellLabel}）
+        </button>
+      </details>
+    );
+  } else if (remoteResult?.platform === 'trae') {
+    remoteLoginFallback = (
+      <details className="agent-remote-wb-fallback" data-testid="remote-trae-login-fallback">
+        <summary>远端终端登录命令（traecli login / --login 兜底）</summary>
+        <p className="muted" style={{ margin: '6px 0' }}>
+          Trae 登录必须在远端主机终端完成（TRAE IDE 的登录与 traecli 不共享）。
+          执行以下命令完成授权后，回到本页点击「重新检测远端 Trae 登录状态」。
+        </p>
+        <pre className="agent-remote-wb-command" data-testid="remote-trae-login-command">
+          traecli login
+        </pre>
+        <p className="muted" style={{ margin: '6px 0' }}>
+          或使用桥接自带兜底命令（需要已安装 Node.js &gt;= 22），以交互方式运行 traecli login 并轮询登录结果：
+        </p>
+        <pre className="agent-remote-wb-command" data-testid="remote-trae-login-fallback-bash">
+          {remoteTraeLoginCommand('bash')}
+        </pre>
+        <pre className="agent-remote-wb-command" data-testid="remote-trae-login-fallback-powershell">
+          {remoteTraeLoginCommand('powershell')}
+        </pre>
+        <button
+          type="button"
+          className="lw-secondary"
+          onClick={() => void copyText(remoteTraeLoginCommand(remoteShell), '远端 Trae 兜底命令')}
+        >
+          复制兜底命令（{remoteShellLabel}）
+        </button>
+      </details>
+    );
+  }
+  const remoteLoginPanel = remoteResult && isRemoteLoginPlatform(remoteResult.platform) &&
+    remoteConnState === 'connected' && (
+    <RemoteLoginPanel
+      platform={remoteResult.platform}
+      controller={remoteLogin}
+      fallback={remoteLoginFallback}
+      chatHref={`#/chat?agent=${encodeURIComponent(remoteResult.agentId)}`}
+      onEnterChat={onCancel}
+      onBackToList={onCancel}
+    />
+  );
+  const remotePanel = remoteResult && (
+    isRemoteLoginPlatform(remoteResult.platform) ? (
+      <div className="agent-remote-result" data-testid="remote-bootstrap-result">
+        <p role="status">
+          「{remoteResult.name}」的远程 {remoteLoginPlatformLabel(remoteResult.platform)} 接入引导已生成。请仅私下发送给目标主机的 AI，
+          勿公开提示词、命令或配置文件（含专属密钥）。
+        </p>
+        <small className="muted">{remoteResult.cloud
+          ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
+          : '仅局域网可用。请检查桌面端云服务配置。'}</small>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' }}>
+          <button
+            type="button"
+            className="lw-secondary"
+            data-testid="remote-copy-prompt"
+            onClick={() => void copyText(remoteResult.promptText, 'AI 配置提示词')}
+          >
+            复制 AI 配置提示词
+          </button>
+          <button
+            type="button"
+            className="lw-primary"
+            data-testid="remote-copy-command"
+            onClick={() => void copyText(
+              remoteResult.commands?.[remoteShell] ?? '',
+              `终端一键命令（${remoteShellLabel}）`,
+            )}
+          >
+            复制终端一键命令（PowerShell / Bash）
+          </button>
+          {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
+        </div>
+        <div className="agent-remote-shell-switch" role="group" aria-label="终端一键命令类型">
+          <span className="muted">终端类型：</span>
+          <button
+            type="button"
+            className={`lw-secondary${remoteShell === 'powershell' ? ' is-active' : ''}`}
+            aria-pressed={remoteShell === 'powershell'}
+            data-testid="remote-shell-powershell"
+            onClick={() => setRemoteShell('powershell')}
+          >
+            PowerShell
+          </button>
+          <button
+            type="button"
+            className={`lw-secondary${remoteShell === 'bash' ? ' is-active' : ''}`}
+            aria-pressed={remoteShell === 'bash'}
+            data-testid="remote-shell-bash"
+            onClick={() => setRemoteShell('bash')}
+          >
+            Bash
+          </button>
+          <span className="muted">当前复制：{remoteShellLabel}</span>
+        </div>
+        <details>
+          <summary>查看 AI 配置提示词（含密钥）</summary>
+          <textarea
+            readOnly
+            rows={10}
+            translate="no"
+            className="agent-remote-prompt"
+            data-testid={`remote-${remoteResult.platform}-prompt`}
+            value={remoteResult.promptText}
+          />
+        </details>
+        <details>
+          <summary>查看终端一键命令（{remoteShellLabel}，含密钥）</summary>
+          <textarea
+            readOnly
+            rows={10}
+            translate="no"
+            className="agent-remote-prompt"
+            data-testid={`remote-${remoteResult.platform}-command`}
+            value={remoteResult.commands?.[remoteShell] ?? ''}
+          />
+        </details>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="lw-primary"
+            data-testid="remote-confirm-sent-btn"
+            disabled={remoteConnState === 'checking'}
+            onClick={confirmRemotePromptSent}
+          >
+            {remoteConnState === 'checking'
+              ? '正在检测连接…'
+              : remoteConnState === 'failed'
+                ? '重新检测连接'
+                : '我已发送提示词 / 已执行命令'}
+          </button>
+        </div>
+        {remoteConnectionStatus}
+        {remoteLoginPanel}
+        <div ref={remoteBottomRef} />
+      </div>
+    ) : (
+      <div className="agent-remote-result" data-testid="remote-bootstrap-result">
+        <p role="status">「{remoteResult.name}」接入配置已生成。请仅私下发送给目标 DSH，勿公开提示词或文件。</p>
+        <small className="muted">{remoteResult.cloud
+          ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
+          : '仅局域网可用。请检查桌面端云服务配置。'}</small>
+        <details>
+          <summary>查看接入提示词（含密钥）</summary>
+          <textarea readOnly rows={10} translate="no" className="agent-remote-prompt" value={remoteResult.promptText} />
+        </details>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="lw-secondary"
+            onClick={() => void copyText(remoteResult.promptText, '接入提示词')}
+          >
+            复制提示词
+          </button>
+          <button
+            type="button"
+            className="lw-secondary"
+            onClick={() => downloadTextFile(`daxe-remote-dsh-${remoteResult.name}.md`, remoteResult.promptText)}
+          >
+            下载提示词文件 (.md)
+          </button>
+          <button
+            type="button"
+            className="lw-primary"
+            data-testid="remote-confirm-sent-btn"
+            disabled={remoteConnState === 'checking'}
+            onClick={confirmRemotePromptSent}
+          >
+            {remoteConnState === 'checking'
+              ? '正在检测连接…'
+              : remoteConnState === 'failed'
+                ? '重新检测连接'
+                : '我已发送提示词'}
+          </button>
+          {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
+        </div>
+        {remoteConnectionStatus}
+        <div ref={remoteBottomRef} />
+      </div>
+    )
   );
   return (
     <form className="agent-form agent-editor" data-testid="agent-form" aria-labelledby="agent-form-title" onSubmit={(event) => void submit(event)}>
@@ -1011,7 +1362,13 @@ export function AgentForm({
                         </select>
                       </label>
                     )}
-                    {current.agent.status === 'unauthenticated' && !isWb && (
+                    {current.agent.id === 'grok' && current.agent.status === 'unauthenticated' ? (
+                      <GrokLoginGuide busy={grokChecking} detail={current.agent.detail} onRedetect={redetectGrok} />
+                    ) : current.agent.id === 'grok' && current.agent.status === 'connected' ? (
+                      <p className="muted" role="status" data-testid="grok-detect-result">
+                        {current.agent.detail || 'Grok Build 已授权，可以添加'}
+                      </p>
+                    ) : current.agent.status === 'unauthenticated' && !isWb && (
                       <p className="muted" style={{ marginTop: '6px' }}>
                         提示：{current.agent.detail || '该智能体尚未完成登录授权，添加后可在智能体列表随时完成登录。'}
                       </p>
@@ -1062,7 +1419,7 @@ export function AgentForm({
                                 />
                               )}
                               <div>
-                                <strong>{agent.id === 'grok' ? GROK_IMPORT_LABEL : agent.name}</strong>
+                                <strong>{agent.name}</strong>
                                 <small>{agent.detail ?? agent.version ?? (agent.status === 'unauthenticated' ? '已安装，待登录'
                                   : agent.status === 'error' ? '找到程序，版本读取失败' : '已检测到')}</small>
                               </div>
@@ -1083,28 +1440,86 @@ export function AgentForm({
           {addMode === 'remote' && (
             <div className="agent-remote-panel" data-testid="agent-remote-panel">
               <p className="muted" style={{ margin: '0 0 10px' }}>
-                生成包含 MCP 配置与专属密钥的接入提示词（或配置文件），发送给远程智能体后即可主动连回 Daxe 并测试连通性。
+                {remotePlatform === 'dsh'
+                  ? '生成包含 MCP 配置与专属密钥的接入提示词（或配置文件），发送给远程智能体后即可主动连回 Daxe 并测试连通性。'
+                  : remotePlatform === 'workbuddy'
+                    ? '生成远程 WorkBuddy 接入引导：一键复制 AI 提示词或终端命令，远端上线后可直接在本机浏览器扫码完成远端 CLI 登录。'
+                    : remotePlatform === 'codex'
+                      ? '生成远程 Codex 接入引导：一键复制 AI 提示词或终端命令，远端上线后可在本机浏览器输入设备码完成远端 Codex 登录（无需远程桌面）。'
+                      : remotePlatform === 'antigravity'
+                        ? '生成远程 Antigravity 接入引导：一键复制 AI 提示词或终端命令，远端上线后自动复用 Antigravity 登录态并同步模型；未登录时按 agy login 引导完成授权。'
+                        : '生成远程 Trae 接入引导：一键复制 AI 提示词或终端命令，远端上线后同步 TRAE CLI 登录态与模型；未登录时按 traecli login 引导完成授权并重新检测。'}
               </p>
-              <label className="agent-field">
+              <div className="agent-field" style={{ gap: '6px' }}>
                 <span>远程智能体平台</span>
-                <select
+                <div
+                  className="agent-remote-platforms"
+                  role="radiogroup"
                   aria-label="远程智能体平台"
                   data-testid="remote-platform-select"
-                  value={remotePlatform}
-                  onChange={(event) => setRemotePlatform(event.target.value as 'dsh')}
                 >
-                  <option value="dsh">DeepSeek Harness（DSH）</option>
-                </select>
-              </label>
+                  {REMOTE_PLATFORM_OPTIONS.map((option) => (
+                    <div
+                      key={option.id}
+                      className={`agent-remote-platform-card${remotePlatform === option.id ? ' is-active' : ''}`}
+                      onClick={() => switchRemotePlatform(option.id)}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={remotePlatform === option.id}
+                        className="agent-remote-platform-card__button"
+                        data-testid={`remote-platform-${option.id}`}
+                      >
+                        <ChatAgentIcon
+                          agent={{
+                            platformId: option.icon === 'dsh' ? 'deepseek-harness' : option.icon,
+                            adapterType: option.icon === 'dsh' ? 'dsh' : 'external',
+                          }}
+                          size={20}
+                        />
+                        <strong>{option.label}</strong>
+                      </button>
+                      <small className="agent-remote-platform-card__tagline">{option.tagline}</small>
+                    </div>
+                  ))}
+                </div>
+                <small className="muted">
+                  {remotePlatformOption(remotePlatform)?.description ?? ''}
+                </small>
+              </div>
               <label className="agent-field">
                 <span>远程智能体名称</span>
                 <input
                   type="text"
+                  aria-label="远程智能体名称"
                   value={remoteName}
-                  onChange={(event) => { setRemoteName(event.target.value); setRemoteResult(null); }}
-                  placeholder="例如：远程 DSH · 实验室主机"
+                  onChange={(event) => {
+                    setRemoteName(event.target.value);
+                    setRemoteNameEdited(true);
+                    setRemoteResult(null);
+                  }}
+                  placeholder={`例如：${remotePlatformOption(remotePlatform)?.label ?? '远程 DSH'} · 实验室主机`}
                 />
               </label>
+              {remotePlatform === 'codex' && (
+                <label className="agent-field">
+                  <span>远端 CODEX_HOME（可选）</span>
+                  <input
+                    type="text"
+                    aria-label="远端 CODEX_HOME（可选）"
+                    value={remoteCodexHome}
+                    placeholder="留空沿用远端默认 ~/.codex"
+                    onChange={(event) => {
+                      setRemoteCodexHome(event.target.value);
+                      setRemoteResult(null);
+                    }}
+                  />
+                  <small className="muted">
+                    指定远端 Codex 的 CODEX_HOME 目录，桥接会复用该目录已有的登录（auth.json）与配置。
+                  </small>
+                </label>
+              )}
               {teams.length > 0 && (
                 <label className="agent-field">
                   <span>所属团队</span>
@@ -1135,7 +1550,11 @@ export function AgentForm({
                   disabled={remoteBusy}
                   onClick={() => void generateRemoteBootstrap()}
                 >
-                  {remoteBusy ? '正在生成…' : remoteResult ? '重新生成接入提示词' : '创建并生成接入提示词'}
+                  {remoteBusy
+                    ? '正在生成…'
+                    : remotePlatform === 'dsh'
+                      ? (remoteResult ? '重新生成接入提示词' : '创建并生成接入提示词')
+                      : `${remoteResult ? '重新生成' : '创建并生成'} ${(remotePlatformOption(remotePlatform)?.label ?? '远程').replace(/^远程\s*/, '')} 接入引导`}
                 </button>
               </div>
               {remotePanel}
@@ -1157,7 +1576,7 @@ export function AgentForm({
                 <option value="" disabled>选择平台</option>
                 {agentPlatformOptions().map(({ id, label }) => (
                   <option key={id} value={id}>
-                    {id === 'grok' ? GROK_IMPORT_LABEL : id === 'deepseek-harness' ? 'DeepSeek Harness（DSH）' : label}
+                    {id === 'deepseek-harness' ? 'DeepSeek Harness（DSH）' : label}
                   </option>
                 ))}
                 {presets.filter(({ key }) => key === 'claude' || key === 'gemini').map(({ key, name }) => (
@@ -1169,6 +1588,15 @@ export function AgentForm({
               </select>
               {errors['platform'] && <small className="field-error" role="alert">{errors['platform']}</small>}
             </label>
+            {platformChoice && (
+              <p className="agent-platform-brand" data-testid="agent-platform-brand">
+                <ChatAgentIcon
+                  agent={{ name: platformBrandName, platformId: platformChoice, adapterType: values.adapterType }}
+                  size={16}
+                />
+                <span>{platformBrandName}</span>
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -1254,6 +1682,15 @@ export function AgentForm({
           ))}
         </select>
       </label>}
+      {!creating && (
+        <span className="agent-platform-brand" data-testid="agent-platform-brand">
+          <ChatAgentIcon
+            agent={{ name: platformBrandName, platformId: platformBrandId, adapterType: values.adapterType }}
+            size={16}
+          />
+          <span>{platformBrandName}</span>
+        </span>
+      )}
 
       {selectedPlatform?.reason && (
         <p className="muted" data-testid="agent-platform-restriction">{selectedPlatform.reason}</p>
@@ -1829,6 +2266,15 @@ export function AgentForm({
             <button type="button" onClick={() => void capabilityAction('reconnect')}>重连</button>
             <button type="button" onClick={() => void capabilityAction('disconnect')}>断开</button>
           </div>
+          {(values.platformId === 'grok' || initial?.platformId === 'grok') && (
+            grokDetected === 'unauthenticated' ? (
+              <GrokLoginGuide busy={grokChecking} detail={grokDetail} onRedetect={redetectGrok} />
+            ) : grokDetected === 'connected' ? (
+              <p className="muted" role="status" data-testid="grok-detect-result">
+                {grokDetail || 'Grok Build 已授权'}
+              </p>
+            ) : null
+          )}
           {actionResult && <p className="muted" role="status">{actionResult}</p>}
         </fieldset>
       )}
@@ -2033,4 +2479,3 @@ export function AgentForm({
     </form>
   );
 }
-

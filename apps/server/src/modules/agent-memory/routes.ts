@@ -1,5 +1,4 @@
 import { execFile, spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -7,6 +6,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { ChatAttachments } from '../chat/attachments.ts';
+import { readRemoteLoad, recordRemoteLoad, RemoteLoad } from '../chat/remote-load.ts';
 import { AppError, appError } from '../../http/errors.ts';
 import type { WorkerAccessService, WorkerCapability } from '../agent-worker/service.ts';
 import { WorkerAccessSchema } from '../agent-worker/routes.ts';
@@ -26,13 +26,26 @@ import { LocalMemoryImports } from './local-import.ts';
 import { registerLocalMemoryRelay } from './relay-routes.ts';
 import { setWorkerRelay } from '../agent-worker/desktop-relay.ts';
 import {
+  REMOTE_BRIDGE_FILES,
+  REMOTE_BRIDGE_PLATFORMS,
+  isRemoteLoginPlatform,
+  readAgentRemotePlatform,
+  readRemoteBridgeSource,
+  remoteBridgeSha256,
+  type RemoteLoginPlatform,
+} from '../chat/remote-bridges.ts';
+import {
   bindRemoteSession, ensureRemoteChatTables,
   completeRemoteChatOutbox,
+  hasRemoteBridgeReport,
   pollRemoteChatOutboxBatch,
+  remoteLoginDirective,
   renewRemoteChatOutbox,
+  saveRemoteBridgeReport,
   saveRemoteChatModels,
   syncRemoteChatSessions,
 } from '../chat/remote-chat.ts';
+import { markAgentRemotePlatform } from '../agents/service.ts';
 import { localMemoryKinds, type discoverLocalMemory } from './local-sources.ts';
 import { LibraryToolFields, resolveLibraryToolScope } from './library-scope.ts';
 
@@ -45,6 +58,8 @@ interface Worker {
 interface Options {
   scanRelays?: () => void;
   relayCloud?: string | null;
+  /** TAN-11232：当前桌面端可达的局域网 origin 列表（写入桥接凭据元数据）。 */
+  remoteLanOrigins?: () => string[];
   discoverLocalSources?: typeof discoverLocalMemory;
   db: () => DbHandle;
   dispatcher: () => DispatcherService;
@@ -80,6 +95,14 @@ const Result = Lease.extend({
 });
 const WorkerClaim = WorkerAccessSchema.extend(SessionFields).strict();
 const WorkerLease = Lease.extend(WorkerFields).extend(SessionFields).strict();
+// Remote bridges (WorkBuddy) attach progress for 20s lease renewals. Accept the
+// fields without letting legacy strict validation turn a renewal into HTTP 400.
+const WorkerProgressFields = {
+  activity: z.string().trim().max(64).optional(),
+  text: z.string().max(4000).optional(),
+  toolCall: z.record(z.string(), z.unknown()).optional(),
+};
+const WorkerHeartbeat = WorkerLease.extend(WorkerProgressFields);
 const WorkerResult = Result.extend(WorkerFields).extend(SessionFields).strict();
 const WorkerMemorySearch = z.object({ ...MemorySearch.shape, ...WorkerFields, ...LibraryToolFields }).strict();
 const WorkerMemorySave = z.object({ ...MemorySave.shape, ...WorkerFields, ...LibraryToolFields }).strict();
@@ -155,6 +178,10 @@ const MigrationInput = z.object({
 }).strict();
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const workerRoot = '/api/agent-worker';
+const WorkerKeyInput = z.object({
+  relay: z.boolean().optional(),
+  platform: z.enum(REMOTE_BRIDGE_PLATFORMS).optional(),
+}).strict();
 
 export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): void {
   const imports = new LocalMemoryImports(deps.db, deps.memory, deps.discoverLocalSources);
@@ -213,15 +240,20 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     return { userId: actor, teamId, projectId: projectId ?? null };
   };
 
-  const bridgeSource = () => readFileSync(new URL('../chat/dsh-remote-bridge.mjs', import.meta.url), 'utf8');
   app.get(`${workerRoot}/dsh-bridge.mjs`, async (request, reply) => {
     worker(request);
-    return reply.type('text/javascript').header('cache-control', 'no-store').send(bridgeSource());
+    return reply.type('text/javascript').header('cache-control', 'no-store')
+      .send(readRemoteBridgeSource('dsh'));
   });
   app.post('/api/agents/:id/worker-key', async (request, reply) => {
     const id = authorizeKeys(request);
-    const useRelay = (request.body as { relay?: boolean } | undefined)?.relay === true;
+    const input = parseInput(WorkerKeyInput, request.body ?? {});
+    const useRelay = input.relay === true;
+    const platform = input.platform ?? 'dsh';
+    const bridgeFile = REMOTE_BRIDGE_FILES[platform];
     if (useRelay && !deps.scanRelays) throw appError('SERVICE_UNAVAILABLE', '请在 Daxe 桌面端生成远程桥接配置');
+    // 只在调用方显式给出 platform 时落库，避免普通 worker-key 轮换把已标记的远端平台覆盖成 dsh。
+    if (input.platform) markAgentRemotePlatform(deps.db(), id, input.platform);
     ensureRemoteChatTables(deps.db());
     deps.db().sqlite.prepare('DELETE FROM remote_chat_presence WHERE agent_id=?').run(id);
     const token = `daxe_agent_${randomBytes(32).toString('base64url')}`;
@@ -233,8 +265,18 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     if (relay) {
       if (deps.db().sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_memory_relays'").get())
         deps.db().sqlite.prepare('DELETE FROM local_memory_relays WHERE agent_id=?').run(id);
+      const bridgeSha256 = remoteBridgeSha256(platform);
       return reply.header('cache-control', 'no-store').send({
-        relay: { ...relay, cloud: deps.relayCloud ?? null }, bridgeSha256: hash(bridgeSource()),
+        relay: {
+          ...relay,
+          cloud: deps.relayCloud ?? null,
+          lan: deps.remoteLanOrigins?.() ?? [],
+          platform,
+          sha256: bridgeSha256,
+        },
+        bridgeSha256,
+        bridgeFile,
+        platform,
       });
     }
     const relayOrigin = (process.env['DAEX_OFFICIAL_AUTH_ORIGIN']?.trim() || 'https://www.daxe.online').replace(/\/+$/, '');
@@ -249,7 +291,9 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     }
     return reply.header('cache-control', 'no-store').send({
       token,
-      bridgeSha256: hash(bridgeSource()),
+      bridgeSha256: remoteBridgeSha256(platform),
+      bridgeFile,
+      platform,
       mcpPath: `${workerRoot}/mcp`,
       relayUrl: `${relayOrigin}/api/memory-relay/push`,
     });
@@ -530,6 +574,13 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   });
 
   const claim = (agent: Worker, input: AccessFields) => {
+    // A bridge that reports zero slots (memory/CPU pressure or the configured
+    // concurrency limit) must not be handed new work, including via claim.
+    // Stale samples or legacy bridges without resources keep their old behavior.
+    const load = readRemoteLoad(deps.db(), agent.id);
+    if (load && !load.stale && load.slots <= 0) {
+      return deps.sessions ? { task: null, session: null } : { task: null };
+    }
     if (deps.sessions) {
       const session = deps.sessions.claim({ agentId: agent.id, teamId: agent.teamId, ...input });
       return session ? { task: session.task, session: session.session } : { task: null, session: null };
@@ -632,10 +683,94 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       })).max(12).optional(),
     }),
   ]);
-  const RemoteModelsReportSchema = z.object({
-    models: z.array(RemoteModelItemSchema).max(120).optional(),
-    currentModel: z.string().trim().min(1).max(200).optional(),
+  const RemoteEffortItemSchema = z.union([
+    z.string().trim().min(1).max(64),
+    z.object({
+      id: z.string().trim().min(1).max(64),
+      label: z.string().trim().max(120).optional(),
+      description: z.string().trim().max(240).optional(),
+    }),
+  ]);
+  const RemoteBridgeAuthReportSchema = z.object({
+    state: z.string().trim().max(32).optional(),
+    authState: z.string().trim().max(64).optional(),
+    authUrl: z.string().max(2048).optional(),
+    userCode: z.string().max(64).optional(),
+    expiresAt: z.string().max(64).optional(),
+    error: z.string().max(2000).optional(),
   });
+  /** TAN-11237/11244：统一接收 WorkBuddy / Codex / Antigravity / Trae 心跳与 auth/status 上报。 */
+  const RemoteBridgeReportSchema = z.object({
+    bridge: z.string().max(32).optional(),
+    platform: z.string().max(32).optional(),
+    authState: z.string().trim().max(64).optional(),
+    authUrl: z.string().max(2048).optional(),
+    authError: z.string().max(2000).optional(),
+    authDetail: z.string().max(2000).optional(),
+    userCode: z.string().max(64).optional(),
+    authGuidance: z.string().max(8000).optional(),
+    state: z.string().trim().max(32).optional(),
+    error: z.string().max(2000).optional(),
+    expiresAt: z.string().max(64).optional(),
+    auth: RemoteBridgeAuthReportSchema.optional(),
+    models: z.array(RemoteModelItemSchema).max(120).optional(),
+    currentModel: z.string().trim().max(200).optional(),
+    efforts: z.array(RemoteEffortItemSchema).max(24).optional(),
+  });
+  type RemoteBridgeReportData = z.infer<typeof RemoteBridgeReportSchema>;
+  const reportPlatform = (
+    agentId: string,
+    data: RemoteBridgeReportData,
+  ): RemoteLoginPlatform | null => {
+    const marker = readAgentRemotePlatform(deps.db(), agentId);
+    if (isRemoteLoginPlatform(marker)) return marker;
+    if (marker === 'dsh') return null;
+    if (data.platform === 'antigravity') return 'antigravity';
+    if (data.bridge === 'codex') return 'codex';
+    if (data.bridge === 'workbuddy') return 'workbuddy';
+    if (data.platform === 'trae' || data.bridge === 'trae') return 'trae';
+    return null;
+  };
+  const applyRemoteBridgeReport = (
+    agentId: string,
+    data: RemoteBridgeReportData,
+  ): RemoteLoginPlatform | null => {
+    const platform = reportPlatform(agentId, data);
+    if (!platform) {
+      // DSH and older workers report a catalog without a remote login flow.
+      if (data.models?.length || data.currentModel || data.efforts?.length) {
+        saveRemoteChatModels(deps.db(), agentId, data.models ?? [], data.currentModel, data.efforts);
+      }
+      return null;
+    }
+    const nested = data.auth;
+    const report = {
+      authState: data.authState ?? nested?.authState,
+      authUrl: data.authUrl ?? nested?.authUrl,
+      userCode: data.userCode ?? nested?.userCode,
+      authError: data.authError ?? data.error ?? nested?.error,
+      authPhase: data.state ?? nested?.state,
+      authExpiresAt: data.expiresAt ?? nested?.expiresAt,
+      guidance: data.authGuidance,
+      models: data.models,
+      currentModel: data.currentModel,
+      efforts: data.efforts,
+    };
+    if (hasRemoteBridgeReport(report)) {
+      saveRemoteBridgeReport(deps.db(), agentId, platform, report);
+    }
+    return platform;
+  };
+  const remoteLoginDirectiveFields = (
+    agentId: string,
+    platform: RemoteLoginPlatform | null,
+  ): Record<string, unknown> => {
+    if (!platform) return {};
+    const directive = remoteLoginDirective(deps.db(), agentId, platform);
+    return directive
+      ? { authStart: true, commands: ['auth/start'], authRequestId: directive.requestId }
+      : {};
+  };
 
   app.post(`${workerRoot}/heartbeat`, {
     onRequest: async (request) => {
@@ -652,14 +787,42 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       deps.db().sqlite.prepare(
         `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
       ).run(now, now, agent.id);
-      const report = RemoteModelsReportSchema.safeParse(body);
-      if (report.success && (report.data.models?.length || report.data.currentModel)) {
-        saveRemoteChatModels(deps.db(), agent.id, report.data.models ?? [], report.data.currentModel);
+      const report = RemoteBridgeReportSchema.safeParse(body);
+      let platform = report.success ? applyRemoteBridgeReport(agent.id, report.data) : null;
+      if (!platform) {
+        const marker = readAgentRemotePlatform(deps.db(), agent.id);
+        if (isRemoteLoginPlatform(marker)) platform = marker;
       }
-      return { ok: true, mode: 'presence', agentId: agent.id, timestamp: now };
+      return {
+        ok: true, mode: 'presence', agentId: agent.id, timestamp: now,
+        ...remoteLoginDirectiveFields(agent.id, platform),
+      };
     }
     guard(agent, 'renew_issue_lease');
-    return heartbeat(agent, parseInput(WorkerLease, request.body));
+    return heartbeat(agent, parseInput(WorkerHeartbeat, request.body));
+  });
+  // TAN-11237：Codex 设备码登录会通过 auth/status 快速上报 pending/failed/signed-in，
+  // 并通过 auth/poll 主动拉取 auth/start 指令；两类入口都严格复用 Worker 密钥门禁。
+  app.post(`${workerRoot}/auth/status`, async (request) => {
+    const agent = worker(request);
+    const data = parseInput(RemoteBridgeReportSchema, request.body ?? {});
+    const now = new Date().toISOString();
+    deps.db().sqlite.prepare(
+      `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
+    ).run(now, now, agent.id);
+    const platform = applyRemoteBridgeReport(agent.id, data);
+    return { ok: true, agentId: agent.id, ...(platform ? { platform } : {}) };
+  });
+  app.post(`${workerRoot}/auth/poll`, async (request) => {
+    const agent = worker(request);
+    const body = request.body ?? {};
+    const parsed = RemoteBridgeReportSchema.safeParse(body);
+    let platform = parsed.success ? reportPlatform(agent.id, parsed.data) : null;
+    if (!platform) {
+      const marker = readAgentRemotePlatform(deps.db(), agent.id);
+      if (isRemoteLoginPlatform(marker)) platform = marker;
+    }
+    return { ok: true, ...remoteLoginDirectiveFields(agent.id, platform) };
   });
   app.post(`${workerRoot}/report`, async (request) => {
     const agent = worker(request);
@@ -722,19 +885,38 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       busy: z.boolean().optional(),
       acceptsImages: z.boolean().optional(),
       maxMessages: z.number().int().min(1).max(100).optional(),
+      resources: RemoteLoad.optional(),
       activeSessionIds: z.array(z.string().trim().min(1).max(160)).max(200).optional(),
       models: z.array(RemoteModelItemSchema).max(120).optional(),
       currentModel: z.string().trim().min(1).max(200).optional(),
+      authState: z.string().trim().max(64).optional(),
+      authUrl: z.string().trim().max(2048).optional(),
+      authError: z.string().trim().max(2000).optional(),
     }), request.body ?? {});
     const db = deps.db();
-    if (poll.models?.length || poll.currentModel) {
-      saveRemoteChatModels(db, agent.id, poll.models ?? [], poll.currentModel);
+    const report = RemoteBridgeReportSchema.safeParse(request.body ?? {});
+    let platform = report.success ? applyRemoteBridgeReport(agent.id, report.data) : null;
+    if (!platform) {
+      const marker = readAgentRemotePlatform(db, agent.id);
+      if (isRemoteLoginPlatform(marker)) platform = marker;
     }
+    const directiveFields = remoteLoginDirectiveFields(agent.id, platform);
+    if (poll.resources) recordRemoteLoad(db, agent.id, poll.resources);
+    // Older bridges advertised up to 100 slots on every poll. Start one
+    // session per polling interval instead of replaying an outage in a burst.
+    const legacyDsh = !poll.resources && !!poll.activeSessionIds && !!db.sqlite.prepare(`
+      SELECT 1 FROM agents WHERE id=? AND lower(coalesce(
+        CASE WHEN json_valid(adapter_config) THEN json_extract(adapter_config,'$.remotePlatform') END,
+        CASE WHEN json_valid(platform_config) THEN json_extract(platform_config,'$.remotePlatform') END,
+        platform_id, CASE WHEN description LIKE '远程 DSH%' OR name LIKE '%DSH' THEN 'dsh' END
+      ))='dsh'`).get(agent.id);
+    const slots = legacyDsh ? 1 : Math.min(poll.resources?.slots ?? 100, poll.maxMessages ?? 1);
     const claimedList = pollRemoteChatOutboxBatch(db, agent.id, poll.bridgeVersion === 2, poll.busy, poll.acceptsImages, {
-      maxMessages: poll.maxMessages ?? 1,
+      maxMessages: slots,
       activeSessionIds: poll.activeSessionIds,
+      stagger: legacyDsh,
     });
-    if (!claimedList.length) return { ok: true, message: null, messages: [] };
+    if (!claimedList.length) return { ok: true, message: null, messages: [], ...directiveFields };
     const attachments = new ChatAttachments(db.path, agent.id);
     const messages: Array<Record<string, unknown>> = [];
     for (const claimed of claimedList) {
@@ -753,17 +935,48 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
         completeRemoteChatOutbox(db, agent.id, { id: message.id, error: '无法读取排队消息的图片附件，请重新添加图片。' });
       }
     }
-    return { ok: true, message: messages[0] ?? null, messages };
+    return { ok: true, message: messages[0] ?? null, messages, ...directiveFields };
   });
+
+const RemoteProgressEventSchema = z.object({
+  kind: z.enum(['stage', 'tool', 'text', 'status']).optional().default('tool'),
+  label: z.string().trim().min(1).max(200),
+  detail: z.string().trim().max(400).optional(),
+  at: z.string().trim().max(64).optional(),
+}).strict();
+
+const RemoteProgressSchema = z.object({
+  seq: z.number().int().min(0).optional(),
+  stage: z.string().trim().max(64).optional(),
+  text: z.string().max(16_000).optional(),
+  events: z.array(RemoteProgressEventSchema).max(12).optional(),
+  summary: z.string().trim().max(240).optional(),
+}).strict();
+
+const RemoteHeartbeatSchema = z.object({
+  id: Id,
+  progress: RemoteProgressSchema.optional(),
+  stage: z.string().trim().max(64).optional(),
+  detail: z.string().trim().max(400).optional(),
+}).passthrough();
 
   app.post(`${workerRoot}/chat/heartbeat`, async (request) => {
     const agent = worker(request);
-    const input = parseInput(z.object({ id: Id }).strict(), request.body ?? {});
+    const input = parseInput(RemoteHeartbeatSchema, request.body ?? {});
     const now = new Date().toISOString();
+    const progress = input.progress ?? (input.stage || input.detail
+      ? {
+          ...(input.stage ? { stage: input.stage } : {}),
+          ...(input.detail ? { summary: input.detail.slice(0, 240) } : {}),
+        }
+      : null);
+    const healthDetail = progress?.summary
+      ? `远程执行中 · ${progress.summary.slice(0, 60)}`
+      : '远程智能体在线';
     deps.db().sqlite.prepare(
-      `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
-    ).run(now, now, agent.id);
-    return renewRemoteChatOutbox(deps.db(), agent.id, input.id);
+      `UPDATE agents SET health = 'connected', health_detail = ?, last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
+    ).run(healthDetail, now, now, agent.id);
+    return renewRemoteChatOutbox(deps.db(), agent.id, input.id, progress);
   });
 
   app.post(`${workerRoot}/git/credential`, async (request) => {
@@ -805,7 +1018,43 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     deps.db().sqlite.prepare(
       `UPDATE agents SET health = 'connected', health_detail = '远程智能体在线', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
     ).run(now, now, agent.id);
-    return completeRemoteChatOutbox(deps.db(), agent.id, parsed);
+    const result = completeRemoteChatOutbox(deps.db(), agent.id, parsed);
+    // 高信号沉淀到 Daxe 内置混合记忆引擎：完成态写最终结论+工具轨迹，失败态写中途检查点便于后续接力/复用。
+    if (result.ok && deps.memory.status(agent.teamId).configured) {
+      const agentRow = deps.db().sqlite.prepare('SELECT name FROM agents WHERE id = ?').get(agent.id) as { name?: string } | undefined;
+      const agentLabel = agentRow?.name?.trim() || agent.id;
+      const title = result.title || '远程会话';
+      const trail = (result.progress?.events ?? [])
+        .map((ev) => (ev.detail ? `${ev.label} (${ev.detail})` : ev.label))
+        .slice(-8);
+      const lines: string[] = [];
+      if (parsed.error) {
+        const partial = result.progress?.text?.trim();
+        if (partial || trail.length) {
+          lines.push(`[远程会话中途检查点 · ${agentLabel}] ${title}`);
+          lines.push(`中断原因：${parsed.error.slice(0, 400)}`);
+          if (trail.length) lines.push(`已完成步骤：${trail.join(' -> ')}`);
+          if (partial) lines.push(`阶段性输出：\n${partial.slice(-1200)}`);
+        }
+      } else {
+        const reply = parsed.reply?.trim() || '';
+        if (reply.length >= 24) {
+          lines.push(`[远程会话完成 · ${agentLabel}] ${title}`);
+          if (trail.length) lines.push(`关键执行轨迹：${trail.join(' -> ')}`);
+          lines.push(`结论摘要：\n${reply.slice(0, 1800)}`);
+        }
+      }
+      if (lines.length) {
+        try {
+          const access = deps.connections.assertAllowed(agent);
+          void deps.memory.remember(agent.teamId, access.sourceIdentity, lines.join('\n'), access.scope)
+            .catch(() => undefined);
+        } catch {
+          // 未授权或未开启共享记忆连接时跳过写入
+        }
+      }
+    }
+    return { ok: result.ok };
   });
 
   app.post(`${workerRoot}/mcp`, async (request, reply) => {

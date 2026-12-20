@@ -13,6 +13,7 @@ export { isOpenClawServerName, normalizeOpenClawPlatformId } from './openclaw-pl
 export const AGENT_PLATFORM_IDS = [
   'codex',
   'grok',
+  'trae',
   'workbuddy',
   'coze',
   'doubao',
@@ -78,6 +79,28 @@ export const AGENT_PLATFORMS: readonly AgentPlatformDefinition[] = [
     requiresTeam: false,
     reason: null,
     adapterImplemented: true,
+    // 账号可用范围随订阅/CLI 版本变化；这里只给出当前常见候选，运行时优先使用 ACP
+    // session/new 返回的模型目录（见 AgentCapabilityChecks）。
+    models: ['grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
+    capabilities: { streaming: true, toolCalls: true, resumable: true },
+  },
+  {
+    // TAN-11241：字节跳动官方 TRAE CLI 2.0（traecli）原生 ACP。
+    // 命令为 `traecli acp serve`；登录态是独立 CLI 会话（traecli login status），
+    // 与 TRAE IDE 的登录互不共享。
+    id: 'trae',
+    label: 'Trae',
+    adapterType: 'acp',
+    command: 'traecli',
+    args: ['acp', 'serve'],
+    detectArgs: ['--version'],
+    localCli: true,
+    connection: 'local-cli',
+    requiresTeam: false,
+    reason: null,
+    adapterImplemented: true,
+    // 型号随账号/套餐动态发现（ACP session/new 的 models / configOptions），
+    // 不在仓库里写死；发现结果同步到智能体模型目录。
     models: [],
     capabilities: { streaming: true, toolCalls: true, resumable: true },
   },

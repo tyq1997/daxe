@@ -1,7 +1,8 @@
 // Daxe remote DSH bridge. Install next to daxe-remote.json in the user's DSH home.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, cpus, totalmem, freemem } from 'node:os';
+import { getHeapStatistics } from 'node:v8';
 import { join } from 'node:path';
 import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -46,7 +47,7 @@ export async function forward(config, path, body, fetchImpl = fetch) {
   // response must not cause a second claim, even when the LAN also failed.
   const repeatable = ['claim', 'chat/poll', 'chat/reply', 'report'].includes(path);
   const previous = repeatable && state.pending?.get(path);
-  const fingerprint = repeatable && JSON.stringify(body);
+  const fingerprint = repeatable && JSON.stringify(path === 'chat/poll' ? { ...body, resources: undefined } : body);
   const at = Date.now();
   const id = previous && previous.fingerprint === fingerprint && at - previous.at < 50000
     ? previous.id : randomUUID();
@@ -317,15 +318,18 @@ function runGit(args, { cwd, input, timeoutMs = 120000 } = {}) {
       reject(Error(`git ${args[0]} 超时`));
     }, timeoutMs);
     timer.unref?.();
-    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout = (stdout + chunk).slice(-65536); });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
     child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('close', code => {
       clearTimeout(timer);
       if (code === 0) resolve(stdout.trim());
       else reject(Error((stderr || stdout || `git ${args[0]} 退出码 ${code}`).trim().slice(0, 400)));
     });
-    if (input !== undefined) child.stdin.end(input);
+    if (input !== undefined) {
+      child.stdin.once('error', error => { clearTimeout(timer); reject(error); });
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -401,7 +405,49 @@ async function pushRemoteWorktree(worktreeDir, remoteGit) {
   await runGit(['push', '-u', 'origin', `HEAD:refs/heads/${remoteGit.branch}`, '--force'], { cwd: worktreeDir, timeoutMs: 180000 });
 }
 
-export async function runTurn(ctx, message, bind, decisions) {
+function extractDshProgress(events, requestId) {
+  let matched = false;
+  let text = '';
+  const toolEvents = [];
+  for (const event of events ?? []) {
+    if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
+      if (matched) break;
+      matched = event.data.source.rpcId === requestId;
+      continue;
+    }
+    if (!matched) continue;
+    if (event.type === 'assistant/message') {
+      const msg = dialogue(event);
+      if (msg?.content) text = msg.content;
+    } else if (typeof event.type === 'string' && /tool/i.test(event.type)) {
+      const name = String(event.data?.name || event.data?.toolName || event.data?.tool || event.type).trim();
+      if (name) {
+        const argPreview = typeof event.data?.command === 'string'
+          ? event.data.command.slice(0, 120)
+          : typeof event.data?.path === 'string'
+            ? event.data.path.slice(0, 120)
+            : typeof event.data?.file_path === 'string'
+              ? event.data.file_path.slice(0, 120)
+              : undefined;
+        toolEvents.push({
+          kind: 'tool',
+          label: `调用工具 ${name}`.slice(0, 200),
+          ...(argPreview ? { detail: argPreview } : {}),
+        });
+      }
+    }
+  }
+  const recentTools = toolEvents.slice(-8);
+  const summary = recentTools.at(-1)?.label
+    || (text ? '正在生成回复' : undefined);
+  return {
+    ...(text ? { text: text.slice(-16000) } : {}),
+    ...(recentTools.length ? { events: recentTools } : {}),
+    ...(summary ? { summary } : {}),
+  };
+}
+
+export async function runTurn(ctx, message, bind, decisions, onProgress) {
   const controller = ctx.sessionController;
   let sessionId = message.nativeId || message.sessionId;
   const createsSession = !sessionId || sessionId.startsWith('session-remote-');
@@ -449,20 +495,42 @@ export async function runTurn(ctx, message, bind, decisions) {
       ...(effortSelection ? { effort: effortSelection } : {}),
       content: [{ type: 'text', text: message.prompt }, ...(message.images ?? [])] }, timeout());
     if (!accepted?.accepted) throw Error('DSH 未接收消息');
+    let progressBusy = false;
+    let lastProgressSig = '';
+    const progressTimer = onProgress ? setInterval(() => {
+      if (progressBusy) return;
+      progressBusy = true;
+      void observe(ctx, sessionId, events => extractDshProgress(events, requestId))
+        .then(snapshot => {
+          if (!snapshot || (!snapshot.text && !snapshot.events?.length && !snapshot.summary)) return;
+          const sig = `${snapshot.text?.length ?? 0}:${snapshot.summary ?? ''}:${snapshot.events?.length ?? 0}`;
+          if (sig === lastProgressSig) return;
+          lastProgressSig = sig;
+          return onProgress({ stage: snapshot.events?.length ? 'tool' : 'responding', ...snapshot });
+        })
+        .catch(() => undefined)
+        .finally(() => { progressBusy = false; });
+    }, 3000) : null;
+    progressTimer?.unref?.();
     const deadline = Date.now() + (Number(message.timeoutMs) || 90 * 60_000);
     let cursor = state.cursor;
     let result;
-    while (true) {
-      const remaining = Math.max(10000, Math.min(180000, deadline - Date.now()));
-      result = await controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining }, AbortSignal.timeout(remaining + 15000));
-      if (result.reason === 'idle' || result.reason === 'input-required') break;
-      if (result.reason === 'timeout' && Date.now() < deadline) {
-        const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
-        const explicitlyIdle = latest?.running === false || latest?.status === 'idle';
-        if (explicitlyIdle) { result = { reason: 'idle' }; break; }
-        continue;
+    try {
+      while (true) {
+        const remaining = Math.max(10000, Math.min(180000, deadline - Date.now()));
+        result = await controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining }, AbortSignal.timeout(remaining + 15000));
+        if (result.reason === 'idle' || result.reason === 'input-required') break;
+        if (result.reason === 'timeout' && Date.now() < deadline) {
+          const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
+          if (Number.isFinite(latest?.cursor) && latest.cursor > cursor) cursor = latest.cursor;
+          const explicitlyIdle = latest?.running === false || latest?.status === 'idle';
+          if (explicitlyIdle) { result = { reason: 'idle' }; break; }
+          continue;
+        }
+        break;
       }
-      break;
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
     if (result.reason === 'input-required') {
       const question = result.state?.pendingInput?.includes('question');
@@ -488,25 +556,79 @@ export async function runTurn(ctx, message, bind, decisions) {
   });
 }
 
+// CPU is the delta between two polls, not the lifetime average. Memory
+// headroom includes the host heap as well as the machine's available RAM.
+export function resourceSampler() {
+  const instance = randomUUID();
+  let previous, cooling = false, healthy = 0, lastStart = 0, lastActive = 0;
+  return (active, configured, sample, now = Date.now()) => {
+    if (active > lastActive) lastStart = now;
+    lastActive = active;
+    if (!sample) {
+      const cores = cpus();
+      const ticks = cores.reduce((v, c) => {
+        v.idle += c.times.idle;
+        v.total += Object.values(c.times).reduce((a, b) => a + b, 0);
+        return v;
+      }, { idle: 0, total: 0 });
+      const cpu = previous && ticks.total > previous.total
+        ? Math.max(0, Math.min(100, Math.round(100 * (1 - (ticks.idle - previous.idle) / (ticks.total - previous.total))))) : null;
+      previous = ticks;
+      const mib = bytes => Math.floor(bytes / 1048576);
+      const heap = getHeapStatistics();
+      sample = { cpu, totalMiB: mib(totalmem()), availableMiB: mib(freemem()),
+        pid: process.pid, rssMiB: mib(process.memoryUsage.rss()), heapLimitMiB: mib(heap.heap_size_limit),
+        heapPercent: Math.min(100, Math.ceil(100 * heap.used_heap_size / heap.heap_size_limit)) };
+    }
+    const { cpu, totalMiB, availableMiB, rssMiB, heapPercent } = sample;
+    const reserve = Math.min(totalMiB * 0.35, Math.max(768, totalMiB * 0.15));
+    const memory = availableMiB < reserve || heapPercent >= 85;
+    const saturated = cpu !== null && cpu >= 90;
+    if (memory || saturated) { cooling = true; healthy = 0; }
+    else if (cooling) {
+      healthy = availableMiB > reserve * 1.2 && heapPercent < 76 && cpu !== null && cpu < 78 ? healthy + 1 : 0;
+      if (healthy >= 2) cooling = false;
+    }
+    const pressure = memory ? 'memory' : saturated ? 'cpu' : cooling ? 'recovering' : 'normal';
+    // Ramp up after each launch. A large machine can continue growing; a
+    // loaded host still renews every running session and sends its replies.
+    const cost = Math.max(384, rssMiB / Math.max(1, active));
+    const headroom = Math.max(0, Math.floor((availableMiB - reserve) / cost));
+    const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
+    const slots = cooling || (active && now - lastStart < 15000) ? 0
+      : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
+    return { instance, ...sample, pressure, active, slots };
+  };
+}
+
 export function apply(ctx) {
+  const sample = resourceSampler();
+  let retryAfter = 0, failures = 0, lastWarningAt = 0;
   const decisions = registerTurnDecisions(ctx);
   let stopped = false, polling = false, syncing = false, lastSync = 0;
-  let identity, lastError, proxy, reportedModelsKey = '';
+  let identity, lastError, proxy, reportedModelsKey = '', lastModels = 0;
   const activeSessions = new Map();
   const pendingReplies = new Map();
   const synced = new Map();
   const relayed = new Set();
   function warn(error) {
-    const reason = clean(String(error.message || '桥接错误')).slice(0, 160);
-    if (reason !== lastError) console.warn('[Daxe]', reason);
+    const reason = clean(String(error?.message || '桥接错误')).slice(0, 160);
+    if (Date.now() - lastWarningAt >= 60000 || (!lastError && reason)) {
+      console.warn('[Daxe]', reason);
+      lastWarningAt = Date.now();
+    }
     lastError = reason;
   }
   async function sync(config) {
     const { items } = await ctx.sessionController.list({}, timeout());
     const visible = items.filter(s => s.origin !== 'subagent' && !s.blank).slice(0, 20);
+    const current = new Set(visible.map(s => s.sessionId));
+    for (const id of synced.keys()) if (!current.has(id)) synced.delete(id);
+    if (relayed.size > 2048) for (const id of [...relayed].slice(0, relayed.size - 1024)) relayed.delete(id);
     for (const [index, item] of visible.entries()) {
       if (index > 0) await yieldToEventLoop();
-      if (stopped || identity !== config || item.running || synced.has(item.sessionId) && synced.get(item.sessionId) === item.updatedAt) continue;
+      if (stopped || identity !== config || activeSessions.size) return;
+      if (item.running || synced.has(item.sessionId) && synced.get(item.sessionId) === item.updatedAt) continue;
       try {
         const session = await readSession(ctx, item);
         if (!session.messages.length) continue;
@@ -548,14 +670,49 @@ export function apply(ctx) {
   async function execute(config, message, task) {
     const sessionKey = task ? `task:${task.runId}` : message.sessionId;
     const receiptKey = task ? `task:${task.runId}` : `msg:${message.id}`;
+    let renewing = false;
+    let latestProgress = null;
+    let progressUnsupported = false;
+    const sendHeartbeat = async (progressOverride) => {
+      if (stopped || renewing || (!task && !message.id)) return;
+      renewing = true;
+      const progress = progressOverride ?? latestProgress;
+      try {
+        if (task) {
+          await post(config, 'heartbeat', { runId: task.runId });
+        } else if (progress && !progressUnsupported) {
+          try {
+            await post(config, 'chat/heartbeat', { id: message.id, progress });
+          } catch (error) {
+            if (/ HTTP (400|422)\b/.test(String(error?.message || ''))) {
+              progressUnsupported = true;
+              await post(config, 'chat/heartbeat', { id: message.id });
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          await post(config, 'chat/heartbeat', { id: message.id });
+        }
+      } catch (error) {
+        warn(error);
+      } finally {
+        renewing = false;
+      }
+    };
+    const reportProgress = (progress) => {
+      if (!progress || task || !message.id) return;
+      latestProgress = progress;
+      void sendHeartbeat(progress);
+    };
     const renew = setInterval(() => {
-      if (task) void post(config, 'heartbeat', { runId: task.runId }).catch(warn);
-      else if (message.id) void post(config, 'chat/heartbeat', { id: message.id }).catch(warn);
+      void sendHeartbeat();
     }, 20000);
     let remoteWorktreeDir;
     try {
       let preparedMessage = message;
       if (message.remoteGit?.remoteUrl) {
+        reportProgress({ stage: 'preparing_git', summary: '准备远端 Git 工作树', events: [{ kind: 'stage', label: '准备远端 Git 工作树', detail: message.remoteGit.branch }] });
         await ensureRemoteGitCredential(config, message.remoteGit.remoteUrl).catch(warn);
         remoteWorktreeDir = await prepareRemoteWorktree(message.remoteGit);
         preparedMessage = { ...message, cwd: remoteWorktreeDir };
@@ -563,8 +720,9 @@ export function apply(ctx) {
       const result = await runTurn(ctx, preparedMessage, task ? undefined : async nativeId => {
         const bound = await post(config, 'chat/bind', { id: message.id, nativeId });
         if (!bound.ok) throw Error('无法绑定远程原会话');
-      }, config.autoDecisions === false ? undefined : decisions);
+      }, config.autoDecisions === false ? undefined : decisions, reportProgress);
       if (remoteWorktreeDir && message.remoteGit) {
+        reportProgress({ stage: 'pushing', summary: '推送远端交付分支', events: [{ kind: 'stage', label: '推送远端交付分支', detail: message.remoteGit.branch }] });
         await pushRemoteWorktree(remoteWorktreeDir, message.remoteGit);
       }
       const [path, body] = task
@@ -583,7 +741,7 @@ export function apply(ctx) {
     }
   }
   async function tick() {
-    if (stopped || polling) return;
+    if (stopped || polling || Date.now() < retryAfter) return;
     polling = true;
     try {
       const next = readConfig();
@@ -593,6 +751,7 @@ export function apply(ctx) {
         // Bind before the first network round trip so the MCP client can
         // initialize at plugin startup. Hold requests until identity is verified.
         const catalog = await collectModels(ctx);
+        lastModels = Date.now();
         const hbBody = catalog.models.length || catalog.currentModel ? catalog : {};
         const ready = post(next, next.channel ? 'heartbeat' : 'heartbeat?bridge=dsh-3', hbBody).then(check => {
           if (!next.agentId || check.agentId !== next.agentId) throw Error('桥接凭据与目标智能体不匹配');
@@ -621,7 +780,8 @@ export function apply(ctx) {
         await sendReceipt(config, key, path, body);
       }
       let pollExtras = {};
-      if (Date.now() - lastSync > 15000) {
+      if (!activeSessions.size && Date.now() - lastModels > 60000) {
+        lastModels = Date.now();
         const catalog = await collectModels(ctx);
         const nextKey = JSON.stringify(catalog.models.length || catalog.currentModel ? catalog : {});
         if (nextKey !== '{}' && nextKey !== reportedModelsKey) {
@@ -630,9 +790,10 @@ export function apply(ctx) {
         }
       }
       const configuredMax = Number(config.maxConcurrency);
-      const hasLocalCap = Number.isFinite(configuredMax) && configuredMax >= 1;
-      const slots = hasLocalCap ? Math.max(0, Math.floor(configuredMax) - activeSessions.size) : 100;
+      const resources = sample(activeSessions.size, configuredMax);
+      const slots = resources.slots;
       const poll = await post(config, 'chat/poll', {
+        resources,
         bridgeVersion: 2,
         busy: slots === 0,
         maxMessages: Math.max(1, Math.min(100, slots)),
@@ -641,16 +802,17 @@ export function apply(ctx) {
         ...pollExtras,
       });
       if (stopped) return;
+      failures = 0;
       const incoming = Array.isArray(poll.messages) ? poll.messages : poll.message ? [poll.message] : [];
       if (incoming.length) {
         for (const msg of incoming) {
           if (activeSessions.has(msg.sessionId)) continue;
           activeSessions.set(msg.sessionId, msg.id);
-          void execute(config, msg);
+          void execute(config, msg).catch(warn);
         }
         return;
       }
-      if (activeSessions.size > 0) return;
+      if (activeSessions.size > 0 || !slots) return;
       if (!syncing && Date.now() - lastSync > 15000) {
         syncing = true;
         lastSync = Date.now();
@@ -660,9 +822,12 @@ export function apply(ctx) {
       if (task?.runId && !stopped) {
         const taskKey = `task:${task.runId}`;
         activeSessions.set(taskKey, task.runId);
-        void execute(config, { prompt: task.issue.promptText || task.issue.goal }, task);
+        void execute(config, { prompt: task.issue.promptText || task.issue.goal }, task).catch(warn);
       }
-    } catch (error) { warn(error); }
+    } catch (error) {
+      retryAfter = Date.now() + Math.min(30000, 2000 * 2 ** Math.min(4, failures++)) + Math.random() * 1000;
+      warn(error);
+    }
     finally { polling = false; }
   }
   const timer = setInterval(() => void tick(), 5000);

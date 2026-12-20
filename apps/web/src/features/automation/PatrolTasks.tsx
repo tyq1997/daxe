@@ -474,7 +474,10 @@ export function PatrolTasks({
 
   const submit = async (id: string, text: string, files: File[], archiveConfirmed: boolean) => {
     const targetEpoch = scopeEpochRef.current;
-    await activeApi.post(activePath + '/blockers/' + encodeURIComponent(id),
+    const found = snapshot?.tasks?.find((item) => item.issueId === id);
+    const taskPatrolId = found?.patrolId ?? found?.blocker?.rawLogRef?.patrolId;
+    const targetPath = taskPatrolId ? patrolPath(taskPatrolId) : activePath;
+    await activeApi.post(targetPath + '/blockers/' + encodeURIComponent(id),
       { text, archiveConfirmed, attachments: await Promise.all(files.map(encodeFile)) });
     if (scopeEpochRef.current === targetEpoch) {
       await Promise.all([listRefreshRef.current(), refreshTriggerRef.current()]);
@@ -483,7 +486,9 @@ export function PatrolTasks({
 
   const runBlockerAction = async (task: PatrolTask, action: PatrolBlockerAction) => {
     const targetEpoch = scopeEpochRef.current;
-    await activeApi.post(activePath + '/blockers/' + encodeURIComponent(task.issueId) + '/actions',
+    const taskPatrolId = task.patrolId ?? task.blocker?.rawLogRef?.patrolId;
+    const targetPath = taskPatrolId ? patrolPath(taskPatrolId) : activePath;
+    await activeApi.post(targetPath + '/blockers/' + encodeURIComponent(task.issueId) + '/actions',
       { action: action.id });
     if (scopeEpochRef.current === targetEpoch) {
       await Promise.all([listRefreshRef.current(), refreshTriggerRef.current()]);
@@ -557,7 +562,7 @@ export function PatrolTasks({
                 {task.blockedCount > 0 && <small>{task.blockedCount} 项阻塞</small>}
               </span>
               <span aria-hidden="true" className="patrol-task-page__chevron">{open ? '⌃' : '⌄'}</span>
-              {!open && <CompactProgress task={task}/>}
+              {!selectedTask && <CompactProgress task={task}/>}
             </button>
             <button className="patrol-archive-action" type="button" disabled={archiveBusy || controlPending}
               aria-label={'归档轮巡 ' + task.name} onClick={() => void toggleArchive(task, true)}>归档</button>
@@ -598,6 +603,8 @@ export function PatrolTasks({
       )}
       </>}
     </section>
+    {!archived && [...new Set((snapshot?.tasks ?? []).map(t => t.remoteWait).filter(Boolean))]
+      .map(reason => <p key={reason} role="status" className="muted">{reason}</p>)}
     {!archived && <PatrolBlockers
       tasks={snapshot?.tasks ?? []}
       submit={submit}

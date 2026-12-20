@@ -3,7 +3,7 @@ import { renderMarkdown } from './markdown.ts';
 import { ToolCard } from './ToolCard.tsx';
 import type { ChatMessage } from './chatStore.ts';
 import { ChatAttachmentView } from './ChatAttachments.tsx';
-import { readChatDraft, writeChatDraft } from './native-state.ts';
+import { writeChatDraft } from './native-state.ts';
 
 export interface MessageListProps {
   messages: readonly ChatMessage[];
@@ -107,6 +107,14 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
   const pendingScrollTop = useRef<string | null>(null);
 
   const restored = useRef(false);
+  useEffect(() => {
+    restored.current = false;
+    followRef.current = true;
+    setFollow(true);
+    prependAnchor.current = null;
+    if (scrollKey) writeChatDraft(scrollKey, '');
+  }, [scrollKey]);
+
   useEffect(() => () => {
     if (scrollSaveTimer.current) {
       clearTimeout(scrollSaveTimer.current);
@@ -127,13 +135,15 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
     }
     if (!restored.current) {
       restored.current = true;
-      const saved = scrollKey ? readChatDraft(scrollKey) : '';
-      if (saved) {
-        element.scrollTop = Number(saved);
-        followRef.current = false;
-        setFollow(false);
-        return;
-      }
+      followRef.current = true;
+      setFollow(true);
+      element.scrollTop = element.scrollHeight;
+      const raf = requestAnimationFrame(() => {
+        if (followRef.current && scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+      return () => cancelAnimationFrame(raf);
     }
     if (followRef.current) element.scrollTop = element.scrollHeight;
   }, [messages, follow, scrollKey]);

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DbHandle } from '../../db/client.ts';
 import {
   canonicalMcpPlatform,
@@ -828,7 +828,7 @@ export function deriveMcpHealth(input: DeriveMcpHealthInput): McpPatrolSnapshot 
 // 受管配置只读解析：与 app.ts 写入侧使用同一组路径，但不写任何文件。
 // ---------------------------------------------------------------------------
 
-const MANAGED_ADAPTERS = new Set(['antigravity', 'claude', 'gemini', 'codex', 'dsh']);
+const MANAGED_ADAPTERS = new Set(['antigravity', 'claude', 'gemini', 'codex', 'dsh', 'grok', 'trae']);
 const BLOCK_BEGIN = '# BEGIN Daxe MCP (managed)';
 const BLOCK_END = '# END Daxe MCP (managed)';
 
@@ -843,11 +843,16 @@ export function isManagedMcpAdapter(adapterType: string): boolean {
 export function managedMcpConfigPaths(
   adapterType: string,
   env: Record<string, string | undefined> = process.env,
+  workspace?: string | null,
 ): string[] {
-  return configCandidates(adapterType, env)?.paths ?? [];
+  return configCandidates(adapterType, env, workspace)?.paths ?? [];
 }
 
-function configCandidates(adapterType: string, env: Record<string, string | undefined>): {
+function configCandidates(
+  adapterType: string,
+  env: Record<string, string | undefined>,
+  workspace?: string | null,
+): {
   kind: 'json' | 'block';
   paths: string[];
   urlField: 'url' | 'serverUrl';
@@ -872,6 +877,23 @@ function configCandidates(adapterType: string, env: Record<string, string | unde
         paths: [join(env['DSH_HOME'] || join(home, '.dsh'), 'profiles', 'desktop', 'cordis.patch.yml')],
         urlField: 'url',
       };
+    case 'grok':
+      return {
+        kind: 'block',
+        paths: [join(env['GROK_HOME'] || join(home, '.grok'), 'config.toml')],
+        urlField: 'url',
+      };
+    case 'trae': {
+      // TAN-11242：Trae CLI 2.0 / IDE 都会读取项目根目录的 .trae/mcp.json。
+      // 该文件依赖智能体的工作区，因此由调用方把已解析的 workspace/cwd 传进来；
+      // 同时把用户级 ~/.trae/mcp.json 作为只读候选，兼容手工全局配置。
+      const paths: string[] = [];
+      const root = workspace?.trim() || env['TRAE_WORKSPACE']?.trim();
+      if (root) paths.push(join(root, '.trae', 'mcp.json'));
+      const homePath = join(env['TRAE_HOME']?.trim() || join(home, '.trae'), 'mcp.json');
+      if (!paths.includes(homePath)) paths.push(homePath);
+      return { kind: 'json', paths, urlField: 'url' };
+    }
     default:
       return null;
   }
@@ -889,9 +911,13 @@ function parseManagedBlock(raw: string): { endpoint: string | null; token: strin
 
 export function readManagedMcpConfig(
   adapterType: string,
-  options: { env?: Record<string, string | undefined>; expectedEndpoint?: string | null } = {},
+  options: {
+    env?: Record<string, string | undefined>;
+    expectedEndpoint?: string | null;
+    workspace?: string | null;
+  } = {},
 ): McpConfigEvidence {
-  const candidates = configCandidates(adapterType, options.env ?? {});
+  const candidates = configCandidates(adapterType, options.env ?? {}, options.workspace);
   if (!candidates) {
     return { supported: false, present: false, matchesEndpoint: false, disabled: false, path: null, endpoint: null, hasToken: false };
   }
@@ -1081,12 +1107,16 @@ export async function handshakeMcpEndpoint(request: McpHandshakeRequest): Promis
 export interface McpPatrolAgentRow {
   id: string;
   adapterType: string;
+  /** Grok/Trae 的运行 adapterType 是 acp，但 MCP 能力/受管配置属于各自平台。 */
+  platformId?: string | null;
   deviceId: string | null;
   enabled: boolean;
   teamId: string | null;
   ownerUserId: string | null;
   scope: string;
   version: number;
+  /** Trae 的受管配置位于工作区 `.trae/mcp.json`，需要按工作目录读取。 */
+  cwd?: string | null;
   /** 仅用于识别 `runtime.mcpChannel === 'none'` 的显式关闭。 */
   adapterConfig?: string | null;
 }
@@ -1111,7 +1141,7 @@ export interface McpPatrolOptions {
   expectedTools?: readonly string[];
   /** 期望的本机 MCP 入口；配置地址必须与它一致。 */
   expectedEndpoint?: () => string | null;
-  readConfig?: (adapterType: string) => McpConfigEvidence;
+  readConfig?: (adapterType: string, agent?: McpPatrolAgentRow) => McpConfigEvidence;
   /** 凭据校验必须能看到智能体归属，才能核对团队/账号授权范围。 */
   resolveCredential?: (token: string, agent: McpPatrolAgentRow) => McpCredentialEvidence;
   probe?: (request: McpHandshakeRequest) => Promise<McpHandshakeEvidence>;
@@ -1296,12 +1326,17 @@ export class McpPatrolService {
     // M02：远程 Worker 也要在定时扫描里刷新，但只读设备通道回报，不在本机握手。
     const adapters = this.options.adapters ?? [...MANAGED_ADAPTERS, 'external'];
     const placeholders = adapters.map(() => '?').join(',');
+    const acpPlatforms = ['grok', 'trae'].filter((platform) => adapters.includes(platform));
+    const acpPlatformSql = acpPlatforms.length
+      ? ` OR (adapter_type = 'acp' AND platform_id IN (${acpPlatforms.map(() => '?').join(',')}))`
+      : '';
     try {
       const rows = this.options.db().sqlite.prepare(
-        `SELECT id, adapter_type AS adapterType, device_id AS deviceId, enabled,
-                team_id AS teamId, owner_user_id AS ownerUserId, scope, version, adapter_config AS adapterConfig
-           FROM agents WHERE enabled = 1 AND adapter_type IN (${placeholders})`,
-      ).all(...adapters) as Array<Omit<McpPatrolAgentRow, 'enabled'> & { enabled: number | boolean }>;
+        `SELECT id, adapter_type AS adapterType, platform_id AS platformId, device_id AS deviceId, enabled,
+                team_id AS teamId, owner_user_id AS ownerUserId, scope, version, cwd,
+                adapter_config AS adapterConfig
+           FROM agents WHERE enabled = 1 AND (adapter_type IN (${placeholders})${acpPlatformSql})`,
+      ).all(...adapters, ...acpPlatforms) as Array<Omit<McpPatrolAgentRow, 'enabled'> & { enabled: number | boolean }>;
       return rows.map((row) => ({ ...row, enabled: Boolean(row.enabled) }));
     } catch {
       return [];
@@ -1311,8 +1346,9 @@ export class McpPatrolService {
   private loadAgent(agentId: string): McpPatrolAgentRow | undefined {
     try {
       const row = this.options.db().sqlite.prepare(
-        `SELECT id, adapter_type AS adapterType, device_id AS deviceId, enabled,
-                team_id AS teamId, owner_user_id AS ownerUserId, scope, version, adapter_config AS adapterConfig
+        `SELECT id, adapter_type AS adapterType, platform_id AS platformId, device_id AS deviceId, enabled,
+                team_id AS teamId, owner_user_id AS ownerUserId, scope, version, cwd,
+                adapter_config AS adapterConfig
            FROM agents WHERE id = ?`,
       ).get(agentId) as (Omit<McpPatrolAgentRow, 'enabled'> & { enabled: number | boolean }) | undefined;
       return row ? { ...row, enabled: Boolean(row.enabled) } : undefined;
@@ -1518,14 +1554,20 @@ export class McpPatrolService {
         attempts,
       }));
     }
-    const adapterSupported = isManagedMcpAdapter(row.adapterType) &&
-      (this.options.adapters ? this.options.adapters.includes(row.adapterType) : true) &&
+    const platform = row.platformId === 'grok' || row.platformId === 'trae'
+      ? row.platformId
+      : row.adapterType;
+    const adapterSupported = isManagedMcpAdapter(platform) &&
+      (this.options.adapters ? this.options.adapters.includes(platform) : true) &&
       !this.channelDisabled(row.adapterConfig);
     const deviceManaged = Boolean(row.deviceId) || row.scope !== 'local';
     const config = adapterSupported
-      ? (this.options.readConfig?.(row.adapterType) ?? readManagedMcpConfig(row.adapterType, {
+      ? (this.options.readConfig?.(platform, row) ?? readManagedMcpConfig(platform, {
           env: this.options.env ?? process.env,
           expectedEndpoint: this.options.expectedEndpoint?.() ?? null,
+          workspace: platform === 'trae'
+            ? (row.cwd?.trim() || join(dirname(this.options.db().path), 'trae-chat'))
+            : undefined,
         }))
       : null;
     let credential = config ? this.credentialFor(config, row) : null;
@@ -1583,7 +1625,7 @@ export class McpPatrolService {
       deviceManaged,
       deviceOnline: remote?.deviceOnline ?? null,
       supportedAdapter: adapterSupported,
-      agentPlatform: row.adapterType,
+      agentPlatform: platform,
       config,
       credential,
       channel: row.scope === 'remote' ? 'remote' : 'local',

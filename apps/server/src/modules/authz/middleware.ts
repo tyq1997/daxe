@@ -107,6 +107,13 @@ export function installAclHook(
     if (path === '/api/model-connections' || path.startsWith('/api/model-connections/')) return;
     // TAN-11070：C01 连接记录按 Agent 归属团队自行鉴权，路由内强制 JWT/团队隔离。
     if (path === '/api/agent-connections' || path.startsWith('/api/agent-connections/')) return;
+    // TAN-11213：账号 Profile / 接力策略按团队自行鉴权（team.read / settings.update），
+    // 支持本地单租户与 JWT 团队两种模式，不落入通用 issue/project ACL 映射。
+    if (path === '/api/account-profiles' || path.startsWith('/api/account-profiles/')) return;
+    if (path === '/api/relay-policies' || path.startsWith('/api/relay-policies/')) return;
+    // TAN-11217：接力事件只读投影；按 teamId/可见团队在路由内自行鉴权（team.read），
+    // 与账号 Profile 列表一样不要求先选中团队。
+    if (path === '/api/account-relay-events') return;
     // TAN-11065 返修：Gateway 会话按 Agent 归属 + 角色写权限 + 已批准凭据自行鉴权，
     // 列表必须支持个人上下文（不带 x-daex-team），不走全局「请先选择团队」拦截。
     if (path === '/api/openclaw/gateway' || path.startsWith('/api/openclaw/gateway/')) return;

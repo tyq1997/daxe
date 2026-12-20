@@ -60,8 +60,14 @@ export interface AgentRecord {
   autoProcessLabels: string[];
   /** TAN-11033：平台专属非敏感配置（扣子：botId/apiBase/mode/pollIntervalMs/enable）。 */
   adapterConfig?: Record<string, unknown>;
+  /** TAN-11232/11237/11244：远端桥接平台（dsh / workbuddy / codex / antigravity / trae）。 */
+  remotePlatform?: 'dsh' | 'workbuddy' | 'codex' | 'antigravity' | 'trae' | null;
   /** TAN-11037：平台专属可选配置（仅 OpenClaud）。 */
-  platformConfig?: { mcpServerName?: string; mcpMode?: 'bridge' | 'native' };
+  platformConfig?: {
+    mcpServerName?: string;
+    mcpMode?: 'bridge' | 'native';
+    remotePlatform?: 'dsh' | 'workbuddy' | 'codex' | 'antigravity' | 'trae';
+  };
   createdAt: string;
   updatedAt: string;
   version: number;
@@ -441,4 +447,3 @@ export interface OpenClawVerifyResponse {
   serverName: string;
   observedAt: string;
 }
-

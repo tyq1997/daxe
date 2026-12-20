@@ -1,5 +1,6 @@
-﻿import { resolvePlatformId } from '@daex/core';
+import { resolvePlatformId } from '@daex/core';
 import type { AgentView, PlatformConfig } from './schemas.ts';
+import { remotePlatformFromConfig } from '../chat/remote-bridges.ts';
 
 /** agents 表行（SQLite：布尔是 0/1，JSON 字段是 TEXT）。 */
 export interface AgentRow {
@@ -55,6 +56,9 @@ function maskEnv(env: Record<string, string>): Record<string, string> {
 
 /** 行 → API 视图：解析 JSON 列、布尔归一，避免路由层各写一遍。 */
 export function toAgentView(row: AgentRow): AgentView {
+  const adapterConfig = parseJson<Record<string, unknown>>(row.adapterConfig ?? '{}', {});
+  const platformConfig = parseJson<PlatformConfig>(row.platformConfig ?? '{}', {});
+  const remotePlatform = remotePlatformFromConfig(adapterConfig, platformConfig);
   return {
     id: row.id,
     name: row.name,
@@ -83,8 +87,9 @@ export function toAgentView(row: AgentRow): AgentView {
     modelRef: row.modelRef,
     autoProcessMode: row.autoProcessMode as AgentView['autoProcessMode'],
     autoProcessLabels: parseJson<string[]>(row.autoProcessLabels, []),
-    adapterConfig: parseJson<Record<string, unknown>>(row.adapterConfig ?? '{}', {}),
-    platformConfig: parseJson<PlatformConfig>(row.platformConfig ?? '{}', {}),
+    adapterConfig,
+    remotePlatform,
+    platformConfig,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     version: row.version,

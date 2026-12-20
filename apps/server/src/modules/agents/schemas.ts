@@ -1,4 +1,4 @@
-﻿import { z } from 'zod';
+import { z } from 'zod';
 import {
   AGENT_PLATFORM_IDS,
   RuntimeAccessSchema,
@@ -219,6 +219,8 @@ export const PlatformConfigSchema = z
       .refine((value) => value !== '__proto__', '保留名称，不能用作 MCP 服务器名')
       .optional(),
     mcpMode: z.enum(['bridge', 'native']).optional(),
+    /** TAN-11232/11237/11244：远端桥接平台标记（dsh / workbuddy / codex / antigravity / trae），由 worker-key 签发接口写入。 */
+    remotePlatform: z.enum(['dsh', 'workbuddy', 'codex', 'antigravity', 'trae']).optional(),
   })
   .strict();
 export type PlatformConfig = z.infer<typeof PlatformConfigSchema>;
@@ -344,6 +346,8 @@ export interface AgentView {
   autoProcessLabels: string[];
   /** TAN-11033：平台专属非敏感配置（扣子：botId/apiBase/mode/enable…）。 */
   adapterConfig: Record<string, unknown>;
+  /** TAN-11232/11237/11244：远端桥接平台（dsh / workbuddy / codex / antigravity / trae），来自 adapterConfig.remotePlatform。 */
+  remotePlatform?: 'dsh' | 'workbuddy' | 'codex' | 'antigravity' | 'trae' | null;
   /** TAN-11037：平台专属可选配置，默认 {}。 */
   platformConfig: PlatformConfig;
   createdAt: string;

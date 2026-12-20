@@ -830,7 +830,7 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
 
   register(
     'create_patrol_task',
-    '在团队下新建自动化轮巡任务（需 settings.update 权限）；支持指定项目/里程碑/事项范围、调度与执行智能体及模型、逐事项路由、指令备注与并发上限。若 enabled=true，将立即启动并自动暂停该团队此前的轮巡（保留进度）。',
+    '在团队下新建自动化轮巡任务（需 settings.update 权限）；支持指定项目/里程碑/事项范围、调度与执行智能体及模型、逐事项路由、指令备注与并发上限。同团队支持同时启用不限数量的轮巡，不会暂停已有轮巡。',
     z.strictObject({
       teamId: TeamRef.optional(),
       requestId: z.uuid().optional().describe('可选幂等请求 UUID，用于重复提交去重'),
@@ -927,7 +927,7 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
 
   register(
     'set_patrol_enabled',
-    '启动或暂停指定自动化轮巡（需 settings.update 权限）。启用某条轮巡时会自动暂停同团队其他轮巡；暂停仅停止新派单，保留在途会话与进度。',
+    '启动或暂停指定自动化轮巡（需 settings.update 权限）。同团队允许同时启用不限数量的轮巡，启用本条不会暂停其他轮巡；暂停仅停止新派单，保留在途会话与进度。',
     z.strictObject({
       teamId: TeamRef.optional(),
       patrolId: Id.optional().describe('轮巡 ID；省略时作用于当前团队当前轮巡'),
@@ -977,6 +977,9 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
         : (handle.sqlite.prepare(
           `SELECT data FROM automation_patrol_tasks
            WHERE team_id = ?${input.patrolId ? " AND json_extract(data, '$.patrolId') = ?" : ''}
+           AND NOT EXISTS (SELECT 1 FROM automation_patrol_configs cfg
+             WHERE cfg.id = json_extract(automation_patrol_tasks.data, '$.patrolId')
+               AND cfg.team_id = automation_patrol_tasks.team_id AND cfg.archived_at IS NOT NULL)
            ${targetIssueId ? 'AND issue_id = ?' : ''} ORDER BY rowid DESC`,
         ).all(...[teamId, input.patrolId, targetIssueId].filter((value) => value != null)) as Array<{ data: string }>)
           .map(({ data }) => JSON.parse(data) as { issueId: string; phase: string });

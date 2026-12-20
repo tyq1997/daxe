@@ -227,6 +227,8 @@ test('空库迁移成功、重复执行幂等、WAL 与全部表存在', (t) => 
       '0097_bug_feedback.sql',
       '0098_memory_backend.sql',
       '0099_memory_vector_deriver.sql',
+      '0100_memory_engine_config.sql',
+      '0101_account_relay.sql',
     ]);
 
     const second = migrateDatabase(handle);
@@ -498,6 +500,8 @@ test('0032 放开状态 CHECK：旧库升级保留事项/关联/FTS，且可写�
       '0097_bug_feedback.sql',
       '0098_memory_backend.sql',
       '0099_memory_vector_deriver.sql',
+      '0100_memory_engine_config.sql',
+      '0101_account_relay.sql',
     ]);
     assert.deepEqual(migrateDatabase(handle, fullDir), []);
     const platformColumns = (handle.sqlite.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>)
@@ -649,6 +653,8 @@ test('0038/0039 旧库升级：桥接凭据到期格式归一，到期前/到期
       '0097_bug_feedback.sql',
       '0098_memory_backend.sql',
       '0099_memory_vector_deriver.sql',
+      '0100_memory_engine_config.sql',
+      '0101_account_relay.sql',
     ]);
     const row = handle.sqlite.prepare(
       'SELECT expires_at AS expiresAt FROM mcp_worker_credentials WHERE id = ?',

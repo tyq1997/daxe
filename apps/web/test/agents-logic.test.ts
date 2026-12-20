@@ -250,3 +250,31 @@ test('TAN-11037：OpenClaud 可选配置只在该平台落库，且校验服务�
   assert.equal(filled.openclawMcpServerName, 'daxe-prod');
   assert.equal(filled.openclawMcpMode, 'native');
 });
+
+test('TAN-11241：Trae 平台可选且以 acp 接入、默认命令 traecli acp serve', () => {
+  const trae = agentPlatformOptions().find(({ id }) => id === 'trae');
+  assert.ok(trae);
+  assert.equal(trae.label, 'Trae');
+  assert.equal(trae.adapterType, 'acp');
+  assert.equal(trae.command, 'traecli');
+  assert.deepEqual(trae.args, ['acp', 'serve']);
+  assert.deepEqual(trae.detectArgs, ['--version']);
+  assert.equal(trae.localCli, true);
+  assert.equal(trae.adapterImplemented, true);
+  const values = {
+    ...EMPTY_FORM,
+    name: 'Trae',
+    platformId: 'trae' as const,
+    adapterType: 'acp',
+    accessMode: 'acp' as const,
+    command: 'traecli',
+    args: 'acp serve',
+  };
+  assert.deepEqual(validateAgentForm(values), {});
+  const payload = toAgentPayload(values);
+  assert.equal(payload['platformId'], 'trae');
+  assert.equal(payload['adapterType'], 'acp');
+  assert.equal(payload['command'], 'traecli');
+  assert.deepEqual(payload['args'], ['acp', 'serve']);
+  assert.deepEqual(payload['adapterConfig'], { runtime: { accessMode: 'acp', mcpChannel: 'none' } });
+});

@@ -14,7 +14,13 @@
  * 事项侧也没有「所需能力」字段，凭空匹配等于造假。这里的能力维度指**执行能力**：
  * 该 Agent 在当前平台上是否真的能跑起来。缺失的平台能力一律给出阻塞原因。
  */
-import { findAgentPlatform } from '@daex/core';
+import {
+  findAgentPlatform,
+  orderRelayCandidates,
+  type AccountProvider,
+  type RelayCandidateProfile,
+  type RelayOrderingStrategy,
+} from '@daex/core';
 import type { AutoProcessMode } from './schemas.ts';
 
 /** 执行通路：本机起 run / 由外部 Worker 认领 / 当前版本无法执行。 */
@@ -235,4 +241,51 @@ export function parseJsonArray(text: string): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * TAN-11215：账号接力选路与执行者资格协同。
+ *
+ * `AccountRelayScheduler` 负责 Profile 生命周期、粘性、串行锁与唤醒；
+ * 这里只做纯排序前的执行者过滤：dispatcher 已判定不可执行的 Agent（停用、无命令、
+ * 容量已满等）对应的账号候选不进入接力顺序。顺序本身沿用 core 的
+ * `orderRelayCandidates`（跨工具优先 / 同工具优先 / custom，API Key 最后兜底）。
+ */
+export interface RelayRouteProfile extends RelayCandidateProfile {
+  agentId?: string;
+  deviceId?: string;
+}
+
+export function planRelayRoute<T extends RelayRouteProfile>(input: {
+  policy: { candidates: readonly string[]; orderingStrategy: RelayOrderingStrategy };
+  profiles: readonly T[];
+  currentProvider?: AccountProvider | null;
+  excludeProfileId?: string | null;
+  now?: Date | string | number;
+  /** 来自 evaluateExecutor/去重后的不可用 Agent；其账号不参与本轮接力。 */
+  unavailableAgentIds?: ReadonlySet<string>;
+}): { ordered: T[]; skippedByExecutor: T[] } {
+  const skippedByExecutor: T[] = [];
+  const available: T[] = [];
+  for (const profile of input.profiles) {
+    if (profile.agentId && input.unavailableAgentIds?.has(profile.agentId)) {
+      skippedByExecutor.push(profile);
+    } else {
+      available.push(profile);
+    }
+  }
+  const orderedBase = orderRelayCandidates({
+    policy: input.policy,
+    profiles: available,
+    currentProvider: input.currentProvider ?? null,
+    excludeProfileId: input.excludeProfileId ?? null,
+    now: input.now ?? Date.now(),
+  });
+  const byId = new Map(available.map((profile) => [profile.id, profile] as const));
+  return {
+    ordered: orderedBase
+      .map((profile) => byId.get(profile.id))
+      .filter((profile): profile is T => Boolean(profile)),
+    skippedByExecutor,
+  };
 }

@@ -117,7 +117,8 @@ export function assertAssignee(
 
   const row = handle.db
     .select({ name: agents.name, deviceId: agents.deviceId, enabled: agents.enabled, status: agents.status, lastHeartbeatAt: agents.lastHeartbeatAt,
-      command: agents.command, adapterType: agents.adapterType, scope: agents.scope, teamId: agents.teamId, seedSource: agents.seedSource })
+      command: agents.command, adapterType: agents.adapterType, platformId: agents.platformId,
+      scope: agents.scope, teamId: agents.teamId, seedSource: agents.seedSource })
     .from(agents)
     .where(and(eq(agents.id, id)))
     .get();
@@ -148,7 +149,8 @@ export function assertAssignee(
     Date.now() - Date.parse(row.lastHeartbeatAt) < 5 * 60_000;
   const localDsh = row.adapterType === 'dsh' && row.scope === 'local';
   const localAgy = row.adapterType === 'antigravity' && row.scope === 'local';
-  const requiresLocalCli = localDsh || localAgy || isLocalWorkBuddyCli(row);
+  const localTrae = row.platformId === 'trae' && row.scope === 'local';
+  const requiresLocalCli = localDsh || localAgy || localTrae || isLocalWorkBuddyCli(row);
   const localCli = !row.deviceId && (row.adapterType === 'codex' || requiresLocalCli);
   const localStatus = desktopStatus && localCli ? desktopStatus.get(id, { forceDshProbe: localDsh }) : undefined;
   const assignable = localStatus

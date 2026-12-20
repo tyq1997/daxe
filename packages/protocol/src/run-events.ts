@@ -22,6 +22,19 @@ export type RunLifecycleStatus =
   | 'canceled'
   | 'timeout';
 
+/**
+ * 账号级故障码：用于驱动账号冷却、熔断与安全接力。
+ * - quota-exhausted / rate-limited：可接力（按 resetAt 或退避等待）；
+ * - credentials-missing / permission-denied：立即熔断，等待人工处理登录或风控。
+ */
+export const AGENT_FAULT_CODES = [
+  'quota-exhausted',
+  'rate-limited',
+  'credentials-missing',
+  'permission-denied',
+] as const;
+export type AgentFaultCode = (typeof AGENT_FAULT_CODES)[number];
+
 export interface RunEventPayloads {
   status: { status: RunLifecycleStatus; detail?: string; upstreamSessionId?: string };
   /** TAN-11057：App Server 服务端发起的一次性审批请求；决定走 approval 路由。 */
@@ -43,8 +56,21 @@ export interface RunEventPayloads {
   tool_result: { callId: string; ok: boolean; result?: unknown; error?: string };
   usage: { inputTokens?: number; outputTokens?: number; costMicroYuan?: number };
   artifact: { path: string; kind?: string; size?: number };
-  error: { code: string; message: string; retryable?: boolean };
-  done: { status: Exclude<RunLifecycleStatus, 'queued' | 'running'>; exitCode?: number | null };
+  error: {
+    code: string;
+    message: string;
+    retryable?: boolean;
+    /** 结构化账号故障码；仅在能确定时给出。 */
+    faultCode?: AgentFaultCode;
+    /** 上游给出的重置时间（ISO 8601 UTC）；仅在可解析时给出。 */
+    resetAt?: string;
+  };
+  done: {
+    status: Exclude<RunLifecycleStatus, 'queued' | 'running'>;
+    exitCode?: number | null;
+    faultCode?: AgentFaultCode;
+    resetAt?: string;
+  };
 }
 
 interface RunEventEnvelope<K extends RunEventType> {

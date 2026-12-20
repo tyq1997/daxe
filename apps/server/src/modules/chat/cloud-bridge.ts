@@ -79,7 +79,7 @@ export function readCloudBridgeConfig(env: NodeJS.ProcessEnv): CloudBridgeConfig
 export function loadCloudBridgeAgent(db: DbHandle, agentId: string): AgentRecord {
   const row = db.sqlite
     .prepare(
-      `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args,
+      `SELECT id, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig, args,
               command, cwd, device_id AS deviceId, scope, health,
               last_heartbeat_at AS lastHeartbeatAt, team_id AS teamId, env, enabled,
               model_ref AS modelRef

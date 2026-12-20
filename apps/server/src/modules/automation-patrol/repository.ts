@@ -321,7 +321,11 @@ async function fetchDevOnce(repo: string) {
 
 export async function remoteOriginUrl(repo: string): Promise<string | undefined> {
   try {
-    const url = (await git(repo, 'remote', 'get-url', 'origin')).trim();
+    // Read the configured URL, not `remote get-url`: the latter applies
+    // url.<base>.insteadOf rewrites and would leak this host's local mirror
+    // path into the remote bridge payload. `git config --get` returns the raw
+    // original URL.
+    const url = (await git(repo, 'config', '--get', 'remote.origin.url')).trim();
     return /^https?:\/\/|^ssh:\/\/|^git@/i.test(url) ? url : undefined;
   } catch {
     return undefined;

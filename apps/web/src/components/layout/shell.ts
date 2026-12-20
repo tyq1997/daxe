@@ -181,6 +181,7 @@ export function Sidebar(state: SidebarState): string {
         ${navItem('automation', '自动化', null, '#/automation')}
         ${navItem('agents', '智能体', null, '#/agents')}
         ${navItem('kb', '记忆库', null, '#/kb')}
+        ${navItem('usage', '账户用量', null, '#/account-usage')}
       </nav>
 
       <div class="sidebar-section-label">工作台</div>

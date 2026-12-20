@@ -1,4 +1,4 @@
-import type { RunEvent, RunEventInput } from '@daex/protocol';
+import type { AgentFaultCode, RunEvent, RunEventInput } from '@daex/protocol';
 
 /** 适配器能力声明；supervisor 只按这些能力调度，不猜 CLI/API 差异。 */
 export interface AgentCapabilities {
@@ -28,6 +28,10 @@ export interface AgentRunResult {
   status?: 'succeeded' | 'failed' | 'canceled';
   errorCode?: string;
   errorMessage?: string;
+  /** TAN-11214：结构化账号故障码；供冷却状态机 / 安全接力直接使用。 */
+  faultCode?: AgentFaultCode;
+  /** 上游额度/限流可解析出的重置时间（ISO 8601 UTC）。 */
+  resetAt?: string;
 }
 
 export interface AgentAdapter {

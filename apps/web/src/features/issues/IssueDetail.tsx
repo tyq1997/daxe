@@ -35,6 +35,9 @@ import {
   type RollbackRecord,
   type TestFailure,
 } from './review/index.ts';
+import { RelayTrajectory } from '../accounts/RelayTrajectory.tsx';
+import { extractRelayEvents, type RelayEventLogRow } from '../accounts/relay-events.ts';
+import type { AccountRelayEvent } from '../accounts/model.ts';
 
 /**
  * Issue 详情抽屉（M1-4）。
@@ -304,6 +307,7 @@ export function IssueDetail({ issue, onRun, running = false, onClose, onSaved, a
     metadata?: Record<string, unknown> | null;
     actorId?: string;
   }>>([]);
+  const [relayEvents, setRelayEvents] = useState<AccountRelayEvent[]>([]);
   const [error, setError] = useState('');
   const [editingDesc, setEditingDesc] = useState(false);
   const [draftTitle, setDraftTitle] = useState(issue.title);
@@ -361,6 +365,26 @@ export function IssueDetail({ issue, onRun, running = false, onClose, onSaved, a
     setRollbackError(null);
     setRollbackConflict(null);
   }, [issue.id]);
+  useEffect(() => {
+    const scope = scopeRef.current;
+    const relayClient = clientFor(scope);
+    let active = true;
+    setRelayEvents([]);
+    void relayClient
+      .get<{ items?: RelayEventLogRow[] }>('/api/account-relay-events', {
+        query: { issueId: scope.issueId, limit: 20 },
+        retries: 0,
+      })
+      .then((result) => {
+        if (active && isCurrent(scope)) setRelayEvents(extractRelayEvents(result.items ?? []));
+      })
+      .catch(() => {
+        if (active && isCurrent(scope)) setRelayEvents([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [scopeKey, clientFor, isCurrent]);
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const descTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentState = detail?.state ?? issue.state;
@@ -1452,6 +1476,7 @@ export function IssueDetail({ issue, onRun, running = false, onClose, onSaved, a
           </section>
 
           <section className="detail-timeline" data-testid="timeline">
+            <RelayTrajectory events={relayEvents} compact title="账号接力轨迹" />
             <h3>活动</h3>
             <ul>
               {activities.slice(0, 20).map((activity) => {
@@ -1489,6 +1514,5 @@ export function IssueDetail({ issue, onRun, running = false, onClose, onSaved, a
     </article>
   );
 }
-
 
 

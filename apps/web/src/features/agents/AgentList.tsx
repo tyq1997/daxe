@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountPoolDrawer } from './AccountPoolDrawer.tsx';
+import { listAccountProfiles } from '../accounts/api.ts';
+import { accountPoolIndicator, type AccountProfile } from '../accounts/model.ts';
 import { CodexMemoryTrust } from './CodexMemoryTrust.tsx';
 import { createApiClient } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
 import { watchAgentRegistry } from '../../lib/agent-registry-events.ts';
 import { useAgentStatus, type AgentStatusItem } from '../../hooks/use-agent-status.ts';
 import { WorkBuddyCliLogin } from './WorkBuddyCliLogin.tsx';
+import { remoteLoginNeeds } from './remote-login.ts';
+import { RemoteLoginCardNotice } from './RemoteLoginCardNotice.tsx';
+import { GrokLoginGuide } from './GrokLoginGuide.tsx';
 import { AgentForm } from './AgentForm.tsx';
 import { importAgentMemory, type AgentMemoryImport } from './AgentMemoryImport.tsx';
 import { AgentMemory } from './AgentMemory.tsx';
@@ -16,10 +22,11 @@ import type { LabelRecord } from '../labels/types.ts';
 import { AgentDetail, AgentStatusSummary } from './AgentStatus.tsx';
 import type { AgentHealthDimensionData, AgentHealthMatrixData } from './AgentHealthMatrix.tsx';
 import { AgentOnboardingWizard } from '../onboarding/AgentOnboardingWizard.tsx';
-import { HEALTH_LABEL, EMPTY_FORM, codexDisplayAgents, fromAgent, sortAgents, usesDefaultCodexHistory, type AgentFormValues, type RunLike } from './logic.ts';
+import { HEALTH_LABEL, EMPTY_FORM, agentPlatformLabel, codexDisplayAgents, fromAgent, sortAgents, usesDefaultCodexHistory, type AgentFormValues, type RunLike } from './logic.ts';
 import type { AgentPresetView, AgentRecord, CreateAgentPayload, UpdateAgentPayload } from './types.ts';
 import { McpCardSummary } from './mcp-health/McpHealth.tsx';
 import type { McpAgentView } from './mcp-health/logic.ts';
+import { ChatAgentIcon } from '../chat/ChatAgentIcon.tsx';
 
 /**
  * `/agents` 卡片墙（TAN-9849）。
@@ -68,6 +75,8 @@ export function AgentList({
     };
   } | null>(null);
   const [mcpResult, setMcpResult] = useState('');
+  const [accountProfiles, setAccountProfiles] = useState<AccountProfile[]>([]);
+  const [accountPoolAgentId, setAccountPoolAgentId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const storedTeam = readCurrentTeam(typeof localStorage === 'undefined' ? null : localStorage);
   const currentTeamId = resolveInitialTeam(teams, storedTeam) ?? '';
@@ -83,6 +92,7 @@ export function AgentList({
   const healthBusyRef = useRef<Set<string>>(new Set());
   const hasAnyHealthBusy = Object.keys(healthBusyMap).length > 0;
   const [verifying, setVerifying] = useState('');
+  const [grokCheckingId, setGrokCheckingId] = useState('');
   const [repairNotes, setRepairNotes] = useState<Record<string, string>>({});
   const [repairPrompts, setRepairPrompts] = useState<Record<string, string>>({});
   const [promptCopy, setPromptCopy] = useState<{ id: string; copied: boolean } | null>(null);
@@ -255,6 +265,19 @@ export function AgentList({
     return watchAgentRegistry(() => void load());
   }, [load]);
 
+  const loadAccountProfiles = useCallback(async () => {
+    try {
+      setAccountProfiles(await listAccountProfiles(client));
+    } catch {
+      // 旧服务端没有账号池接口时，智能体卡片保持可用且不显示数量。
+      setAccountProfiles([]);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void loadAccountProfiles();
+  }, [loadAccountProfiles]);
+
   useEffect(() => {
     const controller = new AbortController();
     void client.get<{ items: AgentPresetView[] }>('/api/agents/presets', { signal: controller.signal })
@@ -369,6 +392,15 @@ export function AgentList({
       await load();
     } catch (error) {
       setError(error instanceof Error ? error.message : '检查连接失败');
+    }
+  };
+
+  const redetectGrok = async (agent: AgentRecord): Promise<void> => {
+    setGrokCheckingId(agent.id);
+    try {
+      await probe(agent);
+    } finally {
+      setGrokCheckingId((current) => current === agent.id ? '' : current);
     }
   };
 
@@ -536,19 +568,44 @@ export function AgentList({
       <section className="agent-grid" data-testid="agent-grid">
         {visible.map((agent) => {
           const status = statusOf(agent);
+          const agentAccountProfiles = accountProfiles.filter(
+            (profile) => profile.agentId === agent.id,
+          );
+          const accountPoolDot = accountPoolIndicator(agentAccountProfiles);
           const repairing = Boolean(healthBusyMap[agent.id]);
           const mcp = mcpHealth?.get(agent.id);
+          const platformLabel = agentPlatformLabel(agent);
           return (
             <article key={agent.id} className={`agent-card status-${status?.status ?? 'unknown'}`} data-testid="agent-card" data-agent-id={agent.id}>
               <header className="agent-card-head">
                 <button type="button" className="agent-card-title" onClick={() => setSelected(agent.id)}>
-                  <span className="workbench-agent-mark"><WorkbenchIcon name={agent.scope === 'local' ? 'terminal' : 'link'} /></span>
+                  <span className="workbench-agent-mark"><ChatAgentIcon agent={agent} size={18} /></span>
+                  {platformLabel && <span className="agent-platform-label">{platformLabel}</span>}
                   <span>{agent.name}</span>
                 </button>
                 <span className="agent-origin">{agent.deviceId || agent.scope === 'remote' ? '远程' : '本机'}</span>
               </header>
               <AgentStatusSummary agent={agent} status={status} />
               {verifying === agent.id && <p role="status">正在自动核验近期会话回复…</p>}
+              {status?.remoteLoad && <div className="muted" data-testid="remote-load">
+                <strong>{status.remoteLoad.stale ? '远端失联 · 最后采样' :
+                  ({ memory: '内存紧张 · 暂停新任务', cpu: 'CPU 繁忙 · 暂停新任务',
+                    recovering: '等待负载稳定', normal: '远程负载' })[status.remoteLoad.pressure]}</strong>
+                {' · '}{new Date(status.remoteLoad.at).toLocaleTimeString()}
+                <div>CPU {status.remoteLoad.cpu == null ? '—' : status.remoteLoad.cpu + '%'} · 可用内存
+                  {' '}{(status.remoteLoad.availableMiB / 1024).toFixed(1)} / {(status.remoteLoad.totalMiB / 1024).toFixed(1)} GB</div>
+                <div>桥接宿主{status.remoteLoad.pid ? ' PID ' + status.remoteLoad.pid : ''} · {(status.remoteLoad.rssMiB / 1024).toFixed(1)} GB</div>
+                <div>JS 堆 {status.remoteLoad.heapPercent}%{status.remoteLoad.heapLimitMiB ? '（上限 ' + status.remoteLoad.heapLimitMiB + ' MiB）' : ''}
+                  {' · '}{status.remoteLoad.active} 个活跃会话</div>
+                {status.remoteLoad.incident && <div role="status">{status.remoteLoad.incident}</div>}
+              </div>}
+              {remoteLoginNeeds(agent, status) && (
+                <RemoteLoginCardNotice
+                  agent={agent}
+                  status={status}
+                  onSignedIn={() => { void load(); onRegistryChanged?.(); }}
+                />
+              )}
               {mcp && <McpCardSummary agent={mcp} checking={mcpChecking.includes(agent.id)} />}
               {agent.adapterType === 'workbuddy' && agent.scope === 'local' && !agent.deviceId && agent.enabled &&
                 <WorkBuddyCliLogin card onChecked={(ready) => {
@@ -556,6 +613,15 @@ export function AgentList({
                     void probe(agent, true);
                   }
                 }} />}
+              {agent.platformId === 'grok' && agent.scope === 'local' && !agent.deviceId &&
+                agent.health === 'unauthenticated' && (
+                  <GrokLoginGuide
+                    compact
+                    busy={grokCheckingId === agent.id}
+                    detail={agent.healthDetail}
+                    onRedetect={() => redetectGrok(agent)}
+                  />
+                )}
               {repairNotes[agent.id] && <p className="agent-repair-note" role="status">{repairNotes[agent.id]}</p>}
               {repairPrompts[agent.id] && (
                 <details className="agent-repair-prompt">
@@ -596,6 +662,33 @@ export function AgentList({
                     连接详情
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="lw-secondary agent-account-pool"
+                  data-testid="agent-account-pool"
+                  data-agent-id={agent.id}
+                  aria-haspopup="dialog"
+                  aria-label={`${agent.name} 账号池${
+                    agentAccountProfiles.length >= 1 ? `（${agentAccountProfiles.length}）` : ''
+                  }${accountPoolDot === 'circuit_open' ? '，存在已熔断账号' : accountPoolDot === 'cooling' ? '，存在冷却中账号' : ''}`}
+                  title={
+                    accountPoolDot === 'circuit_open'
+                      ? '存在已熔断账号，点击管理账号池'
+                      : accountPoolDot === 'cooling'
+                        ? '存在冷却中账号，点击管理账号池'
+                        : '管理当前智能体的账号池'
+                  }
+                  onClick={() => setAccountPoolAgentId(agent.id)}
+                >
+                  账号池{agentAccountProfiles.length >= 1 ? ` (${agentAccountProfiles.length})` : ''}
+                  {accountPoolDot && (
+                    <span
+                      className="account-pool-dot"
+                      data-state={accountPoolDot}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
                 <button type="button" className="agent-repair" disabled={repairing}
                   aria-busy={repairing} onClick={() => void runHealthCheck(agent, 'auto')}>
                   {repairing ? '修复中…' : '一键修复'}
@@ -708,6 +801,27 @@ export function AgentList({
           }}
         />
       )}
+      {accountPoolAgentId && (() => {
+        const poolAgent = agents.find((agent) => agent.id === accountPoolAgentId);
+        if (!poolAgent) return null;
+        return (
+          <AccountPoolDrawer
+            agent={poolAgent}
+            teamId={poolAgent.teamId ?? currentTeamId ?? null}
+            client={client}
+            initialProfiles={accountProfiles.filter(
+              (profile) => profile.agentId === poolAgent.id,
+            )}
+            onClose={() => setAccountPoolAgentId(null)}
+            onChanged={(items) => {
+              setAccountProfiles((previous) => [
+                ...previous.filter((profile) => profile.agentId !== poolAgent.id),
+                ...items,
+              ]);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

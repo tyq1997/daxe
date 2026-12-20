@@ -148,7 +148,11 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   const prefix = '/api/chat/native/:agentId';
   const active = new Set<string>();
   const activeTurnCwds = new Map<string, string>();
-  const supportsPermission = (agent: AgentRecord) => ['codex', 'dsh', 'antigravity', 'workbuddy'].includes(agent.adapterType);
+  const isGrokAgent = (agent: Pick<AgentRecord, 'platformId' | 'adapterType'>) =>
+    agent.platformId === 'grok';
+  const supportsPermission = (agent: AgentRecord) =>
+    ['codex', 'dsh', 'antigravity', 'workbuddy'].includes(agent.adapterType) ||
+    isGrokAgent(agent) || agent.platformId === 'trae';
 
   function requireDesktop(request: FastifyRequest) {
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.ip) || !deps.isDesktopRequest(request)) {
@@ -181,7 +185,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     if (!parsed.success) throw appError('VALIDATION_ERROR', '无效的智能体或会话 ID');
     const db = deps.db();
     const agent = db.sqlite.prepare(
-      `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
+      `SELECT id, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
               device_id AS deviceId, scope, health, last_heartbeat_at AS lastHeartbeatAt,
               team_id AS teamId, env, enabled, version, updated_at AS updatedAt, model_ref AS modelRef FROM agents WHERE id = ?`,
     ).get(parsed.data.agentId) as (AgentRecord & { version: number; updatedAt: string }) | undefined;
@@ -308,7 +312,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
             const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
             return timeDiff !== 0 ? timeDiff : a.id.localeCompare(b.id);
           });
-        const canSend = Boolean(agent.enabled) && (!['dsh', 'antigravity'].includes(agent.adapterType) || provider.canCreate);
+        const canSend = Boolean(agent.enabled) &&
+          (!(['dsh', 'antigravity'].includes(agent.adapterType) ||
+            isGrokAgent(agent) || agent.platformId === 'trae') || provider.canCreate);
         const payload = { items, ...(sidebar && { groups: sidebar.groups, groupId: sidebar.groupId }),
           canCreate: provider.canCreate && Boolean(agent.enabled),
           canOpenDesktopTask: Boolean(agent.enabled && provider instanceof WorkBuddyDesktopChat && provider.canOpenDesktopTask),
@@ -417,11 +423,16 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     // would otherwise defeat the sub-10ms cache-hit path.
     const candidateKeys = sessionId ? [`${agent.id}|${sessionId}`, `${agent.id}|*`] : [`${agent.id}|*`];
     let cachedKey: string | undefined;
-    for (const key of candidateKeys) {
-      if (settingsCache.peek(key)) { cachedKey = key; break; }
+    // TAN-11232：远端 external 的模型目录随桥接心跳实时入库，设置读取只是本地
+    // SQLite 查询；跳过 5 分钟缓存，避免刚同步的远程 WorkBuddy 模型在会话页不可见。
+    const cacheable = agent.adapterType !== 'external';
+    if (cacheable) {
+      for (const key of candidateKeys) {
+        if (settingsCache.peek(key)) { cachedKey = key; break; }
+      }
     }
     const unavailableHealth = agent.health === 'missing' || agent.health === 'unauthenticated';
-    if (cachedKey && agent.enabled && !unavailableHealth) {
+    if (cacheable && cachedKey && agent.enabled && !unavailableHealth) {
       const hit = settingsCache.peek(cachedKey)!;
       if (hit.stale) {
         // Return the stale value now; do the expensive ACP/CLI refresh after
@@ -449,7 +460,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       // Stale-while-revalidate: a warm catalog is returned immediately even if
       // it is past the 5 minute fresh window; one background refresh updates
       // it for the next request (and failures keep the old value usable).
-      const settings = (await settingsCache.get(key, () => provider.settings!(sessionId))).value;
+      const settings = cacheable
+        ? (await settingsCache.get(key, () => provider.settings!(sessionId))).value
+        : await provider.settings!(sessionId);
       return reply.header('cache-control', 'no-store').send(settings);
     } catch (error) {
       if (error instanceof DshWriterBusyError) return reply.status(409).send({ error: { code: error.code, message: error.message } });
@@ -500,7 +513,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     const { agent } = source(request);
     reply.header('cache-control', 'no-store');
     if (!agent.enabled || agent.scope !== 'local' || agent.deviceId || agent.health !== 'connected' ||
-        !['codex', 'dsh', 'antigravity', 'workbuddy'].includes(agent.adapterType)) return { verified: false };
+        !(['codex', 'dsh', 'antigravity', 'workbuddy'].includes(agent.adapterType) ||
+          isGrokAgent(agent) || agent.platformId === 'trae')) return { verified: false };
     const provider = nativeChatProvider(deps.db(), agent, deps.env);
     if (!provider) return { verified: false };
     const sessions = await provider.list(false).catch(() => []);
@@ -593,7 +607,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       forceDshProbe: true,
       ...(requestedCwd && !sessionId ? { cwd: requestedCwd } : {}),
     });
-    if (!provider || !agent.enabled || (['dsh', 'antigravity'].includes(agent.adapterType) && !provider.canCreate)) {
+    if (!provider || !agent.enabled ||
+        ((['dsh', 'antigravity'].includes(agent.adapterType) ||
+          isGrokAgent(agent) || agent.platformId === 'trae') && !provider.canCreate)) {
       // The forced capability probe above may have just discovered that the
       // local CLI can no longer start. Do not keep serving canSend=true from
       // the short list TTL in that case.
@@ -719,12 +735,12 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       void (async () => {
         try {
           const rows = deps.db().sqlite.prepare(
-            `SELECT id, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
+            `SELECT id, platform_id AS platformId, adapter_type AS adapterType, adapter_config AS adapterConfig, args, command, cwd,
                     device_id AS deviceId, scope, health, last_heartbeat_at AS lastHeartbeatAt,
                     team_id AS teamId, env, enabled, version, updated_at AS updatedAt, model_ref AS modelRef
              FROM agents WHERE enabled = 1 AND (scope IS NULL OR scope = '' OR scope = 'local')
                AND (device_id IS NULL OR device_id = '')
-               AND adapter_type IN ('codex','dsh','antigravity')
+               AND adapter_type IN ('codex','dsh','antigravity','acp')
              ORDER BY updated_at DESC LIMIT 32`).all() as AgentRecord[];
           for (const agent of rows) {
             if (agent.health === 'missing' || agent.health === 'unauthenticated') continue;

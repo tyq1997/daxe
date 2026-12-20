@@ -208,3 +208,79 @@ test('支持 result.structured_output 文本回退与 step_update thinking 状�
   assert.ok(textEv && textEv.type === 'text');
   assert.equal(textEv.payload.text, '{"size":"local","issues":[]}');
 });
+
+test('TAN-11214：Antigravity result ERROR 输出 faultCode/resetAt，403 立即熔断而非限流', async () => {
+  const quotaChild = new FakeChild();
+  const quotaCollector = collector();
+  const quotaAdapter = new AntigravityAdapter({ spawnImpl: () => quotaChild as never });
+  const quotaRun = quotaAdapter.start(quotaCollector.input('run-agy-quota'));
+  quotaChild.stdout.write(
+    '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h24m51s. {\\"reason\\":\\"QUOTA_EXHAUSTED\\",\\"quotaResetTimeStamp\\":\\"2026-12-20T08:00:00Z\\"}"}}\n',
+  );
+  quotaChild.exit(0);
+  const quotaResult = await quotaRun;
+  const quotaError = payloadOf(
+    quotaCollector.events.find((event) => event.type === 'error'),
+    'error',
+  );
+  assert.equal(quotaError.faultCode, 'quota-exhausted');
+  assert.equal(quotaError.resetAt, '2026-12-20T08:00:00.000Z');
+  assert.equal(quotaResult.status, 'failed');
+  assert.equal(quotaResult.faultCode, 'quota-exhausted');
+  assert.equal(quotaResult.resetAt, '2026-12-20T08:00:00.000Z');
+
+  const forbiddenChild = new FakeChild();
+  const forbiddenCollector = collector();
+  const forbiddenAdapter = new AntigravityAdapter({ spawnImpl: () => forbiddenChild as never });
+  const forbiddenRun = forbiddenAdapter.start(forbiddenCollector.input('run-agy-403'));
+  forbiddenChild.stdout.write(
+    '{"event":"result","result":{"status":"ERROR","error":"HTTP 403 Forbidden: risk verification required; rate limit encountered"}}\n',
+  );
+  forbiddenChild.exit(0);
+  const forbiddenResult = await forbiddenRun;
+  const forbiddenError = payloadOf(
+    forbiddenCollector.events.find((event) => event.type === 'error'),
+    'error',
+  );
+  assert.equal(forbiddenError.code, 'PERMISSION');
+  assert.equal(forbiddenError.faultCode, 'permission-denied');
+  assert.equal(forbiddenError.retryable, false);
+  assert.equal(forbiddenError.resetAt, undefined);
+  assert.equal(forbiddenResult.faultCode, 'permission-denied');
+});
+
+test('TAN-11214：不同 Antigravity Profile 的 HOME/GEMINI 环境隔离，不污染 process.env', async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const before = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    GEMINI_HOME: process.env.GEMINI_HOME,
+    ANTIGRAVITY_CONFIG_DIR: process.env.ANTIGRAVITY_CONFIG_DIR,
+  };
+  for (const id of ['a', 'b']) {
+    const child = new FakeChild();
+    const adapter = new AntigravityAdapter({
+      env: {
+        HOME: `/profiles/agy-${id}`,
+        USERPROFILE: `/profiles/agy-${id}`,
+        GEMINI_HOME: `/profiles/agy-${id}/.gemini`,
+        ANTIGRAVITY_CONFIG_DIR: `/profiles/agy-${id}/.gemini`,
+      },
+      spawnImpl: (_spec, options) => {
+        seen.push({ ...(options.env as Record<string, unknown>) });
+        return child as never;
+      },
+    });
+    const run = adapter.start(collector().input(`run-agy-${id}`));
+    child.exit(0);
+    await run;
+  }
+  assert.equal(seen[0]?.HOME, '/profiles/agy-a');
+  assert.equal(seen[1]?.HOME, '/profiles/agy-b');
+  assert.equal(seen[0]?.GEMINI_HOME, '/profiles/agy-a/.gemini');
+  assert.equal(seen[1]?.GEMINI_HOME, '/profiles/agy-b/.gemini');
+  assert.equal(process.env.HOME, before.HOME);
+  assert.equal(process.env.USERPROFILE, before.USERPROFILE);
+  assert.equal(process.env.GEMINI_HOME, before.GEMINI_HOME);
+  assert.equal(process.env.ANTIGRAVITY_CONFIG_DIR, before.ANTIGRAVITY_CONFIG_DIR);
+});

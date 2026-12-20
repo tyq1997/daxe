@@ -1,14 +1,14 @@
 import { createHmac, createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import type { CloudTokenManager } from '../auth/cloud-session.ts';
 import { openPacket, seal } from '../chat/dsh-remote-bridge.mjs';
+import { platformForBridgePacket, readRemoteBridgeSource } from '../chat/remote-bridges.ts';
 import { base, channelOf, exchange } from './relay-hub.ts';
 
 const methods = ['heartbeat', 'claim', 'report', 'chat/sync', 'chat/poll', 'chat/bind', 'chat/reply',
-  'chat/heartbeat', 'git/credential', 'memory/search', 'memory/remember', 'mcp'] as const;
+  'chat/heartbeat', 'git/credential', 'memory/search', 'memory/remember', 'auth/status', 'auth/poll', 'mcp'] as const;
 const request = z.object({
   id: z.string().uuid(), agentId: z.string().min(1).max(160), at: z.number().int(),
   path: z.enum(methods), body: z.record(z.string(), z.unknown()),
@@ -61,7 +61,9 @@ export function registerDesktopRelay(app: FastifyInstance, db: () => DbHandle,
     const store = db();
     const row = store.sqlite.prepare(select + ' AND r.channel=?').get(channel) as Row | undefined;
     if (stopped || !row || !valid(row)) return '';
-    if (packet === 'bridge') return readFileSync(new URL('../chat/dsh-remote-bridge.mjs', import.meta.url), 'utf8');
+    // TAN-11237：4 类平台桥接包按 packet 表驱动分发；未知 packet 仍按加密请求解析。
+    const bridgePlatform = platformForBridgePacket(packet);
+    if (bridgePlatform) return readRemoteBridgeSource(bridgePlatform);
     const key = derive(row.token, 'client');
     let data;
     try { data = request.parse(openPacket(key, 'request', packet)); } catch { return ''; }

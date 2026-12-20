@@ -16,7 +16,12 @@
  *   `ANTIGRAVITY_UNSUPPORTED`，不在配置生成里编造。
  * - 本文件不读文件系统、不 spawn 进程，因此 Web 端也能直接使用。
  */
-import type { RunEventInput } from '@daex/protocol';
+import type { AgentFaultCode, RunEventInput } from '@daex/protocol';
+import {
+  detectAccountFault,
+  hasExplicitAccountPermissionFault,
+  resetAtFromText,
+} from './faults.ts';
 
 /** 核对时使用的真实 CLI 版本（官方安装清单 1.5.23）。 */
 export const ANTIGRAVITY_VERIFIED_VERSION = '1.5.27';
@@ -331,7 +336,7 @@ function usageEvent(usage: AgyUsage | undefined): RunEventInput | null {
  * 只产出协议里存在的八类事件；`subagent_info` 之类没有对应类型的字段不伪造事件，
  * 最多降级成 `status.detail`。
  */
-export function mapAgyEvent(raw: AgyStreamEvent): RunEventInput[] {
+export function mapAgyEvent(raw: AgyStreamEvent, now: Date = new Date()): RunEventInput[] {
   const out: RunEventInput[] = [];
 
   if (raw.event === 'init') {
@@ -433,13 +438,37 @@ export function mapAgyEvent(raw: AgyStreamEvent): RunEventInput[] {
     if (usage) out.push(usage);
     const status = typeof result['status'] === 'string' ? (result['status'] as AgyRunStatus) : 'ERROR';
     if (status !== 'SUCCESS') {
+      const rawError = result['error'];
       const message =
-        (typeof result['error'] === 'string' && result['error']) ||
+        (typeof rawError === 'string' && rawError) ||
+        (rawError && typeof rawError === 'object' ? JSON.stringify(rawError) : '') ||
         `agy 以状态 ${status} 结束`;
-      const failure = classifyAgyFailure({ stderr: message, agyStatus: status });
+      const resetHints = [
+        'reset_at',
+        'resetAt',
+        'resets_at',
+        'resetsAt',
+        'quotaResetTimeStamp',
+        'retry_after',
+        'retryAfter',
+      ]
+        .filter((key) => result[key] !== undefined)
+        .map((key) => `${key}: ${JSON.stringify(result[key])}`)
+        .join('; ');
+      const failure = classifyAgyFailure({
+        stderr: [message, resetHints].filter(Boolean).join('; '),
+        agyStatus: status,
+        now,
+      });
       out.push({
         type: 'error',
-        payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+        payload: {
+          code: failure.code,
+          message: failure.message,
+          retryable: failure.retryable,
+          ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+          ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+        },
       });
     }
     return out;
@@ -475,6 +504,7 @@ export function parseAgyJsonl(chunk: string): { events: AgyStreamEvent[]; invali
 export type AgyFailureCode =
   | 'AUTH'
   | 'QUOTA'
+  | 'PERMISSION'
   | 'NETWORK'
   | 'SANDBOX'
   | 'MODEL'
@@ -486,6 +516,8 @@ export interface AgyFailure {
   code: AgyFailureCode;
   message: string;
   retryable: boolean;
+  faultCode?: AgentFaultCode;
+  resetAt?: string;
 }
 
 const AUTH_PATTERNS = [
@@ -531,36 +563,70 @@ export function classifyAgyFailure(input: {
   exitCode?: number | null;
   error?: Error | null;
   agyStatus?: AgyRunStatus;
+  now?: Date;
 }): AgyFailure {
+  const now = input.now ?? new Date();
   const text = `${input.error?.message ?? ''}\n${input.stderr ?? ''}\n${input.stdout ?? ''}`;
   const message = text.trim().split('\n').filter(Boolean).at(-1) ?? 'agy 执行失败';
+  const explicitPermission = hasExplicitAccountPermissionFault(text);
+  const detected = detectAccountFault(text);
+  const resetAt =
+    detected === 'quota-exhausted' || detected === 'rate-limited'
+      ? resetAtFromText(text, now)
+      : undefined;
+  const failure = (
+    code: AgyFailureCode,
+    detail: string,
+    retryable: boolean,
+  ): AgyFailure => {
+    // 泛化的沙箱 permission denied 不是账号级风控；只有明确的 403/ToS/风控/账号禁用才熔断。
+    const faultCode =
+      code === 'SANDBOX' && !explicitPermission ? undefined : detected;
+    return {
+      code,
+      message: detail,
+      retryable,
+      ...(faultCode ? { faultCode } : {}),
+      ...(resetAt && (faultCode === 'quota-exhausted' || faultCode === 'rate-limited')
+        ? { resetAt }
+        : {}),
+    };
+  };
 
   if (input.agyStatus === 'CANCELED' || input.agyStatus === 'INTERRUPTED') {
-    return { code: 'CANCELED', message: `运行已取消：${message}`, retryable: false };
+    return failure('CANCELED', `运行已取消：${message}`, false);
   }
-  if (AUTH_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'AUTH', message: `未登录或凭据失效：${message}`, retryable: false };
+  if (explicitPermission) {
+    return failure('PERMISSION', `无权限或风控受限：${message}`, false);
   }
-  if (QUOTA_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'QUOTA', message: `配额/限流：${message}`, retryable: true };
+  if (AUTH_PATTERNS.some((pattern) => pattern.test(text)) || detected === 'credentials-missing') {
+    return failure('AUTH', `未登录或凭据失效：${message}`, false);
+  }
+  if (
+    detected === 'quota-exhausted' ||
+    detected === 'rate-limited' ||
+    QUOTA_PATTERNS.some((pattern) => pattern.test(text))
+  ) {
+    const label = detected === 'quota-exhausted' ? '额度已用尽' : '触发限流';
+    return failure('QUOTA', `${label}：${message}`, true);
   }
   if (NETWORK_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'NETWORK', message: `网络不可达：${message}`, retryable: true };
+    return failure('NETWORK', `网络不可达：${message}`, true);
   }
   if (MODEL_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'MODEL', message: `模型不可用：${message}`, retryable: false };
+    return failure('MODEL', `模型不可用：${message}`, false);
   }
   if (ARGS_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'ARGS', message: `参数被 CLI 拒绝：${message}`, retryable: false };
+    return failure('ARGS', `参数被 CLI 拒绝：${message}`, false);
   }
   if (SANDBOX_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'SANDBOX', message: `沙箱/权限拒绝：${message}`, retryable: false };
+    return failure('SANDBOX', `沙箱/权限拒绝：${message}`, false);
   }
-  return {
-    code: 'UNKNOWN',
-    message: `agy 退出码 ${input.exitCode ?? 'null'}：${message}`,
-    retryable: input.exitCode == null,
-  };
+  return failure(
+    'UNKNOWN',
+    `agy 退出码 ${input.exitCode ?? 'null'}：${message}`,
+    input.exitCode == null,
+  );
 }
 
 /** 平台事实：key / 展示名 / 结论 / 证据来源。 */

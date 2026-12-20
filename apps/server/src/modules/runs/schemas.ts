@@ -27,6 +27,8 @@ export const StartRunSchema = z
     deviceId: z.string().trim().max(128).optional(),
     /** vault 中账号凭据引用（不是密钥明文）。 */
     accountRef: z.string().trim().max(128).optional(),
+    /** TAN-11214：本次 Run 选中的 AccountProfile；执行器据此注入独立 Profile 目录环境。 */
+    accountProfileId: z.string().trim().min(1).max(128).optional(),
     /** 显式平台覆盖；缺省从 agent.platform_id / adapter_type 推导。 */
     platformId: z.string().trim().max(64).optional(),
     /** 显式模型；不填使用智能体已配置的模型。 */
@@ -77,4 +79,3 @@ export class RunServiceError extends Error {
     this.details = details;
   }
 }
-

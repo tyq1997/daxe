@@ -1,7 +1,18 @@
 import { bindRegisteredAgent } from '../agent-memory/connections.ts';
 import { randomUUID } from 'node:crypto';
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
-import { AcpAdapter, SuperAgentAdapter, detectClaudeCli, detectCli, hasDshCliIdentity, resolveGrokExecutable, type DetectResult } from '@daex/adapters';
+import {
+  AcpAdapter,
+  SuperAgentAdapter,
+  detectClaudeCli,
+  detectCli,
+  hasDshCliIdentity,
+  isTraeLoggedOutText,
+  parseTraeVersion,
+  resolveGrokExecutable,
+  resolveTraeExecutable,
+  type DetectResult,
+} from '@daex/adapters';
 import {
   cozeNeedsTeam,
   extractRuntimeAccess,
@@ -47,6 +58,7 @@ import {
 } from './schemas.ts';
 import { notifyAgentChanged } from './change-events.ts';
 import { AgentStatusService, type AgentHealthMatrix, type HealthDimensionKey } from './status.ts';
+import type { RemoteBridgePlatform } from '../chat/remote-bridges.ts';
 
 /** run 处于这些状态时不允许删除其 agent（先取消或迁移）。 */
 export const ACTIVE_RUN_STATUSES = ['queued', 'running', 'awaiting_approval'] as const;
@@ -62,6 +74,41 @@ export interface AgentServiceDeps {
   vault?: () => SecretVault;
   /** TAN-11033：coze-verify 的 fetch 注入（测试用），缺省 globalThis.fetch。 */
   cozeFetch?: typeof fetch;
+}
+
+/**
+ * TAN-11232：在外部远端智能体配置中标记桥接平台。
+ * 只写非敏感 adapterConfig，不改变 adapterType（保持 external 以兼容现有派单/轮巡）。
+ */
+export function markAgentRemotePlatform(
+  db: DbHandle,
+  id: string,
+  platform: RemoteBridgePlatform,
+): void {
+  const row = db.sqlite.prepare(
+    `SELECT adapter_type AS adapterType, adapter_config AS adapterConfig,
+            platform_config AS platformConfig FROM agents WHERE id = ?`,
+  ).get(id) as {
+    adapterType: string;
+    adapterConfig: string | null;
+    platformConfig: string | null;
+  } | undefined;
+  if (!row) throw new AgentRegistryError('NOT_FOUND', `Agent 不存在：${id}`);
+  if (row.adapterType !== 'external') {
+    throw new AgentRegistryError('VALIDATION_ERROR', '仅外部远端智能体支持 remotePlatform 标记');
+  }
+  const current = parseJson<Record<string, unknown>>(row.adapterConfig ?? '{}', {});
+  const platformConfig = parseJson<Record<string, unknown>>(row.platformConfig ?? '{}', {});
+  if (current['remotePlatform'] === platform && platformConfig['remotePlatform'] === platform) return;
+  db.sqlite.prepare(
+    'UPDATE agents SET adapter_config = ?, platform_config = ?, updated_at = ? WHERE id = ?',
+  ).run(
+    JSON.stringify({ ...current, remotePlatform: platform }),
+    JSON.stringify({ ...platformConfig, remotePlatform: platform }),
+    new Date().toISOString(),
+    id,
+  );
+  notifyAgentChanged(id);
 }
 
 /** 智能体注册表：CRUD、克隆、启停、探测与删除保护。 */
@@ -188,7 +235,9 @@ export class AgentService {
   ): string {
     if (config === undefined) return '{}';
     // TAN-11065：openclaud 为历史标识，继续接受；新写入规范为 openclaw。
-    if (platformId !== 'openclaw' && platformId !== 'openclaud') {
+    const remoteMarkerOnly = Object.keys(config).length > 0 &&
+      Object.keys(config).every((key) => key === 'remotePlatform');
+    if (platformId !== 'openclaw' && platformId !== 'openclaud' && !remoteMarkerOnly) {
       throw new AgentRegistryError('VALIDATION_ERROR', '平台专属配置仅 OpenClaw/OpenClaud 支持');
     }
     return JSON.stringify(config);
@@ -282,6 +331,12 @@ export class AgentService {
     return this.teamView(row, teams.map((team) => team.teamId));
   }
 
+  /** TAN-11232：签发远端桥接凭据时标记 remotePlatform，返回最新视图。 */
+  markRemotePlatform(id: string, platform: RemoteBridgePlatform): AgentView {
+    markAgentRemotePlatform(this.handle, id, platform);
+    return this.get(id);
+  }
+
   presets(): typeof AGENT_PRESETS {
     return AGENT_PRESETS;
   }
@@ -299,11 +354,17 @@ export class AgentService {
     if ((!presetKey || presetKey === 'grok') && grok?.command) {
       probes.push({ id: 'grok', name: grok.label, command: grok.command, args: grok.detectArgs });
     }
+    const trae = findAgentPlatform('trae');
+    if ((!presetKey || presetKey === 'trae') && trae?.command) {
+      probes.push({ id: 'trae', name: trae.label, command: trae.command, args: trae.detectArgs });
+    }
     const checkWorkBuddy = !presetKey || presetKey === 'workbuddy';
     if (!probes.length && !checkWorkBuddy) throw new AgentRegistryError('VALIDATION_ERROR', '该平台不支持本机安装检测');
     return Promise.all([...probes.map(async (probe) => {
       const result = probe.id === 'deepseek-harness'
         ? await this.detectDsh({ command: probe.command, args: [], detectArgs: probe.args })
+        : probe.id === 'trae'
+          ? await this.detectTrae(probe.command, probe.args)
         : probe.id === 'grok' && !this.deps.detect
           ? await this.detectGrok(probe.command, probe.args)
           : probe.id === 'claude' && !this.deps.detect
@@ -315,7 +376,7 @@ export class AgentService {
         status: result.status,
         version: result.version,
         command: result.path,
-        ...(['claude', 'grok'].includes(probe.id) ? { detail: result.detail } : {}),
+        ...(['claude', 'grok', 'trae'].includes(probe.id) ? { detail: result.detail } : {}),
       };
     }), ...(checkWorkBuddy ? [this.detectInstalledWorkBuddy()] : [])]);
   }
@@ -1132,6 +1193,8 @@ export class AgentService {
         }, parseJson<Record<string, string>>(row.env, {}))
       : row.platformId === 'grok' && !this.deps.detect
         ? await this.detectGrok(command, detectArgs, parseJson<Record<string, string>>(row.env, {}))
+        : row.platformId === 'trae'
+          ? await this.detectTrae(command, detectArgs, parseJson<Record<string, string>>(row.env, {}))
         : row.adapterType === 'claude' && !this.deps.detect
         ? await detectClaudeCli({ command, env: { ...process.env, ...parseJson<Record<string, string>>(row.env, {}) } })
         : await this.detect(command, detectArgs.length > 0 ? detectArgs : ['--version']);
@@ -1164,6 +1227,52 @@ export class AgentService {
       ...result,
       status: authenticated ? 'connected' : needsLogin ? 'unauthenticated' : 'error',
       detail: authenticated ? 'Grok Build 已授权' : needsLogin ? 'Grok Build 已安装，请完成 grok login 授权' : 'Grok Build 认证探测失败，请检查 CLI 和网络',
+      durationMs: Date.now() - started,
+    };
+  }
+
+  /**
+   * TAN-11241：TRAE CLI 探测。
+   * `--version` 只证明安装；登录态以独立的 `traecli login status` 为准
+   * （TRAE IDE 的登录与 CLI 不共享）。分类：connected / unauthenticated / missing。
+   */
+  private async detectTrae(
+    command: string,
+    args: string[],
+    overrides?: Record<string, string>,
+  ): Promise<DetectResult> {
+    const env = { ...process.env, ...overrides };
+    const started = Date.now();
+    const explicit = command.trim();
+    const resolved = resolveTraeExecutable(explicit, env);
+    let executable: string;
+    if (resolved) {
+      executable = resolved;
+    } else if (this.deps.detect) {
+      // 测试注入 detect 时允许使用虚拟命令名，不依赖本机真实文件。
+      executable = explicit;
+    } else {
+      return {
+        status: 'missing',
+        path: null,
+        version: null,
+        detail: '未找到 traecli（TRAE CLI 2.0）。请安装并确保在 PATH 中，或设置 TRAECLI_BIN / TRAECLI_INSTALL_DIR',
+        durationMs: Date.now() - started,
+      };
+    }
+    const versionResult = await this.detect(executable, args.length ? args : ['--version'], env);
+    if (versionResult.status !== 'connected') return versionResult;
+    const version = parseTraeVersion(versionResult.version ?? '') ?? versionResult.version;
+    const login = await this.detect(executable, ['login', 'status'], env);
+    const loginText = `${login.detail ?? ''}\n${login.version ?? ''}`;
+    const signedIn = login.status === 'connected' && !isTraeLoggedOutText(loginText);
+    return {
+      ...versionResult,
+      version,
+      status: signedIn ? 'connected' : 'unauthenticated',
+      detail: signedIn
+        ? 'Trae CLI 已安装并已登录'
+        : 'traecli 已安装但未登录：请在终端运行 traecli login 完成登录（自动化可用 traecli login --with-trae-pat）',
       durationMs: Date.now() - started,
     };
   }

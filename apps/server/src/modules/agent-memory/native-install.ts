@@ -12,11 +12,13 @@ import {
 
 export const clients = ['dsh', 'workbuddy', 'codex', 'claude', 'antigravity', 'gemini', 'grok'] as const;
 export type Client = typeof clients[number];
+/** 只写 MCP 优先路由规则的客户端（没有原生记忆钩子实现，不参与钩子安装）。 */
+export type RoutingClient = Client | 'trae';
 const configFiles: Record<Client, string> = {
   dsh: 'profiles/desktop/cordis.patch.yml', workbuddy: 'settings.json', claude: 'settings.json',
   codex: 'hooks.json', antigravity: 'hooks.json', gemini: 'settings.json', grok: 'hooks/daxe-honcho.json',
 };
-const routingRuleFiles: Record<Client, string> = {
+const routingRuleFiles: Record<RoutingClient, string> = {
   dsh: 'AGENTS.md',
   antigravity: 'GEMINI.md',
   claude: 'CLAUDE.md',
@@ -24,6 +26,7 @@ const routingRuleFiles: Record<Client, string> = {
   gemini: 'GEMINI.md',
   workbuddy: 'AGENTS.md',
   grok: 'AGENTS.md',
+  trae: 'AGENTS.md',
 };
 const clientSkillRelativePath = join('skills', 'daxe-mcp', 'SKILL.md');
 const start = '# BEGIN Daxe Honcho (managed)';
@@ -135,7 +138,7 @@ function configureMarkdownBlock(original: string, block: string, enabled: boolea
   return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
 }
 
-export function installClientMcpRouting(client: Client, root: string, enabled: boolean) {
+export function installClientMcpRouting(client: RoutingClient, root: string, enabled: boolean) {
   const ruleFile = routingRuleFiles[client];
   if (ruleFile) {
     const rulePath = join(root, ruleFile);

@@ -6,7 +6,8 @@ import type { AgentView } from './schemas.ts';
 
 const REFRESH_MS = 5 * 60_000;
 const RETRY_MS = 60_000;
-type Target = Pick<AgentView, 'id' | 'version' | 'enabled' | 'scope' | 'deviceId' | 'adapterType' | 'health'>;
+type Target = Pick<AgentView, 'id' | 'version' | 'enabled' | 'scope' | 'deviceId' | 'adapterType' | 'health'>
+  & { platformId?: string | null };
 type Catalog = { version: number; at: number; models: string[]; defaultModel?: string };
 
 /** 只读探测与状态快照分开，避免每次 SSE 广播都拉起 CLI 或访问 Honcho。 */
@@ -39,7 +40,8 @@ export class AgentCapabilityChecks {
     const checks = local.map(a => this.checkMemory(a.id, force));
     for (const agent of local) {
       if (this.stopped) break;
-      if (!['codex', 'antigravity', 'dsh', 'workbuddy'].includes(agent.adapterType) ||
+      if (!(['codex', 'antigravity', 'dsh', 'workbuddy'].includes(agent.adapterType) ||
+            agent.platformId === 'grok' || agent.adapterType === 'acp') ||
           ['missing', 'unauthenticated'].includes(agent.health)) continue;
       const cached = this.catalog(agent.id, agent.version);
       if (!force && cached && Date.now() - cached.at < (cached.models.length ? REFRESH_MS : RETRY_MS)) continue;

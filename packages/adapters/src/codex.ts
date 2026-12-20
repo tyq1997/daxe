@@ -1,8 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join } from 'node:path';
-import type { RunEventInput } from '@daex/protocol';
-import { buildCodexExecArgs } from '@daex/core';
+import type { AgentFaultCode, RunEventInput } from '@daex/protocol';
+import {
+  buildCodexExecArgs,
+  detectAccountFault,
+  hasExplicitAccountPermissionFault,
+  resetAtFromText,
+} from '@daex/core';
 import type {
   AgentAdapter,
   AgentCapabilities,
@@ -44,6 +49,11 @@ export interface CodexAdapterOptions {
   killImpl?: (child: ChildProcess) => void;
   /** 测试注入 / 自定义：把裸命令解析为真实路径（Windows 找 .cmd shim）。 */
   resolveCommand?: CommandResolver;
+  /** TAN-11214：由本次 Run 选中的账号 Profile 注入的会话续接 ID（原生 `exec resume <UUID>`）。 */
+  sessionId?: string;
+  /** 可选：进程创建回调（供执行器做切号进程树清理）。 */
+  onProcess?: (child: ChildProcess) => void;
+  onSessionId?: (id: string) => void;
 }
 
 export interface CodexDetection {
@@ -53,12 +63,21 @@ export interface CodexDetection {
 }
 
 /** 失败分类：UI 据此提示「重新登录 / 配额 / 网络 / 沙箱 / 参数不被 CLI 支持」。 */
-export type CodexFailureCode = 'AUTH' | 'QUOTA' | 'NETWORK' | 'SANDBOX' | 'ARGS' | 'UNKNOWN';
+export type CodexFailureCode =
+  | 'AUTH'
+  | 'QUOTA'
+  | 'PERMISSION'
+  | 'NETWORK'
+  | 'SANDBOX'
+  | 'ARGS'
+  | 'UNKNOWN';
 
 export interface CodexFailure {
   code: CodexFailureCode;
   message: string;
   retryable: boolean;
+  faultCode?: AgentFaultCode;
+  resetAt?: string;
 }
 
 const AUTH_PATTERNS = [
@@ -193,35 +212,85 @@ export function classifyCodexFailure(input: {
   stdout?: string;
   exitCode?: number | null;
   error?: Error | null;
+  now?: Date;
 }): CodexFailure {
+  const now = input.now ?? new Date();
   const text = `${input.error?.message ?? ''}\n${input.stderr ?? ''}\n${input.stdout ?? ''}`;
   const message = text.trim().split('\n').filter(Boolean).at(-1) ?? 'codex 执行失败';
+  const explicitPermission = hasExplicitAccountPermissionFault(text);
+  const detected = detectAccountFault(text);
+  const resetAt =
+    detected === 'quota-exhausted' || detected === 'rate-limited'
+      ? resetAtFromText(text, now)
+      : undefined;
+  const failure = (
+    code: CodexFailureCode,
+    detail: string,
+    retryable: boolean,
+  ): CodexFailure => {
+    // 泛化的沙箱 permission denied 不是账号级风控；只有明确的 403/ToS/风控/账号禁用才熔断。
+    const faultCode =
+      code === 'SANDBOX' && !explicitPermission ? undefined : detected;
+    return {
+      code,
+      message: detail,
+      retryable,
+      ...(faultCode ? { faultCode } : {}),
+      ...(resetAt && (faultCode === 'quota-exhausted' || faultCode === 'rate-limited')
+        ? { resetAt }
+        : {}),
+    };
+  };
 
-  if (AUTH_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'AUTH', message: `未登录或凭据失效：${message}`, retryable: false };
+  if (explicitPermission) {
+    return failure('PERMISSION', `无权限或风控受限：${message}`, false);
   }
-  if (QUOTA_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'QUOTA', message: `配额/限流：${message}`, retryable: true };
+  if (AUTH_PATTERNS.some((pattern) => pattern.test(text)) || detected === 'credentials-missing') {
+    return failure('AUTH', `未登录或凭据失效：${message}`, false);
+  }
+  if (
+    detected === 'quota-exhausted' ||
+    detected === 'rate-limited' ||
+    QUOTA_PATTERNS.some((pattern) => pattern.test(text))
+  ) {
+    const label = detected === 'quota-exhausted' ? '额度已用尽' : '触发限流';
+    return failure('QUOTA', `${label}：${message}`, true);
   }
   if (NETWORK_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'NETWORK', message: `网络不可达：${message}`, retryable: true };
+    return failure('NETWORK', `网络不可达：${message}`, true);
   }
   if (SANDBOX_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { code: 'SANDBOX', message: `沙箱拒绝写入：${message}`, retryable: false };
+    return failure('SANDBOX', `沙箱拒绝写入：${message}`, false);
   }
   // 0.173.0 实测：参数不被子命令接受时，CLI 直接零工作退出。
   // 归成独立分类，避免被当成模型/网络问题反复重试。
   if (/unexpected argument|unknown option|unrecognized subcommand/i.test(text)) {
-    return {
-      code: 'ARGS',
-      message: `CLI 不接受当前启动参数（版本可能已变更）：${message}`,
-      retryable: false,
-    };
+    return failure(
+      'ARGS',
+      `CLI 不接受当前启动参数（版本可能已变更）：${message}`,
+      false,
+    );
   }
+  return failure(
+    'UNKNOWN',
+    `codex 退出码 ${input.exitCode ?? 'null'}：${message}`,
+    input.exitCode == null,
+  );
+}
+
+function errorPayloadOf(failure: CodexFailure): {
+  code: CodexFailureCode;
+  message: string;
+  retryable: boolean;
+  faultCode?: AgentFaultCode;
+  resetAt?: string;
+} {
   return {
-    code: 'UNKNOWN',
-    message: `codex 退出码 ${input.exitCode ?? 'null'}：${message}`,
-    retryable: input.exitCode == null,
+    code: failure.code,
+    message: failure.message,
+    retryable: failure.retryable,
+    ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+    ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
   };
 }
 
@@ -250,7 +319,7 @@ export type CodexJsonEvent = {
  * JSONL → RunEventInput。
  * 兼容两种格式：`{"type":"item.completed","item":{...}}` 与旧版 `{"msg":{"type":"agent_message"}}`。
  */
-export function mapCodexEvent(event: CodexJsonEvent): RunEventInput[] {
+export function mapCodexEvent(event: CodexJsonEvent, now: Date = new Date()): RunEventInput[] {
   const out: RunEventInput[] = [];
   const type = event.type ?? (typeof event.msg === 'object' ? event.msg?.type : undefined);
   const item = event.item;
@@ -351,10 +420,10 @@ export function mapCodexEvent(event: CodexJsonEvent): RunEventInput[] {
     // 之前落进通用 status 分支，导致「运行看起来成功、实际没跑」。
     if (item?.type === 'error') {
       const message = item.message ?? item.text ?? 'codex 报告错误';
-      const failure = classifyCodexFailure({ stderr: message });
+      const failure = classifyCodexFailure({ stderr: message, now });
       out.push({
         type: 'error',
-        payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+        payload: errorPayloadOf(failure),
       });
       return out;
     }
@@ -380,10 +449,10 @@ export function mapCodexEvent(event: CodexJsonEvent): RunEventInput[] {
       event.message ??
       (typeof event.error === 'string' ? event.error : event.error?.message) ??
       'codex 报告错误';
-    const failure = classifyCodexFailure({ stderr: message });
+    const failure = classifyCodexFailure({ stderr: message, now });
     out.push({
       type: 'error',
-      payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+      payload: errorPayloadOf(failure),
     });
     return out;
   }
@@ -419,6 +488,7 @@ export class CodexAdapter implements AgentAdapter {
 
   private readonly options: CodexAdapterOptions;
   private readonly children = new Map<string, ChildProcess>();
+  private readonly sessions = new Map<string, string>();
   private detection: CodexDetection | null = null;
   private readonly output = new Map<string, { stdout: string; stderr: string }>();
   private readonly buffer = new Map<string, string>();
@@ -428,17 +498,18 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   capabilities(): AgentCapabilities {
-    return { streaming: true, toolCalls: true, resumable: false };
+    return { streaming: true, toolCalls: true, resumable: true };
   }
 
   /** 构建 spawn 参数（测试可直接断言）。参数顺序集中由 @daex/core 的 buildCodexExecArgs 决定。 */
-  buildSpec(_prompt: string): ProcessSpec {
+  buildSpec(_prompt: string, resumeSessionId?: string): ProcessSpec {
     const args = buildCodexExecArgs({
       ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
       ...(this.options.model ? { model: this.options.model } : {}),
       // 非交互执行保持最小权限：默认只读沙箱 + 从不交互审批（走 -c approval_policy）。
       sandbox: this.options.sandbox ?? 'read-only',
       approval: this.options.approval ?? 'never',
+      ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(this.options.outputSchema ? { outputSchema: this.options.outputSchema } : {}),
       ...(this.options.lastMessageFile ? { lastMessageFile: this.options.lastMessageFile } : {}),
       ...(this.options.json === false ? { json: false } : {}),
@@ -485,8 +556,17 @@ export class CodexAdapter implements AgentAdapter {
     return this.detection;
   }
 
+  /** 最近一次 thread.started 捕获到的 thread/session UUID（供档案页/续接使用）。 */
+  sessionId(runId: string): string | undefined {
+    return this.sessions.get(runId);
+  }
+
   start(input: AgentRunInput): Promise<AgentRunResult> {
-    const spec = this.buildSpec(input.prompt);
+    return this.launch(input);
+  }
+
+  private launch(input: AgentRunInput, resumeSessionId?: string): Promise<AgentRunResult> {
+    const spec = this.buildSpec(input.prompt, resumeSessionId);
     const plan = planLaunch(spec.command, spec.args ?? [], this.options.resolveCommand);
     const spawnOptions = {
       cwd: spec.cwd,
@@ -498,6 +578,7 @@ export class CodexAdapter implements AgentAdapter {
     const child = this.options.spawnImpl
       ? this.options.spawnImpl(spec, spawnOptions)
       : spawn(plan.command, plan.args, spawnOptions);
+    this.options.onProcess?.(child);
 
     // prompt 只经 stdin 传给 codex，不参与命令行拼装。
     // 子进程可能提前退出（EPIPE）：吞掉 stdin 错误，由 exit 码决定结果。
@@ -515,6 +596,40 @@ export class CodexAdapter implements AgentAdapter {
     };
     input.signal.addEventListener('abort', onAbort, { once: true });
 
+    let terminalFailure: CodexFailure | undefined;
+    const remember = (mapped: RunEventInput): void => {
+      if (mapped.type === 'error') {
+        terminalFailure = {
+          code: mapped.payload.code as CodexFailureCode,
+          message: mapped.payload.message,
+          retryable: mapped.payload.retryable ?? false,
+          ...(mapped.payload.faultCode ? { faultCode: mapped.payload.faultCode } : {}),
+          ...(mapped.payload.resetAt ? { resetAt: mapped.payload.resetAt } : {}),
+        };
+      }
+      input.emit(mapped);
+    };
+    const handleEvent = (event: CodexJsonEvent): void => {
+      // 先收到可重试的连接 error、随后 turn.completed 的真实成功回执：以最终成功为准。
+      if (event.type === 'turn.completed') terminalFailure = undefined;
+      if (
+        event.type === 'thread.started' &&
+        typeof event.thread_id === 'string' &&
+        event.thread_id.trim()
+      ) {
+        const id = event.thread_id.trim();
+        if (this.sessions.get(input.runId) !== id) {
+          this.sessions.set(input.runId, id);
+          try {
+            this.options.onSessionId?.(id);
+          } catch {
+            /* 会话 ID 只是回执，不能反向打断执行。 */
+          }
+        }
+      }
+      for (const mapped of mapCodexEvent(event)) remember(mapped);
+    };
+
     child.stdout?.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString();
       const state = this.output.get(input.runId);
@@ -525,7 +640,7 @@ export class CodexAdapter implements AgentAdapter {
       const lines = buffer.split('\n');
       this.buffer.set(input.runId, lines.pop() ?? '');
       for (const event of parseCodexJsonl(lines.join('\n')).events) {
-        for (const mapped of mapCodexEvent(event)) input.emit(mapped);
+        handleEvent(event);
       }
     });
 
@@ -546,7 +661,7 @@ export class CodexAdapter implements AgentAdapter {
         const pending = this.buffer.get(input.runId) ?? '';
         if (pending.trim()) {
           for (const event of parseCodexJsonl(pending).events) {
-            for (const mapped of mapCodexEvent(event)) input.emit(mapped);
+            handleEvent(event);
           }
           this.buffer.delete(input.runId);
         }
@@ -562,25 +677,54 @@ export class CodexAdapter implements AgentAdapter {
             stdout: state.stdout,
             error,
           });
+          const payload = errorPayloadOf(failure);
           input.emit({
             type: 'error',
-            payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+            payload,
           });
-          input.emit({ type: 'done', payload: { status: 'failed', exitCode: null } });
-          resolve({ exitCode: null, signal: null });
+          input.emit({
+            type: 'done',
+            payload: {
+              status: 'failed',
+              exitCode: null,
+              ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+              ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+            },
+          });
+          resolve({
+            exitCode: null,
+            signal: null,
+            status: 'failed',
+            errorCode: failure.code,
+            errorMessage: failure.message,
+            ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+            ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+          });
           return;
         }
 
+        let failure = terminalFailure;
         if (result.exitCode !== 0) {
-          const failure = classifyCodexFailure({
+          failure = classifyCodexFailure({
             stderr: state.stderr,
             stdout: state.stdout,
             exitCode: result.exitCode,
           });
           input.emit({
             type: 'error',
-            payload: { code: failure.code, message: failure.message, retryable: failure.retryable },
+            payload: errorPayloadOf(failure),
           });
+        }
+        if (failure) {
+          resolve({
+            ...result,
+            status: 'failed',
+            errorCode: failure.code,
+            errorMessage: failure.message,
+            ...(failure.faultCode ? { faultCode: failure.faultCode } : {}),
+            ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+          });
+          return;
         }
         resolve(result);
       };
@@ -605,8 +749,14 @@ export class CodexAdapter implements AgentAdapter {
     this.children.delete(runId);
   }
 
-  /** Codex exec 不支持断点续跑（resumable=false）：supervisor 会重新入队而非 resume。 */
-  resume(_runId: string, _lastEventId: number, _input: AgentRunInput): Promise<AgentRunResult> {
-    return Promise.reject(new Error('codex 适配器不支持 resume，请重新发起 run'));
+  /** 原生续接：`codex exec resume <SESSION_ID>`，prompt 继续经 stdin 传入。 */
+  resume(runId: string, _lastEventId: number, input: AgentRunInput): Promise<AgentRunResult> {
+    const sessionId = this.options.sessionId ?? this.sessions.get(runId);
+    if (!sessionId) {
+      return Promise.reject(
+        new Error('codex 适配器缺少 sessionId，无法续接；请重新发起 run'),
+      );
+    }
+    return this.launch(input, sessionId);
   }
 }

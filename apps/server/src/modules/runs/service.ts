@@ -8,13 +8,14 @@ import type { DbHandle } from '../../db/client.ts';
 import { agents, comments, issues, runEvents, runs } from '../../db/schema.ts';
 import { AppError } from '../../http/errors.ts';
 import { resolveAgentAccess } from '@daex/core';
+import type { AgentFaultCode } from '@daex/protocol';
 import { branchNameFor, captureDiff, commitWorkspace, git, prepareWorkspace } from '../../lib/git.ts';
 import {
   AgentConnectionService,
   type AgentConnectionIdentity,
   type AgentConnectionView,
 } from '../agent-connections/service.ts';
-import { createAgentExecutor } from './executor.ts';
+import { accountProfilesRoot, createAgentExecutor } from './executor.ts';
 import type { WorkBuddyGatewayExecutorConfig } from './workbuddy-gateway.ts';
 import { readDefaultWorkspace } from './workspace.ts';
 import {
@@ -32,6 +33,18 @@ import { normalizeToolCall } from '../policy/toolArgs.ts';
 import { executorMode } from '../dispatcher/selector.ts';
 import { saveDelivery } from '../issues/delivery-store.ts';
 import { buildTestReport } from '../automation-patrol/test-report.ts';
+import { buildAccountRelayAudit, formatAccountRelaySummary, type AccountRelayAuditEvent, type AccountRelayMode } from '../automation-patrol/account-relay-trajectory.ts';
+import {
+  buildAccountRelayHandoffRecord,
+  createLease,
+  formatHandoffPromptSection,
+  revokeLease,
+  type ExecutionLease,
+  type HandoffRecord,
+  type WorktreeInspection,
+} from '../automation-patrol/handoff.ts';
+import { AccountRelayRuntime } from '../automation-patrol/account-relay-runtime.ts';
+import { classifyProfileFailure, type AccountRelayPolicy } from '../automation-patrol/line-health.ts';
 
 export interface RunExecutorInput {
   runId: string;
@@ -48,6 +61,8 @@ export interface RunExecutorInput {
   /** TAN-11059：C01 六元身份中的设备/账号引用，网关执行器据此核对后投递。 */
   deviceId?: string;
   accountRef?: string;
+  /** TAN-11214：本次 Run 选中的 AccountProfile（执行器据此注入独立 CODEX_HOME / agy 配置目录）。 */
+  accountProfileId?: string;
   sessionKey?: string;
   /** 本次 run 显式指定的上游模型。 */
   model?: string;
@@ -67,6 +82,9 @@ export interface RunExecutorResult {
   errorCode?: string;
   /** 可写入运行记录的错误摘要。 */
   errorMessage?: string;
+  /** TAN-11214：结构化账号故障码与上游重置时间（只能由适配器真实分类得到）。 */
+  faultCode?: AgentFaultCode;
+  resetAt?: string;
   /** 生成的文件（相对 workdir）。 */
   artifacts?: string[];
   /** 提交/PR 链接（可选）。 */
@@ -74,6 +92,27 @@ export interface RunExecutorResult {
 }
 
 export type RunExecutor = (input: RunExecutorInput) => Promise<RunExecutorResult>;
+
+interface RunRelayAttemptRef {
+  agentId: string;
+  accountProfileId?: string;
+  sessionMode?: 'new' | 'resume';
+  upstreamSessionId?: string;
+  model?: string;
+}
+
+type RunRelayNext = RunRelayAttemptRef & {
+  prompt: string;
+  relayCount: number;
+  activeHandoff?: HandoffRecord;
+  pendingNativeHandoff?: HandoffRecord;
+  relayMode?: AccountRelayMode;
+  lastRelayEvent?: AccountRelayAuditEvent;
+};
+
+type RunRelayDecision =
+  | { kind: 'continue'; next: RunRelayNext }
+  | { kind: 'blocked'; event: AccountRelayAuditEvent; message: string; errorCode: string };
 
 export interface RunServiceOptions {
   /** 缺省从 agent registry 构造真实 Claude/Codex 适配器。 */
@@ -94,6 +133,10 @@ export interface RunServiceOptions {
   /** TAN-11059：WorkBuddy CLI HTTP 网关执行器配置；未配置时沿用本机 shim 路径。 */
   workbuddyGateway?: WorkBuddyGatewayExecutorConfig;
   executorEnv?: NodeJS.ProcessEnv;
+  /** TAN-11216：账号 Profile 根目录；与轮巡/API 共用同一根。 */
+  profilesRoot?: string;
+  /** TAN-11216：与轮巡共享的账号接力运行时（同一 AccountRelayScheduler 串行锁/粘性）。 */
+  accountRelay?: AccountRelayRuntime;
   /**
    * TAN-11067 返修：授权 Worker run 取消时下发「停止指令」的懒回调。
    * 由 app.ts 注入 DispatchSessionService.requestCancellation；单测不注入时保持旧行为。
@@ -145,6 +188,8 @@ export class RunService {
   private readonly stateRules: TeamStateRules;
   private readonly agentConnections: AgentConnectionService;
   private readonly onCancelRequest?: (runId: string) => void;
+  private readonly accountRelay: AccountRelayRuntime;
+  private readonly relayLeases = new Map<string, ExecutionLease>();
   private readonly seqs = new Map<string, number>();
   private readonly runtime = new Map<
     string,
@@ -159,6 +204,7 @@ export class RunService {
       upstreamJobId?: string;
       deviceId?: string;
       accountRef?: string;
+      accountProfileId?: string;
       sessionKey?: string;
       model?: string;
       /** TAN-11195：本次执行开始前的 HEAD，用于交付 diff 的基线。 */
@@ -178,6 +224,7 @@ export class RunService {
       upstreamJobId?: string;
       deviceId?: string;
       accountRef?: string;
+      accountProfileId?: string;
       sessionKey?: string;
       model?: string;
       delegated?: boolean;
@@ -190,10 +237,19 @@ export class RunService {
   constructor(handle: DbHandle, options: RunServiceOptions = {}) {
     this.handle = handle;
     this.options = options;
+    const profilesRoot = options.profilesRoot ?? accountProfilesRoot(handle, options.executorEnv);
     this.executor = options.executor ?? createAgentExecutor(handle, {
       ...(options.workbuddyGateway ? { workbuddyGateway: options.workbuddyGateway } : {}),
       env: options.executorEnv,
+      profilesRoot,
     });
+    this.accountRelay =
+      options.accountRelay ??
+      new AccountRelayRuntime(handle, {
+        now: () => this.nowDate(),
+        profilesRoot,
+        env: options.executorEnv,
+      });
     this.runsDir =
       options.runsDir ?? process.env['DAEX_RUNS_DIR'] ?? join(process.cwd(), '.data', 'runs');
     if (options.policy) this.policy = options.policy;
@@ -204,6 +260,10 @@ export class RunService {
 
   private nowIso(): string {
     return (this.options.now?.() ?? new Date()).toISOString();
+  }
+
+  private nowDate(): Date {
+    return this.options.now?.() ?? new Date();
   }
 
   /**
@@ -456,6 +516,7 @@ export class RunService {
         upstreamJobId: session.upstreamJobId,
         deviceId: input.deviceId,
         accountRef: input.accountRef,
+        accountProfileId: input.accountProfileId,
         sessionKey: input.sessionKey,
         model: input.model,
         delegated: input.delegated,
@@ -480,6 +541,7 @@ export class RunService {
       upstreamJobId: session.upstreamJobId,
       deviceId: input.deviceId,
       accountRef: input.accountRef,
+      accountProfileId: input.accountProfileId,
       sessionKey: input.sessionKey,
       model: input.model,
     });
@@ -495,6 +557,7 @@ export class RunService {
       upstreamJobId: session.upstreamJobId,
       deviceId: input.deviceId,
       accountRef: input.accountRef,
+      accountProfileId: input.accountProfileId,
       sessionKey: input.sessionKey,
       model: input.model,
       delegated: input.delegated,
@@ -537,6 +600,7 @@ export class RunService {
       upstreamJobId: pending.upstreamJobId,
       deviceId: pending.deviceId,
       accountRef: pending.accountRef,
+      accountProfileId: pending.accountProfileId,
       sessionKey: pending.sessionKey,
       model: pending.model,
     });
@@ -551,6 +615,7 @@ export class RunService {
       upstreamJobId: pending.upstreamJobId,
       deviceId: pending.deviceId,
       accountRef: pending.accountRef,
+      accountProfileId: pending.accountProfileId,
       sessionKey: pending.sessionKey,
       model: pending.model,
       delegated: pending.delegated,
@@ -599,6 +664,7 @@ export class RunService {
       upstreamJobId?: string;
       deviceId?: string;
       accountRef?: string;
+      accountProfileId?: string;
       sessionKey?: string;
       model?: string;
       delegated?: boolean;
@@ -660,53 +726,279 @@ export class RunService {
         }
       }
       runtime.controller.signal.throwIfAborted();
-      const result = await this.executor({
-        runId,
-        agentId: this.requireRow(runId).agentId,
-        prompt,
-        workdir: ctx.workdir,
-        timeoutMs: ctx.timeoutMs,
-        sessionMode: ctx.sessionMode,
-        upstreamSessionId: ctx.upstreamSessionId,
-        upstreamJobId: ctx.upstreamJobId,
-        deviceId: ctx.deviceId,
-        accountRef: ctx.accountRef,
-        sessionKey: ctx.sessionKey,
-        model: ctx.model,
-        delegated: ctx.delegated,
-        signal: runtime.controller.signal,
-        emit: (type, payload) => {
-          // WorkBuddy 在本地取消后仍需写回远端停止回执。
-          if (workbuddyGateway || this.runtime.get(runId) === runtime) {
-            this.emitGuarded(runId, type, payload);
+      const initialRun = this.requireRow(runId);
+      let agentId = initialRun.agentId;
+      let accountProfileId = ctx.accountProfileId;
+      let sessionMode = ctx.sessionMode;
+      let upstreamSessionId = ctx.upstreamSessionId;
+      let model = ctx.model;
+      let relayCount = 0;
+      let activeHandoff: HandoffRecord | undefined;
+      let pendingNativeHandoff: HandoffRecord | undefined;
+      let relayMode: AccountRelayMode | undefined;
+      let lastRelayEvent: AccountRelayAuditEvent | undefined;
+      const relayScope = `account-relay:run:${runId}`;
+      const relayIssue = initialRun.issueId
+        ? (this.handle.db
+            .select({
+              id: issues.id,
+              identifier: issues.identifier,
+              title: issues.title,
+              teamId: issues.teamId,
+              projectId: issues.projectId,
+            })
+            .from(issues)
+            .where(eq(issues.id, initialRun.issueId))
+            .get() ?? undefined)
+        : undefined;
+      const relayProjectName = relayIssue?.projectId
+        ? ((this.handle.sqlite.prepare('SELECT name FROM projects WHERE id = ?').get(relayIssue.projectId) as
+            | { name?: string }
+            | undefined)?.name ?? relayIssue.projectId)
+        : '';
+      const relayPolicy = relayIssue
+        ? this.accountRelay.policyFor(relayIssue.teamId, relayIssue.projectId)
+        : undefined;
+      // TAN-11216：命中接力策略时，首次派单也由调度器选号（粘性/优先级/串行锁）。
+      if (relayPolicy?.enabled && relayIssue && !accountProfileId) {
+        const initialSelection = this.accountRelay.select({
+          policy: relayPolicy,
+          sessionKey: relayScope,
+          taskId: runId,
+          teamId: relayIssue.teamId,
+          issueId: relayIssue.id,
+          relayCount: 0,
+          now: this.nowDate(),
+        });
+        if (!initialSelection.ok) {
+          const event = buildAccountRelayAudit({
+            sourceProfileLabel: '默认账号',
+            faultCode: 'quota-exhausted',
+            mode: 'cross-tool-handoff',
+            result: 'exhausted',
+            earliestResetAt: initialSelection.earliestResetAt,
+            leaseEpoch: 1,
+            reason: initialSelection.message,
+          });
+          this.emit(runId, 'account_relay', event);
+          this.commentAccountRelay(runId, event, relayIssue.teamId, relayIssue.projectId);
+          const message = `账号接力阻塞：${initialSelection.message}${initialSelection.earliestResetAt ? `；最早恢复时间 ${initialSelection.earliestResetAt}` : ''}`;
+          this.logs.set(runId, message);
+          const logPath = this.saveLog(runId, message);
+          if (this.finish(runId, 'failed', null, 'ACCOUNT_RELAY_BLOCKED', message, logPath)) {
+            this.commentFailure(runId, null, message);
           }
-        },
-      });
-
-      if (!workbuddyGateway && this.runtime.get(runId) !== runtime) return;
-      // 取消/超时后执行器可能仍正常返回：不要覆盖 canceled 状态，也不要写成功评论。
-      if (runtime.controller.signal.aborted) {
-        const log = [result.stdout ?? '', result.stderr ?? ''].filter(Boolean).join('\n');
-        if (log) this.logs.set(runId, log);
-        const logPath = this.saveLog(runId, log);
-        this.finish(runId, 'canceled', null, 'CANCELED', '已取消', logPath);
-        return;
+          return;
+        }
+        accountProfileId = initialSelection.profileId;
+        const selectedAgentId = initialSelection.profile.agentId ?? agentId;
+        if (selectedAgentId !== agentId) {
+          agentId = selectedAgentId;
+          sessionMode = 'new';
+          upstreamSessionId = undefined;
+          model = undefined;
+          this.handle.db
+            .update(runs)
+            .set({ agentId, updatedAt: this.nowIso() })
+            .where(eq(runs.id, runId))
+            .run();
+        }
       }
 
-      if (result.status === 'canceled') {
-        const canceledLog = [result.stdout ?? '', result.stderr ?? ''].filter(Boolean).join('\n');
-        if (canceledLog) this.logs.set(runId, canceledLog);
-        const canceledPath = this.saveLog(runId, canceledLog);
-        this.finish(
-          runId,
-          'canceled',
-          null,
-          result.errorCode ?? 'CANCELED',
-          result.errorMessage ?? '远程设备报告已取消',
-          canceledPath,
-        );
-        return;
+      const applyRelayNext = (next: RunRelayNext) => {
+        agentId = next.agentId;
+        accountProfileId = next.accountProfileId;
+        sessionMode = next.sessionMode;
+        upstreamSessionId = next.upstreamSessionId;
+        model = next.model;
+        prompt = next.prompt;
+        relayCount = next.relayCount;
+        activeHandoff = next.activeHandoff;
+        pendingNativeHandoff = next.pendingNativeHandoff;
+        relayMode = next.relayMode;
+        lastRelayEvent = next.lastRelayEvent;
+        if (this.requireRow(runId).agentId !== next.agentId) {
+          this.handle.db
+            .update(runs)
+            .set({ agentId: next.agentId, updatedAt: this.nowIso() })
+            .where(eq(runs.id, runId))
+            .run();
+        }
+      };
+
+      let result: RunExecutorResult | undefined;
+      while (true) {
+        runtime.controller.signal.throwIfAborted();
+        const attemptLease = createLease({
+          previous: this.relayLeases.get(runId),
+          holderAgentId: agentId,
+          ...(upstreamSessionId ? { sessionId: upstreamSessionId } : {}),
+          kind: relayCount > 0 ? 'handoff' : 'work',
+          now: this.nowDate(),
+        });
+        this.relayLeases.set(runId, attemptLease);
+        let attemptThrown: unknown;
+        let attemptResult: RunExecutorResult | undefined;
+        let nativeSessionId: string | undefined = sessionMode === 'resume' ? upstreamSessionId : undefined;
+        try {
+          attemptResult = await this.executor({
+            runId,
+            agentId,
+            prompt,
+            workdir: ctx.workdir,
+            timeoutMs: ctx.timeoutMs,
+            sessionMode,
+            upstreamSessionId,
+            upstreamJobId: ctx.upstreamJobId,
+            deviceId: ctx.deviceId,
+            accountRef: ctx.accountRef,
+            accountProfileId,
+            sessionKey: ctx.sessionKey,
+            model,
+            delegated: ctx.delegated,
+            signal: runtime.controller.signal,
+            emit: (type, payload) => {
+              const info = payload as { sessionId?: unknown; upstreamSessionId?: unknown } | null;
+              if (type === 'new_session' && typeof info?.sessionId === 'string' && info.sessionId.trim()) {
+                nativeSessionId = info.sessionId.trim();
+              }
+              if (type === 'status' && typeof info?.upstreamSessionId === 'string' && info.upstreamSessionId.trim()) {
+                nativeSessionId = info.upstreamSessionId.trim();
+              }
+              if (
+                nativeSessionId &&
+                lastRelayEvent &&
+                relayMode === 'cross-tool-handoff' &&
+                !lastRelayEvent.sessionRef
+              ) {
+                const activeEvent = buildAccountRelayAudit({
+                  ...lastRelayEvent,
+                  sessionRef: nativeSessionId,
+                });
+                lastRelayEvent = activeEvent;
+                this.emit(runId, 'account_relay', activeEvent);
+                this.commentAccountRelay(
+                  runId,
+                  activeEvent,
+                  relayIssue?.teamId ?? null,
+                  relayIssue?.projectId ?? null,
+                  { writeLog: false },
+                );
+              }
+              // WorkBuddy 在本地取消后仍需写回远端停止回执。
+              if (workbuddyGateway || this.runtime.get(runId) === runtime) {
+                this.emitGuarded(runId, type, payload);
+              }
+            },
+          });
+        } catch (error) {
+          attemptThrown = error;
+        }
+        if (!workbuddyGateway && this.runtime.get(runId) !== runtime) return;
+        // TAN-11216：旧纪元的迟到回写严格拒绝（取消/新纪元接力后旧进程结果一律不落盘）。
+        if (!this.relayLeaseCurrent(runId, attemptLease.token)) {
+          this.emit(runId, 'account_relay_stale_write_rejected', {
+            epoch: attemptLease.epoch,
+            detail: '旧纪元执行器迟到回写被拒绝',
+          });
+          return;
+        }
+        const attemptLog = [attemptResult?.stdout ?? '', attemptResult?.stderr ?? ''].filter(Boolean).join('\n');
+        // 取消/超时后执行器可能仍正常返回：不要覆盖 canceled 状态，也不要写成功评论。
+        if (runtime.controller.signal.aborted) {
+          const log = attemptLog || (attemptThrown instanceof Error ? attemptThrown.message : '');
+          if (log) this.logs.set(runId, log);
+          const logPath = this.saveLog(runId, log);
+          this.finish(runId, 'canceled', null, 'CANCELED', '已取消', logPath);
+          return;
+        }
+        if (!attemptResult) {
+          if (attemptThrown instanceof PolicyBlockedError) throw attemptThrown;
+          const decision = await this.planRunAccountRelay({
+            runId,
+            issue: relayIssue
+              ? { ...relayIssue, projectName: relayProjectName }
+              : undefined,
+            policy: relayPolicy,
+            attempt: { agentId, accountProfileId, sessionMode, upstreamSessionId, model },
+            prompt,
+            workdir: ctx.workdir,
+            branch: ctx.branch,
+            result: undefined,
+            error: attemptThrown,
+            nativeSessionId,
+            relayCount,
+            relayScope,
+            activeHandoff,
+            pendingNativeHandoff,
+            relayMode,
+            lastRelayEvent,
+          });
+          if (decision?.kind === 'continue') {
+            applyRelayNext(decision.next);
+            continue;
+          }
+          if (decision?.kind === 'blocked') {
+            const message = decision.message;
+            this.logs.set(runId, message);
+            const logPath = this.saveLog(runId, message);
+            if (this.finish(runId, 'failed', null, decision.errorCode, message, logPath)) {
+              this.commentFailure(runId, null, message);
+            }
+            return;
+          }
+          throw attemptThrown;
+        }
+        if (attemptResult.status === 'canceled') {
+          if (attemptLog) this.logs.set(runId, attemptLog);
+          const canceledPath = this.saveLog(runId, attemptLog);
+          this.finish(
+            runId,
+            'canceled',
+            null,
+            attemptResult.errorCode ?? 'CANCELED',
+            attemptResult.errorMessage ?? '远程设备报告已取消',
+            canceledPath,
+          );
+          return;
+        }
+        const attemptStatus = attemptResult.status ?? (attemptResult.exitCode === 0 ? 'succeeded' : 'failed');
+        if (attemptStatus === 'failed') {
+          const decision = await this.planRunAccountRelay({
+            runId,
+            issue: relayIssue
+              ? { ...relayIssue, projectName: relayProjectName }
+              : undefined,
+            policy: relayPolicy,
+            attempt: { agentId, accountProfileId, sessionMode, upstreamSessionId, model },
+            prompt,
+            workdir: ctx.workdir,
+            branch: ctx.branch,
+            result: attemptResult,
+            nativeSessionId,
+            relayCount,
+            relayScope,
+            activeHandoff,
+            pendingNativeHandoff,
+            relayMode,
+            lastRelayEvent,
+          });
+          if (decision?.kind === 'continue') {
+            applyRelayNext(decision.next);
+            continue;
+          }
+          if (decision?.kind === 'blocked') {
+            attemptResult = {
+              ...attemptResult,
+              errorCode: decision.errorCode,
+              errorMessage: `${attemptResult.errorMessage ?? decision.message}；${decision.message}`,
+            };
+          }
+        }
+        result = attemptResult;
+        break;
       }
+      if (!result) return;
 
       const log = [result.stdout ?? '', result.stderr ?? ''].filter(Boolean).join('\n');
       if (log) this.logs.set(runId, log);
@@ -759,6 +1051,13 @@ export class RunService {
 
       const status = result.status ?? (result.exitCode === 0 ? 'succeeded' : 'failed');
       if (status === 'succeeded') {
+        if (accountProfileId) {
+          try {
+            this.accountRelay.recordSuccess(accountProfileId);
+          } catch {
+            // 账号健康回写失败不能把已成功的 run 改判失败。
+          }
+        }
         if (this.finish(runId, 'succeeded', result.exitCode, undefined, undefined, logPath, diffPath)) {
           this.commentSuccess(runId, ctx.branch, { ...result, ...(commit ? { commit } : {}) });
         }
@@ -774,6 +1073,9 @@ export class RunService {
               : `退出码 ${result.exitCode}`),
           logPath,
           diffPath,
+          ACTIVE_STATES,
+          result.faultCode,
+          result.resetAt,
         );
         if (finished) this.commentFailure(runId, result.exitCode, log);
       }
@@ -812,8 +1114,442 @@ export class RunService {
       }
     } finally {
       clearTimeout(timer);
+      try {
+        this.accountRelay.release(`account-relay:run:${runId}`, { keepSticky: true });
+      } catch {
+        // 调度器租约释放失败不阻断 run 收尾。
+      }
+      this.relayLeases.delete(runId);
       this.runtime.delete(runId);
     }
+  }
+
+  private relayLeaseCurrent(runId: string, token: string): boolean {
+    const lease = this.relayLeases.get(runId);
+    return Boolean(lease && !lease.revokedAt && lease.token === token);
+  }
+
+  /**
+   * 账号接力审计：写 Run 事件、事项评论（活动时间线）与轮巡日志表（供账号接力轨迹 UI 读取）。
+   * detail 始终是脱敏后的 JSON；只包含 Profile 标签/供应商/故障码/模式/冷却截止/会话引用。
+   */
+  private commentAccountRelay(
+    runId: string,
+    event: AccountRelayAuditEvent,
+    teamId: string | null | undefined,
+    projectId: string | null | undefined,
+    options: { writeLog?: boolean; writeComment?: boolean } = {},
+  ): void {
+    const row = this.requireRow(runId);
+    const summary = formatAccountRelaySummary(event);
+    if (row.issueId && options.writeComment !== false) {
+      try {
+        this.handle.db
+          .insert(comments)
+          .values({
+            id: `comment-${randomUUID()}`,
+            issueId: row.issueId,
+            authorType: 'agent',
+            authorId: row.agentId,
+            body: [summary, '```json', JSON.stringify(event), '```'].join('\n'),
+          })
+          .run();
+      } catch {
+        // 审计评论失败不能打断已经发生的接力决策。
+      }
+    }
+    if (options.writeLog !== false && teamId) {
+      try {
+        const action =
+          event.result === 'exhausted'
+            ? '账号接力：全部候选耗尽'
+            : event.fallbackFrom
+              ? '账号接力：原生 Resume 失败降级'
+              : event.result === 'failed'
+                ? '账号风控熔断'
+                : '账号接力';
+        this.handle.sqlite
+          .prepare(
+            `INSERT INTO automation_patrol_log
+               (team_id, patrol_id, project_id, issue_id, action, detail, created_at)
+             VALUES (?, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            teamId,
+            projectId ?? null,
+            row.issueId ?? null,
+            action,
+            JSON.stringify(event),
+            this.nowIso(),
+          );
+      } catch {
+        // 旧库/最小测试库没有轮巡日志表时，Run 事件与评论仍然是事实来源。
+      }
+    }
+  }
+
+  private buildRunRelayHandoff(input: {
+    issue: { id: string; identifier: string; title: string; projectId: string | null; projectName: string };
+    attempt: RunRelayAttemptRef;
+    sessionId?: string;
+    workdir: string;
+    branch: string | null;
+    leaseEpoch: number;
+    faultCode: string;
+    conversationSummary: string;
+  }): HandoffRecord {
+    let worktree: WorktreeInspection = {
+      exists: false,
+      directory: input.workdir,
+      dirty: false,
+      uncommittedFiles: [],
+    };
+    let repository = input.workdir;
+    try {
+      if (git(['rev-parse', '--is-inside-work-tree'], input.workdir).stdout === 'true') {
+        const head = git(['rev-parse', '--verify', 'HEAD'], input.workdir).stdout || undefined;
+        const branchResult = git(['rev-parse', '--abbrev-ref', 'HEAD'], input.workdir).stdout;
+        const status = git(['status', '--porcelain', '-uall'], input.workdir);
+        const allFiles =
+          status.status === 0
+            ? status.stdout
+                .split(/\r?\n/)
+                .map((line) => line.trimEnd())
+                .filter(Boolean)
+                .map((line) => line.slice(3).trim() || line)
+            : [];
+        const uncommittedFiles = allFiles.slice(0, 100);
+        worktree = {
+          exists: true,
+          directory: input.workdir,
+          ...(branchResult && branchResult !== 'HEAD' ? { branch: branchResult } : {}),
+          ...(head ? { head } : {}),
+          dirty: allFiles.length > 0,
+          uncommittedFiles,
+          ...(allFiles.length > uncommittedFiles.length
+            ? { uncommittedTruncated: allFiles.length - uncommittedFiles.length }
+            : {}),
+        };
+        repository = git(['remote', 'get-url', 'origin'], input.workdir).stdout || input.workdir;
+      }
+    } catch {
+      // 非 Git 工作目录仍生成交接记录，保留对话摘要与任务上下文。
+    }
+    return buildAccountRelayHandoffRecord({
+      issue: {
+        id: input.issue.id,
+        identifier: input.issue.identifier,
+        title: input.issue.title,
+        projectId: input.issue.projectId ?? '',
+        projectName: input.issue.projectName,
+      },
+      originalSession: {
+        id: input.sessionId ?? input.attempt.upstreamSessionId ?? 'unknown',
+        agentId: input.attempt.agentId,
+        directory: input.workdir,
+      },
+      repository,
+      worktree,
+      branch: input.branch ?? 'dev',
+      leaseEpoch: input.leaseEpoch,
+      reason: `账号 ${input.faultCode} 触发安全接力；旧执行进程已结束，保留工作树与未提交改动。`,
+      faultCode: input.faultCode,
+      conversationSummary: input.conversationSummary,
+      now: this.nowDate(),
+      status: 'prepared',
+    });
+  }
+
+  /**
+   * TAN-11216：决定一次失败尝试的下一步（账号接力 / 原生 Resume 降级 / 阻塞）。
+   * 返回 null 表示不命中接力策略，保持原有失败/重试路径。
+   */
+  private async planRunAccountRelay(input: {
+    runId: string;
+    issue?: {
+      id: string;
+      identifier: string;
+      title: string;
+      teamId: string;
+      projectId: string | null;
+      projectName: string;
+    };
+    policy?: AccountRelayPolicy;
+    attempt: RunRelayAttemptRef;
+    prompt: string;
+    workdir: string;
+    branch: string | null;
+    result?: RunExecutorResult;
+    error?: unknown;
+    nativeSessionId?: string;
+    relayCount: number;
+    relayScope: string;
+    activeHandoff?: HandoffRecord;
+    pendingNativeHandoff?: HandoffRecord;
+    relayMode?: AccountRelayMode;
+    lastRelayEvent?: AccountRelayAuditEvent;
+  }): Promise<RunRelayDecision | null> {
+    const failureError =
+      input.error ??
+      Object.assign(
+        new Error(
+          input.result?.errorMessage ??
+            input.result?.stderr ??
+            input.result?.errorCode ??
+            '执行失败',
+        ),
+        input.result?.resetAt ? { resetAt: input.result.resetAt } : {},
+      );
+    const failureMessage = failureError instanceof Error ? failureError.message : String(failureError ?? '');
+    const classifiedFault = input.error
+      ? classifyProfileFailure(input.error).fault
+      : (input.result?.faultCode ??
+        classifyProfileFailure(
+          new Error([failureMessage, input.result?.stderr ?? ''].filter(Boolean).join('\n')),
+        ).fault);
+    const source = input.attempt.accountProfileId
+      ? this.accountRelay.profile(input.attempt.accountProfileId)
+      : undefined;
+    const leaseEpoch = this.relayLeases.get(input.runId)?.epoch ?? 0;
+    const now = this.nowDate();
+
+    // 403 风控 / 401 凭据失效：立即熔断记录并转人工，绝不换号硬撞。
+    if (classifiedFault === 'permission-denied' || classifiedFault === 'credentials-missing') {
+      if (source) {
+        const recorded = this.accountRelay.recordFailure(source.id, failureError, {
+          sessionKey: input.relayScope,
+          taskId: input.runId,
+          deviceId: source.deviceId,
+          policy: input.policy,
+          relayCount: input.relayCount,
+          fault: classifiedFault,
+          now,
+        });
+        const event = buildAccountRelayAudit({
+          sourceProfileId: source.id,
+          sourceProfileLabel: source.label,
+          sourceProvider: source.provider,
+          faultCode: classifiedFault === 'permission-denied' ? 'risk-blocked' : 'auth-expired',
+          mode: 'cross-tool-handoff',
+          result: 'failed',
+          earliestResetAt: null,
+          sourceCooldownUntil: recorded.lifecycle?.cooldownUntil ?? null,
+          leaseEpoch,
+          relayIndex: input.relayCount,
+          reason: '403 风控/权限拒绝或 401 凭据失效：已熔断并转人工，不触发账号接力',
+        });
+        this.emit(input.runId, 'account_relay', event);
+        this.commentAccountRelay(
+          input.runId,
+          event,
+          input.issue?.teamId ?? source.teamId,
+          input.issue?.projectId ?? null,
+        );
+      }
+      return null;
+    }
+
+    // 分支 A 失败降级：原生 resume 失败（会话损坏/模型不兼容等）→ 同目标账号新会话 + 上下文 Handoff。
+    const busy = /仍在运行|still running|已有.{0,12}(?:执行|回合)|session.{0,8}busy/i.test(failureMessage);
+    const abortish =
+      failureError instanceof Error && /^(TimeoutError|AbortError|CanceledError)$/i.test(failureError.name);
+    if (
+      input.relayMode === 'native-resume' &&
+      input.pendingNativeHandoff &&
+      input.attempt.sessionMode === 'resume' &&
+      classifiedFault !== 'quota-exhausted' &&
+      classifiedFault !== 'rate-limited' &&
+      !busy &&
+      !abortish
+    ) {
+      const handoff = input.pendingNativeHandoff;
+      const previous = input.lastRelayEvent;
+      const event = buildAccountRelayAudit({
+        sourceProfileId: previous?.sourceProfileId ?? source?.id ?? null,
+        sourceProfileLabel: previous?.sourceProfileLabel ?? source?.label ?? '未知账号',
+        sourceProvider: previous?.sourceProvider ?? source?.provider ?? null,
+        targetProfileId: previous?.targetProfileId ?? source?.id ?? null,
+        targetProfileLabel: previous?.targetProfileLabel ?? source?.label ?? null,
+        targetProvider: previous?.targetProvider ?? source?.provider ?? null,
+        faultCode: previous?.faultCode ?? 'quota-exhausted',
+        mode: 'cross-tool-handoff',
+        result: 'succeeded',
+        fallbackFrom: 'native-resume',
+        earliestResetAt: null,
+        sourceCooldownUntil: previous?.sourceCooldownUntil ?? null,
+        sessionRef: null,
+        leaseEpoch: leaseEpoch + 1,
+        relayIndex: previous?.relayIndex ?? input.relayCount,
+        targetAgentId: input.attempt.agentId,
+        handoffId: handoff.id,
+        reason: `原生 Resume 失败（${failureMessage.slice(0, 200)}），自动降级为上下文 Handoff`,
+      });
+      this.emit(input.runId, 'account_relay', event);
+      this.commentAccountRelay(
+        input.runId,
+        event,
+        input.issue?.teamId ?? source?.teamId,
+        input.issue?.projectId ?? null,
+      );
+      return {
+        kind: 'continue',
+        next: {
+          agentId: input.attempt.agentId,
+          accountProfileId: input.attempt.accountProfileId,
+          sessionMode: 'new',
+          upstreamSessionId: undefined,
+          model: input.attempt.model,
+          prompt: `${input.prompt}\n\n${formatHandoffPromptSection(handoff)}`,
+          relayCount: input.relayCount,
+          activeHandoff: handoff,
+          pendingNativeHandoff: undefined,
+          relayMode: 'cross-tool-handoff',
+          lastRelayEvent: event,
+        },
+      };
+    }
+
+    if (
+      !source ||
+      !input.policy ||
+      !input.issue ||
+      !input.attempt.accountProfileId ||
+      (classifiedFault !== 'quota-exhausted' && classifiedFault !== 'rate-limited')
+    ) {
+      return null;
+    }
+    if (!input.policy.allowedErrorCodes?.includes(classifiedFault)) {
+      // 故障码不在策略白名单：只记录该账号健康状态，不换号（保留原有失败处理）。
+      this.accountRelay.recordFailure(input.attempt.accountProfileId, failureError, {
+        sessionKey: input.relayScope,
+        taskId: input.runId,
+        deviceId: source.deviceId,
+        policy: input.policy,
+        relayCount: input.relayCount,
+        fault: classifiedFault,
+        now,
+      });
+      return null;
+    }
+
+    const failure = this.accountRelay.recordFailure(input.attempt.accountProfileId, failureError, {
+      sessionKey: input.relayScope,
+      taskId: input.runId,
+      deviceId: source.deviceId,
+      policy: input.policy,
+      relayCount: input.relayCount,
+      fault: classifiedFault,
+      now,
+    });
+    const selection = this.accountRelay.select({
+      policy: input.policy,
+      sessionKey: input.relayScope,
+      taskId: input.runId,
+      teamId: input.issue.teamId,
+      issueId: input.issue.id,
+      currentProfileId: input.attempt.accountProfileId,
+      currentProvider: source.provider,
+      errorCode: classifiedFault,
+      relayCount: input.relayCount,
+      now,
+    });
+    if (!selection.ok) {
+      const event = buildAccountRelayAudit({
+        sourceProfileId: source.id,
+        sourceProfileLabel: source.label,
+        sourceProvider: source.provider,
+        faultCode: classifiedFault,
+        mode: 'cross-tool-handoff',
+        result: 'exhausted',
+        earliestResetAt: selection.earliestResetAt,
+        sourceCooldownUntil: failure.lifecycle?.cooldownUntil ?? failure.earliestResetAt,
+        leaseEpoch,
+        relayIndex: input.relayCount,
+        reason: selection.message,
+      });
+      this.emit(input.runId, 'account_relay', event);
+      this.commentAccountRelay(input.runId, event, input.issue.teamId, input.issue.projectId);
+      const errorCode =
+        selection.reason === 'relay-limit' ? 'ACCOUNT_RELAY_LIMIT' : 'ACCOUNT_RELAY_BLOCKED';
+      const earliest = selection.earliestResetAt
+        ? `；最早恢复时间 ${selection.earliestResetAt}`
+        : '';
+      return {
+        kind: 'blocked',
+        event,
+        errorCode,
+        message: `账号接力阻塞：${selection.message}${earliest}`,
+      };
+    }
+
+    const target = selection.profile;
+    const targetAgentId = target.agentId ?? input.attempt.agentId;
+    const sameTool =
+      target.provider === source.provider &&
+      (target.provider === 'codex' ||
+        target.provider === 'antigravity' ||
+        target.provider === 'claude');
+    const mode: AccountRelayMode =
+      sameTool && input.nativeSessionId ? 'native-resume' : 'cross-tool-handoff';
+    const nextEpoch = leaseEpoch + 1;
+    const conversationSummary = [
+      input.result?.stdout ?? '',
+      input.result?.stderr ?? '',
+      input.result?.errorMessage ?? '',
+      failureMessage,
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(-1200);
+    const handoff = this.buildRunRelayHandoff({
+      issue: input.issue,
+      attempt: input.attempt,
+      sessionId: input.nativeSessionId,
+      workdir: input.workdir,
+      branch: input.branch,
+      leaseEpoch: nextEpoch,
+      faultCode: classifiedFault,
+      conversationSummary,
+    });
+    const event = buildAccountRelayAudit({
+      sourceProfileId: source.id,
+      sourceProfileLabel: source.label,
+      sourceProvider: source.provider,
+      targetProfileId: target.id,
+      targetProfileLabel: target.label,
+      targetProvider: target.provider,
+      faultCode: classifiedFault,
+      mode,
+      result: 'succeeded',
+      earliestResetAt: null,
+      sourceCooldownUntil: failure.lifecycle?.cooldownUntil ?? failure.earliestResetAt,
+      sessionRef: mode === 'native-resume' ? input.nativeSessionId ?? null : null,
+      leaseEpoch: nextEpoch,
+      relayIndex: input.relayCount + 1,
+      targetAgentId,
+      handoffId: handoff.id,
+    });
+    this.emit(input.runId, 'account_relay', event);
+    this.commentAccountRelay(input.runId, event, input.issue.teamId, input.issue.projectId);
+    return {
+      kind: 'continue',
+      next: {
+        agentId: targetAgentId,
+        accountProfileId: target.id,
+        sessionMode: mode === 'native-resume' ? 'resume' : 'new',
+        upstreamSessionId: mode === 'native-resume' ? input.nativeSessionId : undefined,
+        model: targetAgentId === input.attempt.agentId ? input.attempt.model : undefined,
+        prompt:
+          mode === 'cross-tool-handoff'
+            ? `${input.prompt}\n\n${formatHandoffPromptSection(handoff)}`
+            : input.prompt,
+        relayCount: input.relayCount + 1,
+        activeHandoff: mode === 'cross-tool-handoff' ? handoff : input.activeHandoff,
+        pendingNativeHandoff: mode === 'native-resume' ? handoff : undefined,
+        relayMode: mode,
+        lastRelayEvent: event,
+      },
+    };
   }
 
   /**
@@ -908,6 +1644,8 @@ export class RunService {
     logPath?: string,
     diffPath?: string,
     previousStates = ACTIVE_STATES,
+    faultCode?: AgentFaultCode,
+    resetAt?: string,
   ): boolean {
     return this.handle.db.transaction((tx) => {
       const update = tx
@@ -924,7 +1662,14 @@ export class RunService {
         })
         .where(and(eq(runs.id, runId), inArray(runs.status, previousStates)))
         .run();
-      if (update.changes) this.emit(runId, 'done', { status: state, exitCode });
+      if (update.changes) {
+        this.emit(runId, 'done', {
+          status: state,
+          exitCode,
+          ...(faultCode ? { faultCode } : {}),
+          ...(resetAt ? { resetAt } : {}),
+        });
+      }
       return update.changes > 0;
     });
   }
@@ -1105,6 +1850,13 @@ export class RunService {
 
     if (!runtime || !active) {
       throw new RunServiceError('CONFLICT', 'run 不在活跃状态', { state: row.status });
+    }
+    const relayLease = this.relayLeases.get(runId);
+    if (relayLease) {
+      this.relayLeases.set(
+        runId,
+        revokeLease(relayLease, this.nowDate(), '用户取消 run') ?? relayLease,
+      );
     }
     runtime.controller.abort(new Error('canceled'));
     this.finish(runId, 'canceled', null, 'CANCELED', '用户取消');

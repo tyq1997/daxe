@@ -107,7 +107,7 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
   dbPath: () => string;
 }) {
   const path = '/api/automation/patrol/:teamId';
-  function scope(request: FastifyRequest, write = false, allowRemote = false, allowArchived = false) {
+  function scope(request: FastifyRequest, write = false, allowRemote = false, allowArchived = false, allowMultiPatrolRead = false) {
     const parsed = Params.safeParse(request.params);
     if (!parsed.success) throw appError('VALIDATION_ERROR', '团队或事项编号无效');
     if (write && !deps.desktop(request) && !(allowRemote && deps.remote?.(request))) {
@@ -115,13 +115,14 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
     }
     const { id } = parsed.data;
     // TAN-11189：路径优先当作轮巡 id；团队 id 只在该团队唯一轮巡时兼容。
-    // 多轮巡时 resolvePatrol 直接 409 AMBIGUOUS_PATROL，不再隐式选启用/最近一条。
+    // 多轮巡时写操作/控制面仍由 resolvePatrol 直接 409 AMBIGUOUS_PATROL；
+    // 只读聚合视图（如团队级日志分页/导出/事项时间轴）允许按团队 id 读取全部轮巡日志。
     let patrol;
     try {
       patrol = deps.service().resolvePatrol(parsed.data.teamId, { allowArchived });
     } catch (error) {
-      // 没有轮巡的团队仍可读取空的控制面/日志；多轮巡与已归档错误必须原样上抛。
-      if (!(error instanceof AppError) || error.code !== 'NOT_FOUND') throw error;
+      const multiPatrolOk = !write && allowMultiPatrolRead && error instanceof AppError && error.code === 'CONFLICT';
+      if (!(error instanceof AppError) || (error.code !== 'NOT_FOUND' && !multiPatrolOk)) throw error;
       patrol = null;
     }
     const teamId = patrol?.teamId ?? parsed.data.teamId;
@@ -229,8 +230,18 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
   });
 
   app.get(path, async (request, reply) => {
-    const { patrolId, requestedId, teamId } = scope(request);
+    const { patrol, patrolId, requestedId, teamId } = scope(request, false, false, false, true);
     const service = deps.service();
+    // No selected patrol: the board polls a team-wide, read-only snapshot.
+    // Leave commands, settings, lease and control state scoped to explicit IDs.
+    if (!patrol && service.configuredPatrols(false).some(item => item.teamId === teamId)) {
+      reply.header('cache-control', 'no-store');
+      const archived = new Set(service.configuredPatrols(true).filter(item => item.teamId === teamId).map(item => item.id));
+      return { id: null, settings: null, name: '', nextAt: null, projects: service.projects(teamId),
+        milestones: service.milestones(teamId), tasks: service.tasks(teamId).filter(task => !task.patrolId || !archived.has(task.patrolId)).map(task =>
+          taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId))),
+        ...service.logPage(teamId) };
+    }
     const config = service.config(patrolId);
     const control = service.control.snapshot(patrolId);
     const localTasks = service.tasksForPatrol(patrolId);
@@ -377,27 +388,28 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
     return deps.service().retryQuota(patrolId, actor);
   });
   app.get(path + '/models/:id', async (request) => {
-    const { patrolId, actor, id } = scope(request);
+    const { patrolId, actor, id } = scope(request, false, false, false, true);
     return deps.service().models(patrolId, actor, id!);
   });
   app.get(path + '/status', async (request, reply) => {
-    const { patrolId } = scope(request);
+    const { patrol, patrolId, teamId } = scope(request, false, false, false, true);
     reply.header('cache-control', 'no-store');
     const service = deps.service();
-    const localTasks = service.tasksForPatrol(patrolId);
-    const remote = localTasks.length ? null : service.remoteReport(patrolId);
-    const patrol = localTasks.length
+    const localTasks = patrol ? service.tasksForPatrol(patrolId) : service.tasks(teamId);
+    const remote = localTasks.length || !patrol ? null : service.remoteReport(patrolId);
+    const patrolItems = localTasks.length
       ? localTasks.filter((task) => task.phase !== 'done')
         .map((task) => taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId)))
       : (remote?.tasks ?? []).filter((task) => task.phase !== 'done');
-    const config = service.config(patrolId);
-    const scopeIds = new Set(config ? service.scopeIssues(patrolId, config.settings).map(({ issueId }) => issueId) : []);
-    const runs = service.runningIssues(patrolId).filter((run) => scopeIds.has(run.issueId)).map((run) => ({ ...run, phase: 'working', active: true,
-      repairs: 0, blocker: null, queued: false }));
-    return { items: [...patrol, ...runs] };
+    const config = patrol ? service.config(patrolId) : null;
+    const scopeIds = config ? new Set(service.scopeIssues(patrolId, config.settings).map(({ issueId }) => issueId)) : null;
+    const runs = service.runningIssues(patrol ? patrolId : teamId)
+      .filter((run) => !scopeIds || scopeIds.has(run.issueId))
+      .map((run) => ({ ...run, phase: 'working', active: true, repairs: 0, blocker: null, queued: false }));
+    return { items: [...patrolItems, ...runs] };
   });
   app.get(path + '/logs', async (request, reply) => {
-    const { requestedId } = scope(request);
+    const { requestedId } = scope(request, false, false, false, true);
     const query = LogQuery.safeParse(request.query);
     if (!query.success) throw appError('VALIDATION_ERROR', '日志编号必须是正整数');
     reply.header('cache-control', 'no-store');
@@ -405,13 +417,13 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
   });
   // 事项时间轴：悬停轮巡状态时展示该事项从最开始到现在的全部记录。
   app.get(path + '/issues/:id/timeline', async (request, reply) => {
-    const { requestedId, id } = scope(request);
+    const { requestedId, id } = scope(request, false, false, false, true);
     if (!id) throw appError('VALIDATION_ERROR', '事项编号无效');
     reply.header('cache-control', 'no-store');
     return deps.service().issueTimeline(requestedId, id);
   });
   app.get(path + '/log', async (request, reply) => {
-    const { requestedId } = scope(request);
+    const { requestedId } = scope(request, false, false, false, true);
     const service = deps.service();
     const filename = basename(service.logFile(requestedId));
     return reply.header('cache-control', 'no-store').send({ filename,

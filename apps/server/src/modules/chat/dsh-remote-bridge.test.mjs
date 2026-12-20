@@ -9,7 +9,21 @@ import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { ChatAttachments } from './attachments.ts';
 import { RemoteWorkerChat, chatBridgeReady } from './remote-chat.ts';
-import { registerTurnDecisions, runTurn, readSession } from './dsh-remote-bridge.mjs';
+import { registerTurnDecisions, runTurn, readSession, resourceSampler } from './dsh-remote-bridge.mjs';
+
+test('DSH 负载采样覆盖 32GB 主机堆压、CPU、恢复滞回和弹性增量', () => {
+  const sample = resourceSampler();
+  const idle = { cpu: 30, totalMiB: 32768, availableMiB: 18000, rssMiB: 1200, heapPercent: 41 };
+  assert.equal(sample(6, NaN, idle, 1000).slots, 0);
+  assert.ok(sample(6, NaN, idle, 21000).slots > 0);
+  assert.equal(sample(6, NaN, { ...idle, heapPercent: 91 }).pressure, 'memory');
+  assert.equal(sample(6, NaN, { ...idle, availableMiB: 320 }).slots, 0);
+  assert.equal(sample(6, NaN, { ...idle, cpu: 93 }).pressure, 'cpu');
+  assert.equal(sample(6, NaN, idle).slots, 0);
+  assert.ok(sample(6, NaN, idle).slots > 0);
+  assert.equal(sample(6, 6, idle).slots, 0);
+  assert.ok(sample(0).totalMiB > 0);
+});
 
 test('remote DSH accepts full access and a recommended first choice only for the dispatched turn', async () => {
   const handlers = new Map();
@@ -168,6 +182,16 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
   assert.deepEqual(settings.models.map((m) => m.id), ['deepseek-chat', 'deepseek-reasoner']);
   assert.equal(settings.models[0].group, 'DeepSeek');
   assert.deepEqual(settings.models[0].efforts, [{ id: 'high', label: '高' }]);
+  const paused = await worker('chat/poll', {
+    bridgeVersion: 2, busy: true, currentModel: 'deepseek-reasoner',
+    resources: resourceSampler()(0, NaN, {
+      cpu: 14, totalMiB: 32768, availableMiB: 36, rssMiB: 340, heapPercent: 4,
+    }),
+  });
+  assert.deepEqual(paused.messages, []);
+  assert.equal(paused.authStart, undefined);
+  assert.equal((await provider.settings()).currentModel, 'deepseek-reasoner');
+  assert.equal((await provider.settings()).models.length, 2);
   await provider.send({ sessionId: session.id, prompt: '指定模型执行', model: 'deepseek-reasoner', effort: 'high', onSession() {} });
   const modelMsg = (await worker('chat/poll', { bridgeVersion: 2, acceptsImages: true })).message;
   assert.equal(modelMsg.model, 'deepseek-reasoner');

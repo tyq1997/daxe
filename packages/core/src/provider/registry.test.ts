@@ -126,5 +126,5 @@ test('同一数组内重复 provider id 报错（不静默覆盖）', () => {
 test('custom 的 docsUrl 指向仓库真实文档', () => {
   const registry = loadProviderRegistry();
   const custom = registry.get('custom');
-  assert.equal(custom?.docsUrl, 'https://github.com/tyq1997/daxe');
+  assert.equal(custom?.docsUrl, 'https://gitee.com/Tanyongquan/daex/blob/dev/docs/providers.md');
 });

@@ -4,6 +4,7 @@ import {
   type PatrolBlockerAction, type PatrolFinalVerification, type PatrolQuotaStatus, type PatrolSnapshot, type PatrolTask,
 } from './patrol-api.ts';
 import { patrolTaskStatusLabel } from './patrol-labels.ts';
+import { IssueRelayTrajectory } from '../accounts/IssueRelayTrajectory.tsx';
 
 /** 时间轴事件：与后端 automation_patrol_log 一致。 */
 export type PatrolTimelineEvent = {
@@ -32,8 +33,18 @@ function eventTime(value: string) {
  * 悬停时异步取该事项从最开始到现在的记录；浮层内可用滚轮上下翻页，
  * 滚到边界后不把滚动传给页面。鼠标移开即隐藏并重置。
  */
-function TimelinePill({ label, group, issueId, identifier, loadTimeline }: {
+const blockerStateLabels: Record<string, string> = {
+  backlog: '待办池',
+  todo: '待办',
+  in_progress: '进行中',
+  in_review: '评审中',
+  done: '已完成',
+  canceled: '已取消',
+};
+
+function TimelinePill({ label, group, issueId, identifier, signal, loadTimeline }: {
   label: string; group: Group; issueId: string; identifier: string;
+  signal?: PatrolSignal;
   loadTimeline?: (issueId: string) => Promise<PatrolTimelineEvent[]>;
 }) {
   /** 悬停临时展开；点击后常驻，再点一次或点别处收起。 */
@@ -82,11 +93,20 @@ function TimelinePill({ label, group, issueId, identifier, loadTimeline }: {
   const hint = group === 'blocked' ? '展开查看原因' : label === '验证中' ? '通过后进入合并'
     : group === 'merge' ? '等待合并检查' : group === 'active' ? '等待执行回执' : '';
 
+  const waitingDeps = signal?.stage === 'dependency' ? (signal.blockers ?? []) : [];
+  const hasWaitingDeps = signal?.stage === 'dependency' && (waitingDeps.length > 0 || Boolean(signal.reason));
+  const pillTitle = signal?.stage === 'dependency'
+    ? (waitingDeps.length
+      ? '等待依赖：' + waitingDeps.map(b => `${b.identifier}（${blockerStateLabels[b.state] ?? b.state}）${b.title ? ' ' + b.title : ''}`).join('；')
+      : signal.reason)
+    : undefined;
+
   return (
     <span className="pd-pill-wrap" ref={wrap}
       onClick={(event) => event.stopPropagation()}
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <span className="pd-pill" data-tone={group} data-pinned={pinned || undefined}
+        title={pillTitle}
         role="button" tabIndex={0}
         aria-expanded={open}
         aria-describedby={open ? `timeline-${issueId}` : undefined}
@@ -100,12 +120,32 @@ function TimelinePill({ label, group, issueId, identifier, loadTimeline }: {
           onClick={(event) => event.stopPropagation()}
           onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
           <header>
-            <strong>{identifier} 时间轴</strong>
-            <span>{events ? `${events.length} 条` : ''}{pinned ? ' · 已常驻' : ''}</span>
+            <strong>{identifier} {hasWaitingDeps && total === 0 ? '等待依赖' : '时间轴'}</strong>
+            <span>{events && events.length > 0 ? `${events.length} 条` : hasWaitingDeps ? `${waitingDeps.length || 1} 项前置` : ''}{pinned ? ' · 已常驻' : ''}</span>
           </header>
+          {hasWaitingDeps && (
+            <div className="pd-timeline-deps">
+              <div className="pd-timeline-deps__title">正在等待以下前置依赖完成</div>
+              {waitingDeps.length > 0 ? (
+                <ul className="pd-timeline-deps__list">
+                  {waitingDeps.map((dep) => (
+                    <li key={dep.id}>
+                      <a href={`#/issue/${encodeURIComponent(dep.id)}`} onClick={(e) => e.stopPropagation()}>
+                        <strong>{dep.identifier}</strong>
+                        <span className="pd-timeline-deps__state" data-state={dep.state}>{blockerStateLabels[dep.state] ?? dep.state}</span>
+                        {dep.title && <span className="pd-timeline-deps__name">{dep.title}</span>}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>{signal?.reason}</p>
+              )}
+            </div>
+          )}
           {error && <p role="alert">{error}</p>}
-          {!error && !events && <p role="status">读取中…</p>}
-          {!error && events?.length === 0 && <p>还没有记录。</p>}
+          {!error && !events && !hasWaitingDeps && <p role="status">读取中…</p>}
+          {!error && events?.length === 0 && !hasWaitingDeps && <p>还没有记录。</p>}
           {!error && total > 0 && (
             <>
               <div className="pd-timeline-now"><b>{label}</b>
@@ -146,6 +186,7 @@ const stages = {
 export type PatrolSignal = {
   stage?: keyof typeof stages;
   reason?: string;
+  blockers?: Array<{ id: string; identifier: string; title?: string; state: string }>;
   downstream?: number;
   eta?: string;
   agent?: string;
@@ -257,6 +298,7 @@ function chat(agent: string, session: string) {
 }
 
 function blockerCategoryLabel(task: PatrolTask) {
+  if (task.remoteWait) return '等待远程桥接';
   const blocker = task.blocker;
   if (!blocker) return '阻塞';
   if (blocker.categoryLabel) return blocker.categoryLabel;
@@ -400,7 +442,7 @@ export function PatrolDashboard({ name, onVerify, patrol, issues, agents, signal
     const label = task?.automaticRecovery ? patrolTaskStatusLabel(task)
       : phase === 'done' && task?.blocker ? '已完成（收尾异常）'
         : stage ? stages[stage] : task ? patrolTaskStatusLabel(task) : phase === 'done' ? '已完成' : '未轮巡';
-    const group = task?.automaticRecovery ? 'wait' : task?.mergeRepairPending && !stage && phase === 'approved' ? 'wait' : groupOf(phase, stage);
+    const group = phase === 'blocked' ? 'blocked' : task?.automaticRecovery ? 'wait' : task?.mergeRepairPending && !stage && phase === 'approved' ? 'wait' : groupOf(phase, stage);
     const agent = task?.agentName ?? (task?.agentId ? agents[task.agentId] : undefined) ?? info?.agent;
     return { ...issue, group, label, task, info, agent, phase };
   });
@@ -586,7 +628,7 @@ export function PatrolDashboard({ name, onVerify, patrol, issues, agents, signal
             <strong>{title}</strong>
             <span className="pd-owner">{agent ?? '—'}</span>
             <TimelinePill label={label} group={group} issueId={issueId} identifier={identifier}
-              loadTimeline={loadTimeline} />
+              signal={info} loadTimeline={loadTimeline} />
             <i aria-hidden="true" />
           </button>
           {open === issueId && <div className="pd-detail">
@@ -595,9 +637,10 @@ export function PatrolDashboard({ name, onVerify, patrol, issues, agents, signal
               task?.startedAt && '开始于 ' + formatPatrolDate(task.startedAt),
               info?.eta && '预计剩余 ' + info.eta].filter(Boolean).join(' · ')}</div>
             {info?.reason && <p>{info.reason}</p>}
-            {task?.blocker && !task.automaticRecovery && <DashboardBlocker task={task} busy={blockerActionBusy} error={blockerActionError}
+            {task?.blocker && <DashboardBlocker task={task} busy={blockerActionBusy} error={blockerActionError}
               onAction={onBlockerAction ? runBlockerAction : undefined} />}
             {task?.sessionId && <div>会话 ID {task.sessionId}</div>}
+            <IssueRelayTrajectory issueId={issueId} loadTimeline={loadTimeline} />
             <nav>
               <a href={'#/workbench?issue=' + encodeURIComponent(identifier) + (patrol.id ? '&patrolId=' + encodeURIComponent(patrol.id) : '')}>在工作台打开 ↗</a>
               <a href={'#/issues?issue=' + encodeURIComponent(identifier)}>查看事项 ↗</a>

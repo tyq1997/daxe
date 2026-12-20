@@ -19,8 +19,8 @@ function run(command, args, cwd = root) {
 
 rmSync(resolve(root, 'dist'), { recursive: true, force: true });
 mkdirSync(resolve(root, 'dist'), { recursive: true });
-
-
+// Linear 资源（Inter 字体/空状态/图标）：CSS 以 ./assets/linear/... 引用，需随 dist 发布。
+cpSync(resolve(root, 'src/assets/linear'), resolve(root, 'dist/assets/linear'), { recursive: true });
 
 run(bin('../../node_modules/.bin/tailwindcss'), [
   '-i',

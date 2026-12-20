@@ -13,7 +13,7 @@ import { fixtureMetrics } from './capacity-fixture.test-support.ts';
 import { changeSurface, extractChangePaths, normalizeRepositoryAddress, OverlapCoordinator } from './overlap.ts';
 import { PatrolService } from './service.ts';
 
-const repository = 'https://gitee.com/ExampleTeam/sample.git';
+const repository = 'https://gitee.com/Tanyongquan/daex.git';
 const coreFile = 'apps/server/src/modules/automation-patrol/service.ts';
 const otherFile = 'apps/server/src/modules/automation-patrol/overlap.ts';
 
@@ -36,16 +36,16 @@ const waitFor = async (predicate: () => boolean, message: string, timeoutMs = pr
 };
 
 test('仓库地址规范化：HTTPS/SSH/本地路径同一身份，不同仓库不混淆', () => {
-  const https = normalizeRepositoryAddress('https://gitee.com/ExampleTeam/sample.git');
-  assert.equal(https, 'git:gitee.com/exampleteam/sample');
-  assert.equal(normalizeRepositoryAddress('git@gitee.com:ExampleTeam/sample.git'), https);
-  assert.equal(normalizeRepositoryAddress('ssh://git@gitee.com/ExampleTeam/sample'), https);
-  assert.equal(normalizeRepositoryAddress('https://gitee.com/ExampleTeam/sample/'), https);
-  assert.notEqual(normalizeRepositoryAddress('https://gitee.com/ExampleTeam/other.git'), https);
+  const https = normalizeRepositoryAddress('https://gitee.com/Tanyongquan/daex.git');
+  assert.equal(https, 'git:gitee.com/tanyongquan/daex');
+  assert.equal(normalizeRepositoryAddress('git@gitee.com:Tanyongquan/daex.git'), https);
+  assert.equal(normalizeRepositoryAddress('ssh://git@gitee.com/Tanyongquan/daex'), https);
+  assert.equal(normalizeRepositoryAddress('https://gitee.com/Tanyongquan/daex/'), https);
+  assert.notEqual(normalizeRepositoryAddress('https://gitee.com/Tanyongquan/other.git'), https);
   assert.equal(normalizeRepositoryAddress('D:\\WorkSpace\\Daex\\'), 'path:d:/workspace/daex');
   assert.equal(normalizeRepositoryAddress('d:/workspace/daex'), 'path:d:/workspace/daex');
   assert.equal(normalizeRepositoryAddress(undefined), null);
-  assert.equal(normalizeRepositoryAddress('https://gitee.com/\nExampleTeam/sample'), null);
+  assert.equal(normalizeRepositoryAddress('https://gitee.com/\nTanyongquan/daex'), null);
 });
 
 test('从事项正文提取目标文件、目录和模块划分', () => {
@@ -108,8 +108,8 @@ test('同仓不同文件继续并发；同目录不同文件只做低风险提�
 
 test('跨仓同名文件互不影响', () => {
   const coordinator = new OverlapCoordinator();
-  coordinator.claim(surface('a', { repository: 'https://gitee.com/ExampleTeam/sample.git' }));
-  const verdict = coordinator.evaluate(surface('b', { repository: 'https://gitee.com/ExampleTeam/other.git' }));
+  coordinator.claim(surface('a', { repository: 'https://gitee.com/Tanyongquan/daex.git' }));
+  const verdict = coordinator.evaluate(surface('b', { repository: 'https://gitee.com/Tanyongquan/other.git' }));
   assert.equal(verdict.decision, 'admit');
   assert.equal(verdict.risk, 'none');
   assert.deepEqual(verdict.sharedFiles, []);

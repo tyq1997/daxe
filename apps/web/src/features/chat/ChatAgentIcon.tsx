@@ -7,6 +7,8 @@ export type AgentIconKind =
   | 'workbuddy'
   | 'claude'
   | 'gemini'
+  | 'grok'
+  | 'trae'
   | 'coze'
   | 'other';
 
@@ -44,6 +46,18 @@ export function resolveAgentIconKind(agent: AgentIconInput): AgentIconKind {
   if (adapter === 'gemini' || platform === 'gemini' || /gemini/.test(name)) {
     return 'gemini';
   }
+  if (platform === 'grok' || platform === 'grok-build' || platform === 'xai-grok' || /\bgrok\b/.test(name)) {
+    return 'grok';
+  }
+  if (
+    platform === 'trae' ||
+    platform === 'trae-cli' ||
+    platform === 'traecli' ||
+    platform === 'traecode' ||
+    /\btrae\b|traecli/.test(name)
+  ) {
+    return 'trae';
+  }
   if (adapter === 'coze' || platform === 'coze' || /coze|扣子/.test(name)) {
     return 'coze';
   }
@@ -57,6 +71,8 @@ const OFFICIAL_ICON_PATHS: Partial<Record<AgentIconKind, string>> = {
   workbuddy: './assets/agents/workbuddy.svg',
   claude: './assets/agents/claude.svg',
   gemini: './assets/agents/gemini.svg',
+  grok: './assets/agents/grok.svg',
+  trae: './assets/agents/trae.svg',
   coze: './assets/agents/coze.svg',
 };
 

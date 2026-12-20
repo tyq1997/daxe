@@ -45,6 +45,8 @@ export type PatrolBlockerAttribution = {
   };
 };
 export type PatrolTask = {
+  patrolId?: string;
+  remoteWait?: string;
   capacityWait?: string;
   automaticRecovery?: boolean;
   mergeRepairing?: boolean;

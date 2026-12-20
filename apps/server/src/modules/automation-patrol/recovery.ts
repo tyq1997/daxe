@@ -1,5 +1,13 @@
 import type { FailureCode, RecoveryMode } from './contracts.ts';
 import { isStorageFull, storageFullSuggestion } from './storage.ts';
+import {
+  detectAccountFault,
+  durationMsFromText,
+  resetAtFromError,
+  resetAtFromText,
+  type AgentFaultCode,
+} from '@daex/core';
+export { resetAtFromError } from '@daex/core';
 
 /**
  * TAN-11160 失败恢复策略。
@@ -19,6 +27,10 @@ export type FailureClassification = {
   mode: RecoveryMode;
   suggestion: string;
   retryAfterMs?: number;
+  /** TAN-11214：可接力的账号级故障码（quota/rate/credentials/permission）。 */
+  faultCode?: AgentFaultCode;
+  /** 上游给出的重置时间（ISO 8601 UTC），仅在可解析时给出。 */
+  resetAt?: string;
 };
 
 type Rule = {
@@ -38,7 +50,7 @@ const rules: Rule[] = [
     pattern: /\b429\b|rate[ _-]?limit|too many requests|throttl|限流|请求(?:过于)?频繁|try again later|稍后再试|retry[-_ ]?after/i },
   { code: 'quota-exhausted', mode: 'manual',
     suggestion: '额度已用尽，请切换付费模型或补充额度后恢复。',
-    pattern: /quota[_ ](?:exceeded|exhausted)|insufficient[_ ]quota|(?:免费|模型|今日|当日|本月).{0,24}(?:额度|次数|用量|配额).{0,10}(?:已用完|已耗尽|用尽|不足|达到上限|已达上限)|(?:额度|次数|用量|配额).{0,10}(?:已用完|已耗尽|已达上限)|消耗积分使用该模型/i },
+    pattern: /quota[_ -]?(?:exceeded|exhausted|reached)|insufficient[_ ]quota|resource[_ -]?exhausted|usage[ _-]?limit|usage_limit_reached|(?:5[- ]?hour|weekly|daily|monthly)[ _-]?(?:limit|quota)|(?:hit|reached).{0,16}(?:usage|weekly|daily|monthly|plan) limit|out of credits?|credit(?:s)? (?:balance|exhausted|depleted|used up)|(?:免费|模型|今日|当日|本月|周).{0,24}(?:额度|次数|用量|配额|限额).{0,10}(?:已用完|已耗尽|用尽|不足|达到上限|已达上限)|(?:额度|次数|用量|配额|限额).{0,10}(?:已用完|已耗尽|已达上限)|消耗积分使用该模型/i },
   { code: 'repository-locked', mode: 'waiting',
     suggestion: '等待仓库锁释放；Daxe 会自动复查，仍失败时请关闭其他 Git 进程后提交说明。',
     pattern: /index\.lock|another git process|repository.{0,20}lock|仓库.{0,12}(?:锁|占用)|lock file|unable to create.{0,40}lock|database is locked|sqlite_busy|resource temporarily unavailable|资源被占用/i },
@@ -47,10 +59,10 @@ const rules: Rule[] = [
     pattern: /依赖|depends? on|blocked by|blocking issue|等待.{0,16}(?:完成|依赖|上游)|waiting for|上游(?:事项|任务|提交)|前置(?:事项|依赖)/i },
   { code: 'credentials-missing', mode: 'manual',
     suggestion: '请先完成登录或补齐凭据后恢复。',
-    pattern: /authentication failed|could not read username|terminal prompts disabled|\b401\b|unauthorized|invalid.{0,12}(?:api.?key|token|credential)|missing.{0,24}(?:credential|token|api.?key|secret)|no credentials|not logged in|login required|未登录|登录.{0,16}(?:失效|过期|失败)|缺少.{0,16}(?:凭据|密钥|令牌|token|key|账号)|凭据|credential|api[ _-]?key|access[ _-]?token|密钥|私钥|(?:等待|需要|缺少|未完成).{0,16}授权|授权.{0,8}(?:失败|过期|失效|待|未完成|不足)/i },
+    pattern: /authentication (?:failed|required|expired)|could not read username|terminal prompts disabled|\b401\b|unauthorized|invalid.{0,12}(?:api.?key|token|credential)|missing.{0,24}(?:credential|token|api.?key|secret)|no credentials|not logged in|login required|token.{0,8}(?:expired|invalid|revoked)|session.{0,8}(?:expired|invalid)|未登录|登录.{0,16}(?:失效|过期|失败)|缺少.{0,16}(?:凭据|密钥|令牌|token|key|账号)|凭据|credential|api[ _-]?key|access[ _-]?token|密钥|私钥|(?:等待|需要|缺少|未完成).{0,16}授权|授权.{0,8}(?:失败|过期|失效|待|未完成|不足)/i },
   { code: 'permission-denied', mode: 'manual',
     suggestion: '请团队管理员补齐权限后恢复。',
-    pattern: /\b403\b|forbidden|permission denied|not authorized|access denied|\bEACCES\b|\bEPERM\b|无权限|权限不足|没有权限|未授权|(?:需要|缺少|申请|授予).{0,12}权限|权限.{0,8}(?:不足|被拒|被拒绝)/i },
+    pattern: /\b403\b|forbidden|permission denied|not authorized|access denied|\bEACCES\b|\bEPERM\b|terms? of (?:service|use)|\btos\b|risk[ _-]?(?:verification|check|control)|verify (?:your )?account|unusual activity|account.{0,24}(?:disabled|suspended|banned|deactivated)|country.{0,24}not supported|无权限|权限不足|没有权限|未授权|(?:需要|缺少|申请|授予).{0,12}权限|权限.{0,8}(?:不足|被拒|被拒绝)|风控|风险验证|账号.{0,8}(?:封禁|禁用|停用)|地区不支持/i },
   { code: 'repository-protected', mode: 'manual',
     suggestion: '核对项目地址、dev 分支与本机工作树。不会覆盖已有文件或更改不匹配的远端。',
     pattern: /仓库保护已生效|仓库地址不匹配|(?:找到|识别到)多个仓库地址|origin 的读取和推送地址不一致|remote branch dev not found|couldn.t find remote ref (?:refs\/heads\/)?dev|repository .*not found/i },
@@ -80,7 +92,7 @@ const rules: Rule[] = [
     pattern: /疑似卡死|执行会话.{0,24}(?:无进展|仅有心跳|无首个响应)|硬超时|超过 29 分钟|未收到可核实的会话回执|连续.{0,12}分钟未收到.{0,20}(?:有效输出|工具进展)|未收到.{0,20}(?:有效输出|工具进展)/i },
   { code: 'session-interrupted', mode: 'auto',
     suggestion: 'Daxe 会先核实原会话；仍无法核实交付时请提交恢复说明。',
-    pattern: /上次操作中断|原会话状态待核实|原会话仍在运行|原会话仍有回合/i },
+    pattern: /上次操作中断|原会话状态待核实|原会话仍在运行|原会话仍有回合|DSH 未返回本次请求的文本回复/i },
   { code: 'verification-resource', mode: 'auto',
     suggestion: '等待本机验证资源释放后重新验收原交付。',
     pattern: /^验证(?:进程内存不足|资源占用)/ },
@@ -142,22 +154,28 @@ function headerValue(error: unknown, name: string): unknown {
 }
 
 /** 读取服务端等待时间；支持 retryAfterMs / Retry-After 头 / 消息里的“请等待 2 分钟”。 */
-export function retryAfterMsFrom(error: unknown): number | undefined {
+export function retryAfterMsFrom(error: unknown, now: Date = new Date()): number | undefined {
   const direct = headerValue(error, 'retryafterms');
   const fromMs = numericWait(direct, 'ms');
   if (fromMs !== undefined) return fromMs;
   const header = numericWait(headerValue(error, 'retry-after'), 's');
   if (header !== undefined) return header;
   const text = textOf(error);
-  const headerText = /retry[-_ ]?after\s*[:：=]?\s*(\d+(?:\.\d+)?)(?:\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?|秒|分钟|小时))?/i.exec(text);
+  const headerText = /retry[-_ ]?after\s*[:：=]?\s*["']?([^\r\n;]{1,120})/i.exec(text);
   if (headerText) {
-    const unit = headerText[2]?.toLowerCase();
-    const amount = Number(headerText[1]);
-    if (!unit) return Math.round(amount * 1000);
-    if (unit === 'ms' || unit.startsWith('millisecond')) return Math.round(amount);
-    if (unit.startsWith('h') || unit === '小时') return Math.round(amount * 3_600_000);
-    if (unit.startsWith('m') || unit === '分钟') return Math.round(amount * 60_000);
-    return Math.round(amount * 1000);
+    const raw = headerText[1]!.trim();
+    const bare = /^(\d+(?:\.\d+)?)/.exec(raw);
+    if (bare) {
+      const rest = raw.slice(bare[0].length).trim();
+      // 纯数字（含句号/逗号/右括号收尾）按 HTTP 语义是秒；后跟单位才交给时长解析。
+      if (!rest || !/^[a-z\u4e00-\u9fff]/i.test(rest)) {
+        return Math.round(Number(bare[1]) * 1000);
+      }
+    }
+    const duration = durationMsFromText(raw);
+    if (duration !== undefined) return duration;
+    const date = Date.parse(raw);
+    if (Number.isFinite(date)) return Math.max(0, date - now.getTime());
   }
   const wait = /(?:请|需|等待|wait(?:ing)?|after)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?|秒|分钟|小时)\s*(?:后|之后|再|retry)?/i.exec(text);
   if (wait) {
@@ -168,21 +186,81 @@ export function retryAfterMsFrom(error: unknown): number | undefined {
     if (unit.startsWith('m') || unit === '分钟') return Math.round(amount * 60_000);
     return Math.round(amount * 1000);
   }
+  // reset_at / resets at 2026-... / try again at 7:58 PM / Resets in 2h24m51s。
+  const resetAt = resetAtFromText(text, now);
+  if (resetAt) {
+    const time = Date.parse(resetAt);
+    if (Number.isFinite(time)) return Math.max(0, time - now.getTime());
+  }
   return undefined;
 }
 
-export function classifyFailure(error: unknown): FailureClassification {
+function failureCodeOf(error: unknown): FailureCode | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = (error as { faultCode?: unknown }).faultCode;
+  if (typeof candidate !== 'string') return undefined;
+  return rules.some((rule) => rule.code === candidate) ? (candidate as FailureCode) : undefined;
+}
+
+function classificationFor(
+  code: FailureCode,
+  base: { retryAfterMs?: number; resetAt?: string },
+): FailureClassification {
+  const rule = rules.find((item) => item.code === code);
+  const faultCode =
+    code === 'quota-exhausted' || code === 'rate-limited' ||
+    code === 'credentials-missing' || code === 'permission-denied'
+      ? code
+      : undefined;
+  return {
+    code,
+    mode: rule?.mode ?? fallback.mode,
+    suggestion: rule?.suggestion ?? fallback.suggestion,
+    ...(base.retryAfterMs === undefined ? {} : { retryAfterMs: base.retryAfterMs }),
+    ...(faultCode ? { faultCode } : {}),
+    ...(base.resetAt ? { resetAt: base.resetAt } : {}),
+  };
+}
+
+export function classifyFailure(error: unknown, now: Date = new Date()): FailureClassification {
   if (isStorageFull(error)) return { code: 'storage-full', mode: 'manual', suggestion: storageFullSuggestion };
   const text = textOf(error);
-  const retryAfterMs = retryAfterMsFrom(error);
-  for (const rule of rules) {
-    if (rule.code === 'dependency-waiting' && /依赖下载网络中断/.test(text)) continue;
-    if (rule.pattern.test(text)) {
-      return { code: rule.code, mode: rule.mode, suggestion: rule.suggestion,
-        ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+  let retryAfterMs = retryAfterMsFrom(error, now);
+  const structured = failureCodeOf(error);
+  if (!structured && /(?:dsh desktop host|deepseek harness).{0,100}(?:3758096392|0xe0000008|heap out of memory)\b/i.test(text)) {
+    return { code: 'session-interrupted', mode: 'auto',
+      suggestion: 'DSH 宿主内存分配失败。检查远程负载及宿主堆使用率，重连后核对原会话和工作树。' };
+  }
+  const detected = detectAccountFault(text);
+  let code: FailureCode | undefined = structured ?? detected;
+  if (!code) {
+    for (const rule of rules) {
+      if (rule.code === 'dependency-waiting' && /依赖下载网络中断/.test(text)) continue;
+      if (rule.pattern.test(text)) {
+        code = rule.code;
+        break;
+      }
     }
   }
-  return { ...fallback, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+  if (!code) {
+    return {
+      ...fallback,
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    };
+  }
+  const resetAt =
+    code === 'quota-exhausted' || code === 'rate-limited'
+      ? resetAtFromError(error, now, retryAfterMs)
+      : undefined;
+  if (
+    code === 'rate-limited' &&
+    retryAfterMs === undefined &&
+    resetAt &&
+    Number.isFinite(Date.parse(resetAt))
+  ) {
+    retryAfterMs = Math.max(0, Date.parse(resetAt) - now.getTime());
+  }
+  return classificationFor(code, { retryAfterMs, resetAt });
 }
 
 /** 已知原因码时取固定的恢复模式，用于线路冷却等自带结构化的错误。 */

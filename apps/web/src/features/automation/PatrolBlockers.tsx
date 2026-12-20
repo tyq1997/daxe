@@ -104,8 +104,8 @@ function BlockerRow({ task, submit, onAction, loadLog }: {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const category = inferCategory(blocker);
-  const categoryLabel = blocker.categoryLabel ?? CATEGORY_LABELS[category] ?? '未归类错误';
-  const summary = blocker.summary ?? blocker.reason.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? blocker.reason;
+  const categoryLabel = task.remoteWait ? '等待远程桥接' : blocker.categoryLabel ?? CATEGORY_LABELS[category] ?? '未归类错误';
+  const summary = task.remoteWait ?? blocker.summary ?? blocker.reason.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? blocker.reason;
   const evidence = blocker.rootCauseEvidence?.length ? blocker.rootCauseEvidence : fallbackEvidence(blocker.reason);
   const actions = blocker.suggestedActions?.length ? blocker.suggestedActions : fallbackActions(category);
   const receipt = task.resolutionReceipt;
@@ -266,11 +266,11 @@ export function PatrolBlockers({ tasks, submit, onAction, loadLog, loading, quot
   quotaRetryPending?: boolean;
   quotaRetryError?: string;
 }) {
-  const blockers = tasks.filter(task => task.blocker && !task.automaticRecovery);
+  const blockers = tasks.filter(task => Boolean(task.blocker));
   if (!blockers.length && !quota?.allAccountsExhausted && !loading) return null;
   return <section className="lw-card patrol__panel patrol__blockers">
     <div className="patrol__header"><h2>阻塞智能归因 <span>{blockers.length}</span></h2></div>
-    <p className="lw-muted patrol__blockers-hint">以下事项需要你协助处理。自动恢复中的事项可在队列查看。</p>
+    <p className="lw-muted patrol__blockers-hint">以下事项遇到阻塞（含自动恢复中），可随时人工介入或一键修复。</p>
     {quota?.allAccountsExhausted && <div className="patrol__quota-alert" role="alert">
       <p>
         <strong>可用账号额度已用完，请充值或更换账号</strong>

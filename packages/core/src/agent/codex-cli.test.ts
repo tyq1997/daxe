@@ -55,6 +55,34 @@ test('buildCodexExecArgs：json=false 时不带 --json', () => {
   assert.deepEqual(buildCodexExecArgs({ json: false }), ['exec', '--skip-git-repo-check', '-']);
 });
 
+test('TAN-11214：Codex 原生 resume 参数（UUID 在选项之后、prompt 仍走 stdin）', () => {
+  assert.deepEqual(
+    buildCodexExecArgs({
+      resumeSessionId: '019e1fb4-7133-7fd3-a0c5-5676d856a7ff',
+      cwd: '/repo',
+      sandbox: 'read-only',
+      approval: 'never',
+    }),
+    [
+      'exec',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '-C',
+      '/repo',
+      '--sandbox',
+      'read-only',
+      '-c',
+      'approval_policy=never',
+      '019e1fb4-7133-7fd3-a0c5-5676d856a7ff',
+      '-',
+    ],
+  );
+  const parsed = parseCodexExecArgs(['exec', 'resume', 'session-uuid-1', '--json']);
+  assert.equal(parsed.options.resumeSessionId, 'session-uuid-1');
+  assert.deepEqual(parsed.unknown, []);
+});
+
 test('parseCodexExecArgs：往返一致', () => {
   const args = buildCodexExecArgs({
     cwd: '/repo',

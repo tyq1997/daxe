@@ -74,6 +74,8 @@ export interface NativeChatTurn {
   remoteGit?: { remoteUrl: string; base: string; branch: string };
   /** 可选：远端桥接是否阻塞等待完整回复（轮巡调度/执行传 true；会话界面异步入队不传）。 */
   waitForReply?: boolean;
+  /** 可选：自动轮巡派发的回合适配器自动放行危险权限（仅 bridge 显式支持的策略使用）。 */
+  auto?: boolean;
 }
 
 export class CodexWriterBusyError extends Error {

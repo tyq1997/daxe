@@ -167,6 +167,11 @@ test('TAN-11189 同团队两轮巡控制、命令、租约、日志、回传按 
   assert.equal(b0.lease, null);
 
   // 团队 id 在多轮巡时不能隐式落到启用/最近一条。
+  const board = await inject(cell, 'GET', '/api/automation/patrol/team', 'owner');
+  assert.equal(board.statusCode, 200);
+  assert.equal(board.json().id, null);
+  assert.equal(board.json().settings, null);
+  assert.ok(Array.isArray(board.json().tasks));
   const ambiguous = await inject(cell, 'POST', '/api/automation/patrol/team/commands', 'owner', {
     commandId: 'ambiguous', type: 'start', expectedVersion: 1,
   });

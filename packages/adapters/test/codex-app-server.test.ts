@@ -870,12 +870,22 @@ test('HTTP 400/401/429 的失败终态保留分类并省略上游正文', async 
     assert.equal(result.exitCode, null);
     assert.equal(result.errorCode, code);
     assert.match(result.errorMessage ?? '', new RegExp(`HTTP ${status}`));
+    const expectedFault =
+      status === 401 ? 'credentials-missing' : status === 429 ? 'rate-limited' : undefined;
     assert.deepEqual(events.filter((event) => event.type === 'done'), [
-      { type: 'done', payload: { status: 'failed', exitCode: null } },
+      {
+        type: 'done',
+        payload: {
+          status: 'failed',
+          exitCode: null,
+          ...(expectedFault ? { faultCode: expectedFault } : {}),
+        },
+      },
     ]);
     const errors = events.filter((event) => event.type === 'error');
     assert.equal(errors.length, 1);
     assert.equal(payloadOf(errors[0], 'error').retryable, status === 429);
+    assert.equal(payloadOf(errors[0], 'error').faultCode, expectedFault);
     assert.ok(!JSON.stringify({ events, result }).includes(privateValue));
   }
 });

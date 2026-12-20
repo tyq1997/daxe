@@ -1,4 +1,5 @@
 /* TAN-11227：patrol 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
+@import './relay-trajectory.css';
 
 .pd {
   display: grid; gap: 12px; min-width: 0; container-type: inline-size;
@@ -170,6 +171,16 @@
   font-size: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 
 .pd-timeline header span { color: var(--muted); }
+
+.pd-timeline-deps { margin-top: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.pd-timeline-deps:last-child { border-bottom: 0; padding-bottom: 0; }
+.pd-timeline-deps__title { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+.pd-timeline-deps__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.pd-timeline-deps__list a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; color: var(--text); text-decoration: none; padding: 4px 6px; border-radius: 6px; background: var(--panel-2); }
+.pd-timeline-deps__list a:hover { background: var(--accent-soft); }
+.pd-timeline-deps__state { font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: var(--muted); }
+.pd-timeline-deps__state[data-state='in_progress'] { color: #2c7961; border-color: color-mix(in srgb, #2c7961 35%, var(--border)); }
+.pd-timeline-deps__name { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 
 .pd-timeline ol { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px;
   max-height: 260px; overflow-y: auto; overscroll-behavior: contain; }

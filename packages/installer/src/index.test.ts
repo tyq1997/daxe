@@ -18,7 +18,7 @@ test('安装计划（Windows）：从 npm 安装真实 DSH 包，健康检查 ds
 });
 
 test('安装计划（posix）：同一真实包；非法 serverUrl/空设备名报错', () => {
-  const plan = buildDshInstallPlan({ platform: 'posix', serverUrl: 'http://192.0.2.10:8080', deviceName: 'dev-1' });
+  const plan = buildDshInstallPlan({ platform: 'posix', serverUrl: 'http://43.142.98.233:8080', deviceName: 'dev-1' });
   assert.ok(plan.commands.some((line) => line.includes('npm install -g @deepseek-ai/dsh@')));
   assert.equal(plan.healthcheck, 'dsh --version');
   assert.ok(plan.rollback[1]?.includes('rm -rf'));

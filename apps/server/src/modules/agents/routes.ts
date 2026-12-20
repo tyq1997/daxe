@@ -14,13 +14,19 @@ import type { AgentView } from './schemas.ts';
 import { buildOpenClawProfile } from './openclaw-profile.ts';
 import type { DbHandle } from '../../db/client.ts';
 import { execFile } from 'node:child_process';
-import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { TeamError } from '../teams/service.ts';
 import { resolvePlatformId } from '@daex/core';
 import type { MemoryBackend } from '../agent-memory/backend.ts';
 import { HonchoMemory } from '../agent-memory/honcho.ts';
 import { buildDoubaoProfile } from './doubao-profile.ts';
+import { collectLanOrigins } from './remote-endpoints.ts';
+import { isRemoteLoginPlatform, type RemoteLoginPlatform } from '../chat/remote-bridges.ts';
+import {
+  remoteLoginView,
+  requestRemoteLogin,
+  waitForRemoteLogin,
+} from '../chat/remote-chat.ts';
 
 export interface AgentRoutesDeps {
   accountId?: (request: FastifyRequest) => string;
@@ -83,6 +89,11 @@ const DetectSchema = z
   })
   .strict();
 
+/** TAN-11232：本机触发远端 WorkBuddy 扫码登录的等待时长（0 表示只下发指令立即返回）。 */
+const RemoteWorkBuddyLoginSchema = z
+  .object({ waitMs: z.number().int().min(0).max(30_000).optional() })
+  .strict();
+
 const execFileAsync = promisify(execFile);
 
 const LOGGED_OUT_HINT = /(not logged in|login|sign in|auth|credential|api[_-]?key|token)/i;
@@ -126,7 +137,10 @@ function fail(reply: FastifyReply, error: unknown): FastifyReply {
 
 /** `/api/agents`：注册表 CRUD、预设、启停、克隆、探测；写操作受全局 x-daex-token 保护。 */
 function buildAgentRepairPrompt(
-  agent: { id: string; name: string; adapterType: string; scope: string; enabled: boolean },
+  agent: {
+    id: string; name: string; adapterType: string; scope: string; enabled: boolean;
+    platformId?: string | null;
+  },
   matrix: {
     dimensions: Array<{ key: string; label: string; status: string; summary: string; detail: string | null }>;
   },
@@ -138,8 +152,10 @@ function buildAgentRepairPrompt(
     return true;
   });
   if (!unresolved.length) return undefined;
+  const trae = agent.platformId === 'trae';
+  const grok = agent.platformId === 'grok';
   const lines = [
-    `请帮我排查并修复 Daxe 智能体「${agent.name}」（id=${agent.id}，adapter=${agent.adapterType}，scope=${agent.scope}）。`,
+    `请帮我排查并修复 Daxe 智能体「${agent.name}」（id=${agent.id}，adapter=${agent.adapterType}${agent.platformId ? `，platform=${agent.platformId}` : ''}，scope=${agent.scope}）。`,
     '',
     'Daxe 一键修复已执行以下自动检查与修复：',
     ...(repairActions.length ? repairActions.map((item) => `- ${item}`) : ['- 已执行本机配置复查与健康矩阵刷新']),
@@ -150,11 +166,19 @@ function buildAgentRepairPrompt(
     '请按以下步骤逐项验证并修复：',
   ];
   for (const dim of unresolved) {
-    if (dim.key === 'installed') lines.push('1. 检查本机 CLI 是否已安装且命令路径在 PATH 或 Daxe 智能体配置中正确。');
-    else if (dim.key === 'authenticated') lines.push('2. 检查客户端登录态与授权凭据是否有效，必要时重新登录授权。');
+    if (dim.key === 'installed') lines.push(trae
+      ? '1. 检查 TRAE CLI 2.0：在终端运行 `traecli --version`；未安装时按官方文档安装（Windows：`irm https://trae.cn/trae-cli/install.ps1 | iex`），确保 PATH 或 Daxe 的 TRAECLI_BIN/TRAECLI_INSTALL_DIR 指向可执行文件。'
+      : '1. 检查本机 CLI 是否已安装且命令路径在 PATH 或 Daxe 智能体配置中正确。');
+    else if (dim.key === 'authenticated') lines.push(trae
+      ? '2. Trae 登录态排查：在运行 Daxe 的本机终端运行 `traecli login` 完成浏览器授权，再运行 `traecli login status` 确认（退出码 0 且输出未登录措辞才算通过）。TRAE IDE 的登录与 traecli 不共享；企业版/自动化可用 `traecli login --with-trae-pat`。完成后回到 Daxe 重新点击「一键修复」重新探测。'
+      : grok
+        ? '2. Grok 登录态排查：在终端运行 `grok login` 完成授权，再执行 `grok --version` 或回到 Daxe 重新探测。'
+        : '2. 检查客户端登录态与授权凭据是否有效，必要时重新登录授权。');
     else if (dim.key === 'sessionReady') lines.push('3. 发起一条最小只读测试会话（例如回复 OK），确认可正常创建会话并收到回复。');
     else if (dim.key === 'taskReady') lines.push('4. 核对可用模型列表（若为空请调用 register_agent_models 登记）、工作目录读写权限及自动领取模式（autoProcessMode）。');
-    else if (dim.key === 'mcpHealthy') lines.push('5. 核对 daxe MCP 配置是否指向当前本机 Daxe 地址并包含有效令牌，在客户端重载 MCP 工具后调用 get_workspace_info 验证。');
+    else if (dim.key === 'mcpHealthy') lines.push(trae
+      ? '5. 核对 Trae MCP：受管项目配置位于工作区 `.trae/mcp.json` 的 `mcpServers.daxe`（url 指向当前本机 Daxe /api/mcp，headers.Authorization 为有效 Bearer 令牌），并保留其它用户 MCP 服务；ACP `session/new`/`session/load` 的 mcpServers 也会注入本轮 daxe_memory。用 `traecli mcp list` 或新会话让 Trae 回报工具清单（含 get_workspace_info/search_issues/list_agents）后再复查。'
+      : '5. 核对 daxe MCP 配置是否指向当前本机 Daxe 地址并包含有效令牌，在客户端重载 MCP 工具后调用 get_workspace_info 验证。');
     else if (dim.key === 'memorySync') lines.push('6. 核对共享记忆服务（Honcho）连接地址与密钥配置是否可用。');
   }
   lines.push('', '完成后请汇总：每项检查结果、实际修改内容及仍需人工处理的步骤。');
@@ -178,22 +202,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
     } catch {
       // 保留默认端口
     }
-    const ifaces = networkInterfaces();
-    const preferredLan: string[] = [];
-
-    for (const [name, list] of Object.entries(ifaces)) {
-      if (!list) continue;
-      const isVirtual = /vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|Loopback|Mihomo|Clash|Wintun|Tailscale|ZeroTier|WireGuard|VPN|TUN(?:$|[ _-])/i.test(name);
-      for (const info of list) {
-        if (info.family !== 'IPv4' || info.internal) continue;
-        if (info.address.startsWith('169.254.')) continue;
-        const origin = `http://${info.address}:${port}`;
-        if (!isVirtual && (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(info.address))) {
-          preferredLan.push(origin);
-        }
-      }
-    }
-    const lanOrigins = [...new Set(preferredLan)];
+    const lanOrigins = collectLanOrigins(port);
     const publicOrigin = deps.publicOrigin?.()?.replace(/\/+$/, '') || null;
     const publicIpOrigin = null;
     const recommendedOrigin = lanOrigins[0] ?? publicOrigin ?? localUrl.replace(/\/+$/, '');
@@ -372,6 +381,109 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
       return fail(reply, error);
     }
   });
+
+  const requireRemoteLoginAgent = (
+    request: FastifyRequest,
+    permission: 'team.read' | 'settings.update',
+    expectedPlatform?: RemoteLoginPlatform,
+  ): { agent: AgentView; platform: RemoteLoginPlatform } => {
+    const id = IdSchema.parse((request.params as { id?: string }).id);
+    if (deps.visibleAgentIds && !deps.visibleAgentIds(request).has(id)) {
+      throw new AgentRegistryError('NOT_FOUND', 'Agent 不存在');
+    }
+    const agent = deps.service().get(id);
+    if (agent.adapterType !== 'external') {
+      throw new AgentRegistryError('VALIDATION_ERROR', '仅远端桥接智能体支持远程登录');
+    }
+    if (agent.teamId) deps.authorizeTeam?.(request, agent.teamId, permission);
+    const marker = agent.remotePlatform ?? null;
+    if (expectedPlatform) {
+      if (marker && marker !== expectedPlatform) {
+        throw new AgentRegistryError('VALIDATION_ERROR', `当前远端平台为 ${marker}，不支持该登录入口`);
+      }
+      return { agent, platform: expectedPlatform };
+    }
+    if (!isRemoteLoginPlatform(marker)) {
+      throw new AgentRegistryError(
+        'VALIDATION_ERROR',
+        marker === 'dsh'
+          ? 'DSH 远端智能体由远端本机自行登录，不支持远程登录控制面'
+          : '当前远端智能体尚未标记可登录的桥接平台',
+      );
+    }
+    return { agent, platform: marker };
+  };
+  const remoteLoginDb = () => {
+    const db = deps.db?.();
+    if (!db) throw new AgentRegistryError('VALIDATION_ERROR', '服务端尚未初始化数据库');
+    return db;
+  };
+
+  const remoteLoginViewHandler = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    expectedPlatform?: RemoteLoginPlatform,
+  ) => {
+    try {
+      const { agent, platform } = requireRemoteLoginAgent(request, 'team.read', expectedPlatform);
+      const view = remoteLoginView(remoteLoginDb(), agent.id, platform);
+      return reply.header('cache-control', 'no-store').send(view);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  };
+
+  const remoteLoginPostHandler = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    expectedPlatform?: RemoteLoginPlatform,
+  ) => {
+    try {
+      const input = RemoteWorkBuddyLoginSchema.parse(request.body ?? {});
+      const { agent, platform } = requireRemoteLoginAgent(request, 'settings.update', expectedPlatform);
+      const db = remoteLoginDb();
+      const before = remoteLoginView(db, agent.id, platform);
+      if (before.status === 'signed-in') {
+        return reply.header('cache-control', 'no-store').send(before);
+      }
+      if (platform === 'trae') {
+        // TAN-11244：Trae 登录在远端主机终端执行 traecli login；POST 只重新读取
+        // 桥接心跳上报的登录态，不下发 auth/start（Trae 桥接没有远端授权指令）。
+        return reply.header('cache-control', 'no-store').send(
+          remoteLoginView(db, agent.id, platform),
+        );
+      }
+      requestRemoteLogin(db, agent.id, platform);
+      const view = await waitForRemoteLogin(db, agent.id, platform, {
+        timeoutMs: input.waitMs ?? 12_000,
+        pollMs: input.waitMs === 0 ? 25 : 100,
+      });
+      if (view.status === 'failed') {
+        throw new AgentRegistryError(
+          'VALIDATION_ERROR',
+          view.authError || `远端返回的 ${platform} 登录信息未通过白名单校验`,
+        );
+      }
+      return reply.header('cache-control', 'no-store').send(view);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  };
+
+  /**
+   * TAN-11237 / TAN-11244：统一远程登录控制面。按 remotePlatform 分发 WorkBuddy 扫码、
+   * Codex 设备码、Antigravity agy 登录引导与 Trae 终端登录引导；白名单校验全部在服务端二次执行。
+   */
+  app.get('/api/agents/:id/remote-login', (request, reply) =>
+    remoteLoginViewHandler(request, reply));
+  app.post('/api/agents/:id/remote-login', (request, reply) =>
+    remoteLoginPostHandler(request, reply));
+
+  /** TAN-11232 向后兼容：旧 WorkBuddy 入口委派到统一实现。 */
+  app.get('/api/agents/:id/remote-workbuddy-login', (request, reply) =>
+    remoteLoginViewHandler(request, reply, 'workbuddy'));
+  app.post('/api/agents/:id/remote-workbuddy-login', (request, reply) =>
+    remoteLoginPostHandler(request, reply, 'workbuddy'));
 
   /**
    * TAN-11035：反重力平台档案（启动参数、MCP 配置、调度前置条件与「暂不支持」清单）。

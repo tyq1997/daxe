@@ -15,3 +15,17 @@ export {
   type CloudBridgeRunnerOptions,
   type StartCloudBridgeOptions,
 } from './cloud-bridge.ts';
+
+/**
+ * TAN-11237：4 类远端平台的桥接包表驱动注册表。
+ * 分发端（Relay v4 direct/exchange）与凭据签发端共用同一份 packet → 文件映射。
+ */
+export {
+  REMOTE_BRIDGE_FILES,
+  REMOTE_BRIDGE_PACKETS,
+  REMOTE_BRIDGE_PLATFORMS,
+  platformForBridgePacket,
+  readRemoteBridgeSource,
+  remoteBridgeSha256,
+  type RemoteBridgePlatform,
+} from './remote-bridges.ts';

@@ -1,0 +1,103 @@
+/* TAN-11217：账号接力轨迹（事项执行记录 / 轮巡展开面板 / 账户用量页共用）。 */
+.relay-trajectory {
+  margin: 8px 0 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.relay-trajectory h4 {
+  margin: 0 0 5px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--muted);
+}
+
+.relay-trajectory ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.relay-trajectory li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 6px;
+  min-width: 0;
+  color: var(--text);
+}
+
+.relay-trajectory time {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.relay-trajectory__text {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.relay-trajectory__tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.relay-trajectory__tag {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.relay-trajectory__tag[data-kind='result'][data-result='succeeded'] {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border));
+}
+.relay-trajectory__tag[data-kind='result'][data-result='failed'] {
+  color: var(--danger);
+}
+.relay-trajectory__tag[data-kind='result'][data-result='exhausted'] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.relay-trajectory__reset {
+  flex-basis: 100%;
+  color: var(--warning);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.relay-trajectory__reset.is-manual {
+  color: var(--danger);
+}
+.relay-trajectory.is-compact {
+  margin: 6px 0 8px;
+  padding: 7px 9px;
+  font-size: 11.5px;
+}
+.relay-trajectory.is-compact h4 {
+  margin-bottom: 3px;
+  font-size: 11px;
+}
+.relay-trajectory.is-compact li {
+  font-size: 11.5px;
+}
+
+/* 轮巡展开面板里的嵌套容器不要额外撑宽 */
+.pd-detail .relay-trajectory {
+  background: var(--panel-2);
+}

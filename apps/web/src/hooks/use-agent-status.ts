@@ -17,6 +17,12 @@ export interface AgentStatusItem {
   currentIssueId: string | null;
   currentIssueIdentifier?: string | null;
   lastHeartbeatAt: string | null;
+  remoteLoad?: {
+    pid?: number; heapLimitMiB?: number;
+    cpu: number | null; availableMiB: number; totalMiB: number; rssMiB: number; heapPercent: number;
+    active: number; slots: number; pressure: 'memory' | 'cpu' | 'recovering' | 'normal';
+    at: string; stale: boolean; incident?: string;
+  };
   localCliAvailable?: boolean;
   models?: string[];
   defaultModel?: string | null;
