@@ -83,7 +83,7 @@ function mockConnection(id: string, agentId: string, overrides: Record<string, u
     probeStatus: 'ready',
     probeDetail: '本地模拟探测通过',
     probedAt: new Date().toISOString(),
-    capabilities: { model: 'ready', mcp: 'ready', honcho: 'unverified' },
+    capabilities: { model: 'ready', mcp: 'ready', memory: 'unverified' },
     agentName: '本地 E2E 智能体',
     teamId: null,
     authorization: { accountRef: `vault-ref-${id}`, configured: true },

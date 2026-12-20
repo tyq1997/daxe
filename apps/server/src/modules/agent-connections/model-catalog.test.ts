@@ -54,7 +54,7 @@ interface Catalog {
 }
 interface ConnectionView {
   id: string;
-  capabilities: { model: string; mcp: string; honcho: string };
+  capabilities: { model: string; mcp: string; memory: string };
   [key: string]: unknown;
 }
 interface ConnectionListView {
@@ -142,7 +142,7 @@ function fixture(t: TestContext) {
     handle.sqlite
       .prepare(
         `INSERT INTO agent_connections (id, agent_id, platform_id, device_id, account_ref, cwd, session_key,
-           state, model_state, last_run_id, probe_status, mcp_state, honcho_state, created_at, updated_at, version)
+           state, model_state, last_run_id, probe_status, mcp_state, memory_state, created_at, updated_at, version)
          VALUES (?, ?, ?, 'device-a', ?, ?, ?, ?, ?, ?, 'unverified', 'unverified', 'unverified', ?, ?, 1)`,
       )
       .run(

@@ -4,7 +4,8 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
 import { StringDecoder } from 'node:string_decoder';
-import type { NativeChatMessage, NativeChatSnapshot, NativeChatSummary } from './codex-chat.ts';
+import type { NativeChatMessage, NativeChatSnapshot, NativeChatSummary, NativeChatTraceStep } from './codex-chat.ts';
+import { formatToolTraceStep } from './trace-steps.ts';
 import {
   BoundedLru, fileSignature, iterateJsonlBackwards,
 } from './session-tail.ts';
@@ -298,7 +299,61 @@ function dialogueRole(row: Row): 'user' | 'assistant' | null {
   return role;
 }
 
-function dialogueMessage(row: Row, role: 'user' | 'assistant', messageIndex: number, createdAt: number): NativeChatMessage | null {
+function extractDshAssistantTrace(message: Row): NativeChatTraceStep[] {
+  const steps: NativeChatTraceStep[] = [];
+  const topReasoning = typeof message['reasoning_content'] === 'string'
+    ? message['reasoning_content']
+    : typeof message['reasoning'] === 'string'
+      ? message['reasoning']
+      : '';
+  if (topReasoning.trim()) {
+    steps.push({
+      kind: 'thinking',
+      label: '思考',
+      detail: topReasoning.trim().slice(0, 1200),
+      status: 'done',
+    });
+  }
+  if (!Array.isArray(message['content'])) return steps;
+  for (const item of message['content']) {
+    const part = record(item);
+    const partType = typeof part['type'] === 'string' ? part['type'] : '';
+    if (partType === 'thinking' || partType === 'reasoning') {
+      const text = typeof part['thinking'] === 'string'
+        ? part['thinking']
+        : typeof part['text'] === 'string'
+          ? part['text']
+          : '';
+      if (text.trim()) {
+        steps.push({
+          kind: 'thinking',
+          label: '思考',
+          detail: text.trim().slice(0, 1200),
+          status: 'done',
+        });
+      }
+      continue;
+    }
+    if (partType === 'tool_use' || partType === 'tool_call') {
+      const id = typeof part['id'] === 'string' ? part['id'] : typeof part['callId'] === 'string' ? part['callId'] : undefined;
+      const name = typeof part['name'] === 'string' ? part['name'] : typeof part['tool'] === 'string' ? part['tool'] : '';
+      if (!name) continue;
+      steps.push(formatToolTraceStep({
+        id,
+        toolName: name,
+        args: part['input'] ?? part['arguments'],
+        status: 'done',
+      }));
+    }
+  }
+  return steps;
+}
+
+function dialogueEntry(row: Row, role: 'user' | 'assistant', messageIndex: number, createdAt: number): {
+  message: NativeChatMessage | null;
+  trace: NativeChatTraceStep[];
+  timeIso: string;
+} {
   const payload = record(row['data']);
   const message = role === 'user' ? payload : record(payload['message']);
   const content = Array.isArray(message['content'])
@@ -307,10 +362,17 @@ function dialogueMessage(row: Row, role: 'user' | 'assistant', messageIndex: num
         return part['type'] === 'text' && typeof part['text'] === 'string' ? [part['text']] : [];
       }).join('\n')
     : typeof message['content'] === 'string' ? message['content'] : '';
-  if (!content) return null;
+  const trace = role === 'assistant' ? extractDshAssistantTrace(message) : [];
+  const timeIso = new Date(eventTime(row['time']) ?? createdAt).toISOString();
+  if (!content) return { message: null, trace, timeIso };
   return {
-    id: String(row['seq'] ?? messageIndex), role, content, status: 'done',
-    createdAt: new Date(eventTime(row['time']) ?? createdAt).toISOString(),
+    message: {
+      id: String(row['seq'] ?? messageIndex), role, content, status: 'done',
+      createdAt: timeIso,
+      ...(trace.length ? { trace } : {}),
+    },
+    trace,
+    timeIso,
   };
 }
 
@@ -328,6 +390,9 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
   let title = '';
   let interrupted = false;
   let turnOpen = false;
+  let pendingTrace: NativeChatTraceStep[] = [];
+  let pendingTraceTime = new Date(createdAt).toISOString();
+  let pendingTraceSeq = '0';
   for await (const row of historyRows(file, includeMessages ? MESSAGE_EVENTS : LIST_EVENTS)) {
     const payload = record(row['data']);
     if (row['type'] === 'session/title' && typeof payload['title'] === 'string') title = cleanSessionTitle(payload['title']);
@@ -340,17 +405,47 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
     if (row['type'] === 'turn/end') {
       turnOpen = false;
       interrupted = turnEndInterrupted(row);
+      if (pendingTrace.length > 0) {
+        const last = messages.at(-1);
+        if (last?.role === 'assistant') {
+          last.trace = [...(last.trace ?? []), ...pendingTrace];
+        }
+        pendingTrace = [];
+      }
       continue;
     }
     const role = dialogueRole(row);
     if (!role) continue;
     turnOpen = true;
     interrupted = false;
-    const message = dialogueMessage(row, role, messageIndex, createdAt);
-    if (!message) continue;
-    messages.push(message);
+    const entry = dialogueEntry(row, role, messageIndex, createdAt);
+    if (!entry.message) {
+      if (role === 'assistant' && entry.trace.length > 0) {
+        pendingTrace.push(...entry.trace);
+        pendingTraceTime = entry.timeIso;
+        pendingTraceSeq = String(row['seq'] ?? messageIndex);
+      }
+      continue;
+    }
+    if (role === 'user') {
+      pendingTrace = [];
+    } else if (pendingTrace.length > 0) {
+      entry.message.trace = [...pendingTrace, ...(entry.message.trace ?? [])];
+      pendingTrace = [];
+    }
+    messages.push(entry.message);
     messageIndex += 1;
     if (messages.length > 200) messages.shift();
+  }
+  if (turnOpen && pendingTrace.length > 0) {
+    messages.push({
+      id: `live-trace-${pendingTraceSeq}`,
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      createdAt: pendingTraceTime,
+      trace: pendingTrace,
+    });
   }
   const finalInterrupted = interrupted || turnOpen;
   return {
@@ -435,15 +530,35 @@ async function scanTail(path: string, header: SessionHeader, limit: number, endO
       // ending in a message (without a following turn/end) is an open turn.
       interrupted = true;
     }
-    const message = dialogueMessage(row, role, 0, createdAt);
-    if (!message) continue;
+    const entry = dialogueEntry(row, role, 0, createdAt);
+    if (!entry.message) {
+      if (role === 'assistant' && entry.trace.length > 0) {
+        const target = messages.at(-1)?.message;
+        if (target?.role === 'assistant') {
+          target.trace = [...entry.trace, ...(target.trace ?? [])];
+        } else if (messages.length === 0 && endOffset === undefined && (!stateSeen || interrupted)) {
+          messages.push({
+            message: {
+              id: `live-trace-${String(row['seq'] ?? line.start)}`,
+              role: 'assistant',
+              content: '',
+              status: 'streaming',
+              createdAt: entry.timeIso,
+              trace: entry.trace,
+            },
+            start: line.start,
+          });
+        }
+      }
+      continue;
+    }
     // The legacy fallback ID depends on the number of earlier messages. Rather
     // than scan the whole file just to compute it, use the full-scan path.
     if (row['seq'] === undefined || row['seq'] === null) {
       fallback = true;
       break;
     }
-    messages.push({ message, start: line.start });
+    messages.push({ message: entry.message, start: line.start });
     if (messages.length >= want) break;
   }
   return {

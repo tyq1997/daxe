@@ -15,6 +15,7 @@ import {
   type RunLike,
 } from './logic.ts';
 import type { AgentRecord } from './types.ts';
+import { formatModelLabel } from './model-display.ts';
 
 /** 状态灯 + 文案（卡片/抽屉共用）。 */
 export function StatusBadge({ status, localCli }: { status: LiveStatus; localCli?: boolean }): JSX.Element {
@@ -126,7 +127,7 @@ export function AgentDetail({
           {agent.adapterType} · <code>{agent.command ?? '—'}</code>
         </dd>
         <dt>默认模型</dt>
-        <dd>{agent.modelRef ?? '（跟随 provider 设置）'}</dd>
+        <dd>{agent.modelRef ? formatModelLabel(agent.modelRef, undefined, true) : '（跟随 provider 设置）'}</dd>
         <dt>自动处理模式</dt>
         <dd data-testid="agent-auto-mode">
           {MODE_LABEL[agent.autoProcessMode]}

@@ -207,7 +207,7 @@ async function workerRegister(): Promise<number> {
   const capabilities = (arg('capabilities') ?? '').split(',').map((item) => item.trim()).filter(Boolean);
   if (!workerKey || !accountRef || !allowedDirs.length || !capabilities.length) {
     console.error(
-      '用法：DAEX_AGENT_TOKEN=<worker 密钥> daex-device worker-register --account <账号引用> --dirs <目录,目录> --capabilities <mcp,dispatcher,executor,honcho> [--platform <平台>]',
+      '用法：DAEX_AGENT_TOKEN=<worker 密钥> daex-device worker-register --account <账号引用> --dirs <目录,目录> --capabilities <mcp,dispatcher,executor,memory> [--platform <平台>]',
     );
     return 2;
   }

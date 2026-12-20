@@ -66,6 +66,48 @@ export interface RelayPolicyDraft {
   enabled?: boolean;
 }
 
+export interface ProfileQuotaWindow {
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  windowSeconds: number;
+  resetAfterSeconds: number | null;
+  resetAt: string | null;
+}
+
+export interface ProfileUsageSnapshot {
+  loggedIn: boolean;
+  planType?: string | null;
+  accountEmail?: string | null;
+  vaultSaved?: boolean;
+  activeInSystem?: boolean;
+  primary?: ProfileQuotaWindow | null;
+  secondary?: ProfileQuotaWindow | null;
+  checkedAt: string;
+  note?: string | null;
+  error?: string | null;
+}
+
+export async function listAccountProfilesUsage(
+  client: ApiClient,
+  options: AccountApiOptions & { agentId?: string; refresh?: boolean } = {},
+): Promise<Record<string, ProfileUsageSnapshot>> {
+  const query: Record<string, string | undefined> = {
+    ...teamQuery(options.teamId),
+    ...(options.agentId ? { agentId: options.agentId } : {}),
+    ...(options.refresh ? { refresh: '1' } : {}),
+  };
+  try {
+    const body = await client.get<{ items?: Record<string, ProfileUsageSnapshot> }>('/api/account-profiles/usage', {
+      query,
+      headers: teamHeaders(options.teamId),
+    });
+    return body.items ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export async function listAccountProfiles(
   client: ApiClient,
   options: AccountApiOptions & { agentId?: string } = {},
@@ -121,6 +163,52 @@ export async function setAccountProfileEnabled(
 ): Promise<AccountProfile> {
   return client.post<AccountProfile>(
     `/api/account-profiles/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`,
+    {},
+    { headers: teamHeaders(teamId) },
+  );
+}
+
+export interface ProfileWebLoginResult {
+  ok: boolean;
+  launched: boolean;
+  resolvedDir?: string;
+  command?: string;
+  authUrl?: string | null;
+  userCode?: string | null;
+  message: string;
+}
+
+export async function launchProfileWebLogin(
+  client: ApiClient,
+  id: string,
+  teamId?: string | null,
+): Promise<ProfileWebLoginResult> {
+  return client.post<ProfileWebLoginResult>(
+    `/api/account-profiles/${encodeURIComponent(id)}/login`,
+    {},
+    { headers: teamHeaders(teamId) },
+  );
+}
+
+export async function saveAntigravityAccountSnapshot(
+  client: ApiClient,
+  id: string,
+  teamId?: string | null,
+): Promise<{ ok: boolean; email: string; savedAt: string }> {
+  return client.post<{ ok: boolean; email: string; savedAt: string }>(
+    `/api/account-profiles/${encodeURIComponent(id)}/antigravity/save`,
+    {},
+    { headers: teamHeaders(teamId) },
+  );
+}
+
+export async function activateAntigravityAccountProfile(
+  client: ApiClient,
+  id: string,
+  teamId?: string | null,
+): Promise<{ ok: boolean; email: string; savedAt: string }> {
+  return client.post<{ ok: boolean; email: string; savedAt: string }>(
+    `/api/account-profiles/${encodeURIComponent(id)}/antigravity/activate`,
     {},
     { headers: teamHeaders(teamId) },
   );

@@ -356,7 +356,7 @@ export interface AgentView {
 }
 
 /** TAN-11024：能力状态来自服务端真实配置/探测，不由前端写死。 */
-export type AgentCapabilityKey = 'mcp' | 'honcho' | 'dispatcher' | 'executor';
+export type AgentCapabilityKey = 'mcp' | 'memory' | 'dispatcher' | 'executor';
 /** ready = 已验证；configured = 已配置但尚无实连证据；partial/unavailable = 不可用。 */
 export type AgentCapabilityState = 'ready' | 'configured' | 'partial' | 'unavailable';
 

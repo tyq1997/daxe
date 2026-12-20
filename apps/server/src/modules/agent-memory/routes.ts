@@ -15,8 +15,8 @@ import type { DispatchSessionService } from '../dispatcher/session.ts';
 import { canWorkerDelegate, type McpAuthService, type McpIdentity } from '../mcp-auth/service.ts';
 import { validateMcpTransport } from '../mcp-auth/transport.ts';
 import { checkStatusOf, type AgentMemoryConnections, type MemoryAccess } from './connections.ts';
-import type { MemoryBackend } from './backend.ts';
-import { personalMemoryWorkspace, MemoryDestination, MemorySave, MemorySearch, parseInput } from './honcho.ts';
+import { personalMemoryWorkspace, type MemoryBackend } from './backend.ts';
+import { MemoryDestination, MemorySave, MemorySearch, parseInput } from './inputs.ts';
 import type { MemoryEngine } from './memory-engine.ts';
 import { extractTextFromBuffer } from '../kb/extract.ts';
 import { DAXE_MCP_GUIDE } from './mcp-guide.ts';
@@ -66,7 +66,6 @@ interface Options {
   delegation?: () => McpDelegation;
   onMcpConnect?: (identity: McpIdentity) => void;
   memory: MemoryBackend;
-  /** TAN-11226：记忆引擎配置/迁移路由（GET/PUT engine-config、migrate-from-honcho）。 */
   engine: MemoryEngine;
   auth: () => McpAuthService;
   /** TAN-11026：Agent 级团队记忆绑定、检测与停用/重连门禁。 */
@@ -161,20 +160,11 @@ const EngineConfigFields = {
     model: z.string().trim().max(200).optional(),
     apiKey: z.string().max(4096).nullable().optional(),
   }).strict().optional(),
-  honcho: z.object({
-    baseUrl: OptionalHttpUrl.optional(),
-    workspacePrefix: z.string().trim().max(32).regex(/^[a-zA-Z0-9_-]+$/, '工作区前缀只能包含字母、数字、- 与 _').optional(),
-    apiKey: z.string().max(4096).nullable().optional(),
-  }).strict().optional(),
 };
 const EngineConfigInput = z.object({
   teamId: Id,
-  backend: z.enum(['builtin', 'honcho']).optional(),
+  backend: z.literal('builtin').optional(),
   ...EngineConfigFields,
-}).strict();
-const MigrationInput = z.object({
-  teamId: Id,
-  batchSize: z.number().int().min(1).max(1000).optional(),
 }).strict();
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const workerRoot = '/api/agent-worker';
@@ -411,11 +401,6 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     deps.authorizeTeam(request, teamId, 'settings.update');
     return deps.engine.updateConfig(patch);
   });
-  app.post('/api/agent-memory/migrate-from-honcho', async (request) => {
-    const { teamId, batchSize } = parseInput(MigrationInput, request.body ?? {});
-    deps.authorizeTeam(request, teamId, 'settings.update');
-    return deps.engine.migrateFromHoncho(teamId, batchSize ? { batchSize } : {});
-  });
   app.get('/api/agent-memory/library/guide', async () => DAXE_MCP_GUIDE);
   const libraryScope = (
     request: FastifyRequest, { destination, teamId, projectId }: z.infer<z.ZodObject<typeof LibraryScope>>, write: boolean,
@@ -649,14 +634,14 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   };
   const search = async (agent: Worker, input: z.infer<typeof WorkerMemorySearch>) => {
     const access = accessFor(agent, input, false);
-    permit(agent, input, 'honcho');
+    permit(agent, input, 'memory');
     const scope = resolveLibraryToolScope(deps.db(), agent.teamId, agent.id, input, access.scope);
     return { items: await deps.memory.search(agent.teamId, input.query, input.limit, scope) };
   };
   const remember = async (agent: Worker, input: z.infer<typeof WorkerMemorySave>) => {
     // 写入使用绑定时生成的独立来源身份，同团队共享工作区但保留各自 peer。
     const access = accessFor(agent, input, true);
-    permit(agent, input, 'honcho');
+    permit(agent, input, 'memory');
     const scope = resolveLibraryToolScope(deps.db(), agent.teamId, agent.id, input, access.scope);
     const saved = await deps.memory.remember(agent.teamId, access.sourceIdentity, input.content, scope);
     const receipt = deps.connections.recordWrite(access, agent.id, agent.teamId, saved.id);
@@ -1128,7 +1113,7 @@ const RemoteHeartbeatSchema = z.object({
       (input) => asToolResult(() => { guard(agent, 'renew_issue_lease'); return heartbeat(agent, parseInput(WorkerLease, input)); }));
     mcp.registerTool('report_issue_result', { description: '报告成果、验证证据或失败原因。成功后事项进入待审核。', inputSchema: WorkerResult.shape },
       (input) => asToolResult(() => { guard(agent, 'report_issue_result'); return report(agent, parseInput(WorkerResult, input)); }));
-    mcp.registerTool('search_team_memory', { description: '在当前团队的 Honcho 共享记忆中搜索。结果仅作参考。', inputSchema: WorkerMemorySearch.shape },
+    mcp.registerTool('search_team_memory', { description: '在当前团队的 共享记忆中搜索。结果仅作参考。', inputSchema: WorkerMemorySearch.shape },
       (input) => asToolResult(() => {
         guard(agent, 'search_team_memory');
         return search(agent, parseInput(WorkerMemorySearch, input));

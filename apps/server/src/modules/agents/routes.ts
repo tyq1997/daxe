@@ -18,7 +18,6 @@ import { promisify } from 'node:util';
 import { TeamError } from '../teams/service.ts';
 import { resolvePlatformId } from '@daex/core';
 import type { MemoryBackend } from '../agent-memory/backend.ts';
-import { HonchoMemory } from '../agent-memory/honcho.ts';
 import { buildDoubaoProfile } from './doubao-profile.ts';
 import { collectLanOrigins } from './remote-endpoints.ts';
 import { isRemoteLoginPlatform, type RemoteLoginPlatform } from '../chat/remote-bridges.ts';
@@ -48,7 +47,7 @@ export interface AgentRoutesDeps {
   publicOrigin?: () => string | null;
   /** 该 Agent 是否已生成 Worker 连接密钥。 */
   hasWorkerKey?: (agentId: string) => boolean;
-  /** TAN-11226：当前有效记忆后端（内置/外置 Honcho 由引擎配置动态决定）。 */
+  /** TAN-11226：内置记忆引擎状态。 */
   memory?: () => MemoryBackend;
   /** 该 Agent Worker 密钥的实际 scopes；用于解释能否回写结果。 */
   workerScopes?: (agentId: string) => readonly string[];
@@ -179,7 +178,7 @@ function buildAgentRepairPrompt(
     else if (dim.key === 'mcpHealthy') lines.push(trae
       ? '5. 核对 Trae MCP：受管项目配置位于工作区 `.trae/mcp.json` 的 `mcpServers.daxe`（url 指向当前本机 Daxe /api/mcp，headers.Authorization 为有效 Bearer 令牌），并保留其它用户 MCP 服务；ACP `session/new`/`session/load` 的 mcpServers 也会注入本轮 daxe_memory。用 `traecli mcp list` 或新会话让 Trae 回报工具清单（含 get_workspace_info/search_issues/list_agents）后再复查。'
       : '5. 核对 daxe MCP 配置是否指向当前本机 Daxe 地址并包含有效令牌，在客户端重载 MCP 工具后调用 get_workspace_info 验证。');
-    else if (dim.key === 'memorySync') lines.push('6. 核对共享记忆服务（Honcho）连接地址与密钥配置是否可用。');
+    else if (dim.key === 'memorySync') lines.push('6. 核对团队记忆授权与项目绑定是否有效。');
   }
   lines.push('', '完成后请汇总：每项检查结果、实际修改内容及仍需人工处理的步骤。');
   return lines.join('\n');
@@ -619,10 +618,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
           agent,
           localOrigin,
           publicOrigin: deps.publicOrigin?.() ?? null,
-          honchoConfigured: agent.teamId
+          memoryConfigured: agent.teamId
             ? (deps.memory
               ? deps.memory().status(agent.teamId).configured
-              : new HonchoMemory(process.env).status(agent.teamId).configured)
+              : false)
             : false,
           workerKeyPresent: deps.hasWorkerKey?.(id) ?? false,
           workerScopes: deps.workerScopes?.(id) ?? [],

@@ -8,46 +8,10 @@
   !ifndef PBM_SETPOS
     !define PBM_SETPOS 0x0402
   !endif
-  Var DaxeMemoryCheckbox
-  Var DaxeMemoryChoice
   Var DaxeTotalLabel
   Var DaxeTotalProgress
   Var DaxeLastTotalPct
   !include "${BUILD_RESOURCES_DIR}\upgrade.nsh"
-
-  !macro customPageAfterChangeDir
-    Page custom DaxeMemoryPage DaxeMemoryLeave
-  !macroend
-
-  Function DaxeMemoryPage
-    nsDialogs::Create 1018
-    Pop $0
-    ${If} $0 == error
-      Abort
-    ${EndIf}
-    ${NSD_CreateLabel} 0 0 100% 24u "本地记忆"
-    Pop $0
-    ${NSD_CreateCheckbox} 0 32u 100% 21u "安装本地记忆组件（WSL、Ubuntu 和 Honcho）"
-    Pop $DaxeMemoryCheckbox
-    ${If} $DaxeMemoryChoice == "0"
-      ${NSD_Uncheck} $DaxeMemoryCheckbox
-    ${ElseIf} $DaxeMemoryChoice == ""
-      ${If} ${FileExists} "$INSTDIR\daxe-local-memory.disabled"
-        ${NSD_Uncheck} $DaxeMemoryCheckbox
-      ${Else}
-        ${NSD_Check} $DaxeMemoryCheckbox
-      ${EndIf}
-    ${Else}
-      ${NSD_Check} $DaxeMemoryCheckbox
-    ${EndIf}
-    ${NSD_CreateLabel} 0 63u 100% 70u "在本机运行记忆库需要这些组件。首次安装会下载依赖，可能需要管理员权限和重启。如果取消选择，Daxe 的项目、事项和会话仍可使用。"
-    Pop $0
-    nsDialogs::Show
-  FunctionEnd
-
-  Function DaxeMemoryLeave
-    ${NSD_GetState} $DaxeMemoryCheckbox $DaxeMemoryChoice
-  FunctionEnd
 
   ; INSTALL_REGISTRY_KEY is defined by electron-builder after this file is included.
   !macro customHeader
@@ -171,28 +135,12 @@
       Delete "$LOCALAPPDATA\@daexdesktop-updater\current.blockmap"
     ${EndUnless}
   !endif
-  ${If} $DaxeMemoryChoice == "0"
-    FileOpen $0 "$INSTDIR\daxe-local-memory.disabled" w
-    FileClose $0
-  ${Else}
-    Delete "$INSTDIR\daxe-local-memory.disabled"
-    ${If} $DaxeTotalLabel != 0
-      SendMessage $DaxeTotalLabel ${WM_SETTEXT} 0 "STR:正在准备本地记忆组件，请等待此步骤完成…"
-    ${EndIf}
-    DetailPrint "正在准备本地记忆所需的 WSL 和 Honcho"
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\honcho-local\setup.ps1"'
-    Pop $0
-    ${If} $0 != "0"
-      DetailPrint "本地记忆组件尚未就绪。若 Windows 要求重启，请重启后打开 Daxe。"
-    ${EndIf}
-  ${EndIf}
 !macroend
 
 !macro customUnInstall
   ${IfNot} ${isUpdated}
     Delete "$DESKTOP\daxe.lnk"
   ${EndIf}
-  Delete "$INSTDIR\daxe-local-memory.disabled"
 !macroend
 
 ; Remove Daxe-owned files listed at build time and retain user files.

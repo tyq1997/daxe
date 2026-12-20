@@ -4,7 +4,7 @@
  * 只把「真实存在」的东西告诉前端：
  * - 启动参数由 `@daex/core` 的 buildAgyStreamArgs 生成（与适配器同一份契约）；
  * - MCP 配置是 Antigravity 原生的 `mcp_config.json`（serverUrl + headers），不是通用 type:http；
- * - 团队 / Honcho / 调度能力来自 agents 表与 Honcho 配置的真实状态；
+ * - 团队 / Daxe Memory / 调度能力来自 agents 表与 Daxe Memory 配置的真实状态；
  * - 没有证据的能力一律进 `unsupported` 或标注为 Daxe 侧驱动，不编造。
  */
 import {
@@ -70,7 +70,7 @@ export interface AntigravityAgentProfile {
   mcp: { options: AntigravityMcpOption[]; configPath: string; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -82,7 +82,7 @@ export interface AntigravityAgentProfile {
 export interface AntigravityProfileContext {
   agent: AgentView;
   origin: string;
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
 }
 
@@ -222,7 +222,7 @@ export function buildAntigravityProfile(
     },
     team: {
       teamId: agent.teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeDispatcher,
       dispatcherReason,
     },

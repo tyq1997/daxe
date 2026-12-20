@@ -5,6 +5,7 @@ export type PatrolExecutorProfile = Omit<PatrolRunner, 'permission'> & { models?
 export type PatrolExecutor = Partial<Pick<PatrolRunner, 'agentId' | 'model' | 'effort'>> & {
   models?: string[];
   agentIds?: string[]; agents?: PatrolExecutorProfile[];
+  accountProfileIds?: string[] | null;
 };
 export type PatrolSettings = {
   capacity?: { automatic: boolean; teamLimit?: number; devices?: Record<string, number> };

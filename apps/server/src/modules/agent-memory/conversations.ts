@@ -2,7 +2,7 @@ import type { NativeChatSnapshot } from '@daex/adapters';
 import { runInBatches } from '../../lib/background-queue.ts';
 import { cleanConversationText, projectNotes, type Catalog } from './conversation-projects.ts';
 import type { MemoryBackend } from './backend.ts';
-import { personalMemoryWorkspace, type MemoryRecord, type MemoryScopeKey } from './honcho.ts';
+import { personalMemoryWorkspace, type MemoryRecord, type MemoryScopeKey } from './backend.ts';
 
 export function conversationRecords(adapter: string, snapshot: NativeChatSnapshot): MemoryRecord[] {
   const { session, messages } = snapshot;

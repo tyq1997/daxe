@@ -40,7 +40,7 @@ function baseState(): MockState {
       lastJobId: 'job-d06-a',
       probeStatus: 'ready',
       probeDetail: '本地模拟探测通过',
-      capabilities: { model: 'ready', mcp: 'ready', honcho: 'unverified' },
+      capabilities: { model: 'ready', mcp: 'ready', memory: 'unverified' },
       originalRun: {
         id: 'run-d06-a',
         issueId: 'issue-d06',
@@ -170,7 +170,7 @@ async function installMocks(page: Page, state: MockState): Promise<void> {
           probeStatus: 'ready',
           probeDetail: '本地模拟探测通过',
           probedAt: new Date().toISOString(),
-          capabilities: { model: 'ready', mcp: 'ready', honcho: 'unverified' },
+          capabilities: { model: 'ready', mcp: 'ready', memory: 'unverified' },
           agentName: 'D06 本地智能体',
           teamId: null,
           authorization: { accountRef: 'vault-ref-d06', configured: true },

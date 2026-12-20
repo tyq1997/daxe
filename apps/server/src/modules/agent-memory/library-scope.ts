@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
-import type { MemoryScopeKey } from './honcho.ts';
+import type { MemoryScopeKey } from './backend.ts';
 
 export const LibraryToolFields = {
   memoryScope: z.enum(['team', 'project']).optional(),

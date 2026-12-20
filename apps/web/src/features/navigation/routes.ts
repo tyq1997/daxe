@@ -301,7 +301,7 @@ const PAGE_LABEL: Partial<Record<RoutePage, string>> = {
   teams: '团队',
   agents: '智能体',
   automation: '自动化',
-  'account-usage': '账户用量',
+  'account-usage': '账号管理',
   kb: '记忆库',
   runs: '任务运行',
   approvals: '审批',

@@ -4,8 +4,7 @@ import { maskSecret } from '../secrets/crypto.ts';
 import type { SecretVault } from '../secrets/vault.ts';
 import { DEFAULT_DERIVER_BATCH_THRESHOLD, DEFAULT_DERIVER_COOLDOWN_MS } from './deriver.ts';
 
-/** TAN-11226：Daxe 记忆后端模式。builtin 为默认的 SQLite 混合引擎，honcho 为可选外置服务。 */
-export type MemoryEngineMode = 'builtin' | 'honcho';
+export type MemoryEngineMode = 'builtin';
 
 export interface MemoryEngineSecretView {
   configured: boolean;
@@ -25,7 +24,6 @@ export interface MemoryEngineConfigView {
     model: string;
     apiKey: MemoryEngineSecretView;
   };
-  honcho: { baseUrl: string; workspacePrefix: string; apiKey: MemoryEngineSecretView };
   updatedAt: string | null;
 }
 
@@ -40,7 +38,6 @@ export interface MemoryEngineConfigPatch {
     model?: string;
     apiKey?: string | null;
   };
-  honcho?: { baseUrl?: string; workspacePrefix?: string; apiKey?: string | null };
 }
 
 /** 持久化在 memory_engine_config 单行里的配置；apiKeyId 指向 SecretVault，不存明文。 */
@@ -55,7 +52,6 @@ export interface StoredMemoryEngineConfig {
     model: string;
     apiKeyId: string | null;
   };
-  honcho: { baseUrl: string; workspacePrefix: string; apiKeyId: string | null };
   updatedAt: string;
 }
 
@@ -72,7 +68,6 @@ export interface ResolvedMemoryEngineConfig {
     model: string;
     apiKey?: string;
   };
-  honcho: { baseUrl: string; workspacePrefix: string; apiKey?: string; timeoutMs: number };
 }
 
 interface ConfigRow {
@@ -86,9 +81,6 @@ interface ConfigRow {
   deriver_api_key_id: string | null;
   deriver_batch_threshold: number;
   deriver_cooldown_ms: number;
-  honcho_base_url: string;
-  honcho_workspace_prefix: string;
-  honcho_api_key_id: string | null;
   updated_at: string;
 }
 
@@ -138,22 +130,9 @@ function envDeriver(env: NodeJS.ProcessEnv) {
   };
 }
 
-function envHoncho(env: NodeJS.ProcessEnv) {
-  return {
-    baseUrl: pickEnv(env, 'DAEX_HONCHO_BASE_URL') || 'https://api.honcho.dev',
-    workspacePrefix: pickEnv(env, 'DAEX_HONCHO_WORKSPACE_PREFIX') || 'daxe',
-    apiKey: pickEnv(env, 'DAEX_HONCHO_API_KEY'),
-  };
-}
-
-function envHonchoTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const value = Number(env['DAEX_HONCHO_TIMEOUT_MS']);
-  return Number.isFinite(value) && value >= 100 && value <= 30_000 ? Math.trunc(value) : 4500;
-}
-
 function rowToStored(row: ConfigRow): StoredMemoryEngineConfig {
   return {
-    backend: row.backend === 'honcho' ? 'honcho' : 'builtin',
+    backend: 'builtin',
     embedding: {
       baseUrl: row.embedding_base_url ?? '',
       model: row.embedding_model ?? '',
@@ -167,33 +146,8 @@ function rowToStored(row: ConfigRow): StoredMemoryEngineConfig {
       model: row.deriver_model ?? '',
       apiKeyId: row.deriver_api_key_id ?? null,
     },
-    honcho: {
-      baseUrl: row.honcho_base_url ?? '',
-      workspacePrefix: row.honcho_workspace_prefix || 'daxe',
-      apiKeyId: row.honcho_api_key_id ?? null,
-    },
     updatedAt: row.updated_at,
   };
-}
-
-/**
- * 默认 builtin。历史上只配置了 DAEX_HONCHO_* 环境变量的安装继续走 Honcho（显式选择），
- * 一旦用户通过设置页保存过配置，则以持久化配置为准（迁移切回 builtin 后不会被旧 env 拉回）。
- */
-export function effectiveEngineMode(
-  stored: StoredMemoryEngineConfig | undefined,
-  env: NodeJS.ProcessEnv,
-): MemoryEngineMode {
-  if (stored) return stored.backend;
-  const explicit = (env['DAEX_MEMORY_ENGINE'] ?? env['DAEX_MEMORY_BACKEND'] ?? '').trim().toLowerCase();
-  if (explicit === 'builtin' || explicit === 'sqlite' || explicit === 'sqlite-fts5') return 'builtin';
-  if (explicit === 'honcho') return 'honcho';
-  if (fetchModeFromEnvOnly(env)) return 'honcho';
-  return 'builtin';
-}
-
-function fetchModeFromEnvOnly(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env['DAEX_HONCHO_BASE_URL']?.trim() || env['DAEX_HONCHO_API_KEY']?.trim());
 }
 
 export class MemoryEngineConfigStore {
@@ -227,10 +181,6 @@ export class MemoryEngineConfigStore {
     return row ? rowToStored(row) : undefined;
   }
 
-  effectiveMode(): MemoryEngineMode {
-    return effectiveEngineMode(this.readStored(), this.env);
-  }
-
   /**
    * 解析运行时配置。任何缺失/损坏的 SecretVault 引用都按“未配置该密钥”降级，
    * 不让设置页或后台记忆业务因密钥保险库暂时不可用而整体报错。
@@ -239,8 +189,6 @@ export class MemoryEngineConfigStore {
     const stored = this.readStored();
     const envEmb = envEmbedding(this.env);
     const envDer = envDeriver(this.env);
-    const envHon = envHoncho(this.env);
-    const backend = effectiveEngineMode(stored, this.env);
 
     const secret = (id: string | null | undefined): string | undefined => {
       if (!id) return undefined;
@@ -272,20 +220,11 @@ export class MemoryEngineConfigStore {
       ...(deriverApiKey ? { apiKey: deriverApiKey } : {}),
     };
 
-    const honchoApiKey = secret(stored?.honcho.apiKeyId) || envHon.apiKey;
-    const honcho = {
-      baseUrl: stored?.honcho.baseUrl || envHon.baseUrl,
-      workspacePrefix: stored?.honcho.workspacePrefix || envHon.workspacePrefix,
-      ...(honchoApiKey ? { apiKey: honchoApiKey } : {}),
-      timeoutMs: envHonchoTimeoutMs(this.env),
-    };
-
     return {
-      backend,
+      backend: 'builtin',
       stored: Boolean(stored),
       embedding,
       deriver,
-      honcho,
     };
   }
 
@@ -293,7 +232,6 @@ export class MemoryEngineConfigStore {
     const stored = this.readStored();
     const envEmb = envEmbedding(this.env);
     const envDer = envDeriver(this.env);
-    const envHon = envHoncho(this.env);
     const envDeriverModel = pickEnv(
       this.env,
       'DAEX_MEMORY_DERIVER_MODEL',
@@ -316,7 +254,7 @@ export class MemoryEngineConfigStore {
       return { configured: false, masked: null, source: null };
     };
     return {
-      backend: effectiveEngineMode(stored, this.env),
+      backend: 'builtin',
       stored: Boolean(stored),
       embedding: {
         baseUrl: stored?.embedding.baseUrl || envEmb.baseUrl,
@@ -331,11 +269,6 @@ export class MemoryEngineConfigStore {
         model: stored?.deriver.model || envDeriverModel,
         apiKey: secretView(stored?.deriver.apiKeyId, envDer.apiKey),
       },
-      honcho: {
-        baseUrl: stored?.honcho.baseUrl || envHon.baseUrl,
-        workspacePrefix: stored?.honcho.workspacePrefix || envHon.workspacePrefix,
-        apiKey: secretView(stored?.honcho.apiKeyId, envHon.apiKey),
-      },
       updatedAt: stored?.updatedAt ?? null,
     };
   }
@@ -344,9 +277,8 @@ export class MemoryEngineConfigStore {
   update(patch: MemoryEngineConfigPatch): MemoryEngineConfigView {
     const now = this.now().toISOString();
     const stored = this.readStored();
-    // 首次保存时把当前（可能是 env 显式选择的）有效模式固化，避免保存 Embedding 时意外改变模式。
     const base: StoredMemoryEngineConfig = stored ?? {
-      backend: effectiveEngineMode(undefined, this.env),
+      backend: 'builtin',
       embedding: { baseUrl: '', model: '', apiKeyId: null },
       deriver: {
         enabled: envDeriver(this.env).enabled,
@@ -356,11 +288,10 @@ export class MemoryEngineConfigStore {
         model: '',
         apiKeyId: null,
       },
-      honcho: { baseUrl: '', workspacePrefix: 'daxe', apiKeyId: null },
       updatedAt: now,
     };
     const next: StoredMemoryEngineConfig = {
-      backend: patch.backend ?? base.backend,
+      backend: 'builtin',
       embedding: {
         baseUrl: patch.embedding?.baseUrl ?? base.embedding.baseUrl,
         model: patch.embedding?.model ?? base.embedding.model,
@@ -378,11 +309,6 @@ export class MemoryEngineConfigStore {
         model: patch.deriver?.model ?? base.deriver.model,
         apiKeyId: this.nextSecretId('deriver', patch.deriver?.apiKey, base.deriver.apiKeyId),
       },
-      honcho: {
-        baseUrl: patch.honcho?.baseUrl ?? base.honcho.baseUrl,
-        workspacePrefix: patch.honcho?.workspacePrefix ?? base.honcho.workspacePrefix,
-        apiKeyId: this.nextSecretId('honcho', patch.honcho?.apiKey, base.honcho.apiKeyId),
-      },
       updatedAt: now,
     };
     this.db()
@@ -391,8 +317,8 @@ export class MemoryEngineConfigStore {
            id, backend, embedding_base_url, embedding_model, embedding_api_key_id,
            deriver_enabled, deriver_base_url, deriver_model, deriver_api_key_id,
            deriver_batch_threshold, deriver_cooldown_ms,
-           honcho_base_url, honcho_workspace_prefix, honcho_api_key_id, updated_at
-         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           updated_at
+         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            backend = excluded.backend,
            embedding_base_url = excluded.embedding_base_url,
@@ -404,9 +330,6 @@ export class MemoryEngineConfigStore {
            deriver_api_key_id = excluded.deriver_api_key_id,
            deriver_batch_threshold = excluded.deriver_batch_threshold,
            deriver_cooldown_ms = excluded.deriver_cooldown_ms,
-           honcho_base_url = excluded.honcho_base_url,
-           honcho_workspace_prefix = excluded.honcho_workspace_prefix,
-           honcho_api_key_id = excluded.honcho_api_key_id,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -420,9 +343,6 @@ export class MemoryEngineConfigStore {
         next.deriver.apiKeyId,
         next.deriver.batchThreshold,
         next.deriver.cooldownMs,
-        next.honcho.baseUrl,
-        next.honcho.workspacePrefix,
-        next.honcho.apiKeyId,
         next.updatedAt,
       );
     return this.view();
@@ -438,7 +358,7 @@ export class MemoryEngineConfigStore {
 
   /** undefined=保持；null/''=清除；非空=写入保险库（复用同 label，避免明文入库）。 */
   private nextSecretId(
-    label: 'embedding' | 'deriver' | 'honcho',
+    label: 'embedding' | 'deriver',
     input: string | null | undefined,
     currentId: string | null,
   ): string | null {

@@ -6,7 +6,7 @@ const labels = { session: '会话', skill: '技能', plugin: '插件', note: '�
 const states: Record<string, string> = {
   scanning: '正在扫描本机资料',
   reading: '正在导入',
-  indexing: '正在同步到 Honcho',
+  indexing: '正在同步到 Daxe Memory',
   done: '导入完成',
   partial: '部分资料读取失败',
   error: '导入尚未完成',
@@ -103,7 +103,7 @@ export function ImportedMemories({
       <h2>智能体导入的记忆{data ? ' · ' + data.total : ''}</h2>
       {job && (
         <p role="status">
-          {states[job.state]} · 已检查 {job.processed}/{job.total} 项 · 已同步到 Honcho{' '}
+          {states[job.state]} · 已检查 {job.processed}/{job.total} 项 · 已同步到 Daxe Memory{' '}
           {data?.indexed} 项{job.empty > 0 && ' · 空记录 ' + job.empty + ' 项'}
           {job.failed > 0 && ' · 读取失败 ' + job.failed + ' 项'}
         </p>

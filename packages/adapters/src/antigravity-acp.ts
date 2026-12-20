@@ -5,7 +5,8 @@ import type { NativeChatTurn } from './codex-chat.ts';
 import { acpSelect } from './acp-model-options.ts';
 import { planLaunch } from './codex.ts';
 import { resolveBinPath } from './gemini.ts';
-import { allowAcpToolOnce, approveNativeAcpMemory, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp } from './native-acp.ts';
+import { allowAcpToolOnce, approveNativeAcpMemory, extractAcpContentText, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp } from './native-acp.ts';
+import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
 interface SessionState { sessionId?: string; configOptions?: unknown }
 
@@ -15,8 +16,9 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
   if (options.skipPermissions) args.push('--dangerously-skip-permissions');
   const plan = planLaunch(options.binary ?? ANTIGRAVITY_CLI_BIN, args, options.resolveCommand ?? resolveBinPath);
   const env = { ...process.env, ...options.env };
-  const idleMs = turn.timeoutMs ?? TURN_IDLE_MS;
+  const idleMs = turn.timeoutMs;
   const activity = acpActivity(idleMs);
+  const traceEmitter = createAcpTraceEmitter(turn.onTrace);
   let watchdog: ReturnType<typeof setInterval> | undefined;
   let sessionId = turn.sessionId;
   let prompting = false;
@@ -28,7 +30,7 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         if (message.method !== 'session/request_permission') throw new Error('Antigravity 请求了不支持的客户端操作');
         const approved = approveNativeAcpMemory(message.params, prompting ? sessionId : undefined, turn.memory);
         if (approved) return approved;
-        if (turn.permission === 'danger-full-access') {
+        if (turn.permission !== 'read-only') {
           const once = allowAcpToolOnce(message.params, prompting ? sessionId : undefined);
           if (once) return once;
         }
@@ -40,20 +42,16 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
       },
       onNotification: message => {
         if (!prompting || message.method !== 'session/update' || message.params?.['sessionId'] !== sessionId) return;
-        const update = message.params?.['update'] as {
-          sessionUpdate?: string;
-          toolCallId?: string;
-          title?: string;
-          status?: string;
-          content?: { type?: string; text?: string };
-        } | undefined;
+        const update = message.params?.['update'] as AcpSessionUpdatePayload | undefined;
         const progress = activity.observe(update);
+        traceEmitter.observe(update);
         // 工具调用是真正的“在干活”证据；正文由 onDelta 续期，心跳不续期。
-        if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+        const chunkText = extractAcpContentText(update?.content);
+        if (update?.sessionUpdate === 'agent_message_chunk' && chunkText) {
           turn.onProgress?.({ kind: 'text' });
-          turn.onDelta(update.content.text);
-        } else if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
-          turn.onProgress?.({ kind: 'status', detail: `thinking:${update.content.text}` });
+          turn.onDelta(chunkText);
+        } else if (update?.sessionUpdate === 'agent_thought_chunk' && chunkText) {
+          turn.onProgress?.({ kind: 'status', detail: `thinking:${chunkText}` });
         } else if ((update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') && (update.title || update.toolCallId)) {
           const state = update.status ? ` (${update.status})` : '';
           turn.onProgress?.({ kind: 'tool', detail: `${update.title || update.toolCallId}${state}` });
@@ -94,17 +92,20 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
       turn.signal.throwIfAborted();
       prompting = true;
       turn.onAccepted?.();
-      const minutes = Math.max(1, Math.round(idleMs / 60_000));
-      watchdog = setInterval(() => {
-        if (activity.stale()) {
-          channel.close(new Error(`Antigravity 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
-        }
-      }, 15_000);
-      watchdog.unref?.();
+      if (idleMs && idleMs > 0) {
+        const minutes = Math.max(1, Math.round(idleMs / 60_000));
+        watchdog = setInterval(() => {
+          if (activity.stale()) {
+            channel.close(new Error(`Antigravity 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
+          }
+        }, 15_000);
+        watchdog.unref?.();
+      }
       try {
         const reply = (await channel.request('session/prompt', {
           sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
-        }, idleMs)).result as { sessionId?: string; stopReason?: string } | undefined;
+        }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string } | undefined;
+        traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== sessionId) throw new Error('Antigravity 返回了其他会话的结果');
         if (denied) throw new Error('Antigravity 需要在原客户端确认此授权，请确认后重试。');
         if (reply?.stopReason !== 'end_turn') {

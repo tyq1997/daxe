@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const root = process.argv[2] ?? 'D:/workspace/daex-release';
+const root = process.argv[2] ?? 'D:/dshWorkSpace/daex-release';
 const templateDir = join(root, 'node_modules/app-builder-lib/templates/nsis');
 const original = join(root, 'apps/desktop/build/assistedInstaller.original.nsh');
 

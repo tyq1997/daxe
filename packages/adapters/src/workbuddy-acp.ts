@@ -1,7 +1,8 @@
 import { acpActivity, TURN_IDLE_MS } from './turn-progress.ts';
 import { acpModelSettings, acpSelect } from './acp-model-options.ts';
-import { allowAcpToolOnce, approveNativeAcpMemory, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp, workBuddyMemoryAllowedTools } from './native-acp.ts';
+import { allowAcpToolOnce, approveNativeAcpMemory, extractAcpContentText, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp, workBuddyMemoryAllowedTools } from './native-acp.ts';
 import type { NativeChatTurn } from './codex-chat.ts';
+import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
 interface Configuration { sessionId?: string; configOptions?: unknown }
 interface Options {
@@ -55,8 +56,9 @@ export async function workBuddyCliAuth(options: Cli, openLoginPage?: (url: strin
 export async function workBuddyAcpSession(options: Options) {
   const { cwd, sessionId, turn } = options;
   const signal = turn?.signal ?? options.signal;
-  const idleMs = turn?.timeoutMs ?? TURN_IDLE_MS;
+  const idleMs = turn?.timeoutMs;
   const activity = acpActivity(idleMs);
+  const traceEmitter = createAcpTraceEmitter(turn?.onTrace);
   let watchdog: ReturnType<typeof setInterval> | undefined;
   let target = sessionId;
   let prompting = false;
@@ -86,12 +88,14 @@ export async function workBuddyAcpSession(options: Options) {
         return;
       }
       if (!prompting) return;
-      const update = params?.['update'] as { sessionUpdate?: string; toolCallId?: string; status?: string;
-        content?: { type?: string; text?: string } } | undefined;
+      const update = params?.['update'] as AcpSessionUpdatePayload | undefined;
       const progress = activity.observe(update);
+      traceEmitter.observe(update);
       if (progress === 'tool') turn?.onProgress?.({ kind: 'tool', detail: 'tool_call' });
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
-        turn?.onDelta(update.content.text);
+      const chunkText = extractAcpContentText(update?.content);
+      if (update?.sessionUpdate === 'agent_message_chunk' && chunkText) {
+        turn?.onProgress?.({ kind: 'text' });
+        turn?.onDelta(chunkText);
       }
     },
   }), signal, async (channel, init) => {
@@ -126,17 +130,20 @@ export async function workBuddyAcpSession(options: Options) {
       signal?.throwIfAborted();
       // 接收回执应在 prompt 发出后立即产生；放到本轮结束会把“无响应”误判成正常等待。
       turn.onAccepted?.();
-      const minutes = Math.max(1, Math.round(idleMs / 60_000));
-      watchdog = setInterval(() => {
-        if (activity.stale()) {
-          channel.close(new Error(`WorkBuddy 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
-        }
-      }, 15_000);
-      watchdog.unref?.();
+      if (idleMs && idleMs > 0) {
+        const minutes = Math.max(1, Math.round(idleMs / 60_000));
+        watchdog = setInterval(() => {
+          if (activity.stale()) {
+            channel.close(new Error(`WorkBuddy 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
+          }
+        }, 15_000);
+        watchdog.unref?.();
+      }
       try {
         const reply = (await channel.request('session/prompt', { sessionId: target,
           prompt: nativeAcpPrompt(turn.prompt, turn.images),
-        }, idleMs)).result as { sessionId?: string; stopReason?: string };
+        }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string };
+        traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== target) throw new Error('WorkBuddy 返回了其他会话的结果');
         if (permissionRequested) throw new Error('WorkBuddy 需要在客户端确认此授权，请确认后重试。');
         if (reply?.stopReason !== 'end_turn') {

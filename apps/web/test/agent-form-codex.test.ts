@@ -151,7 +151,7 @@ test('DOM：CodexMemoryTrust 展示精确命令，点击信任后回写并支持
   globalThis.location = window.location as unknown as Location;
   globalThis.IS_REACT_ACT_ENVIRONMENT = false;
 
-  const command = '"C:/Program Files/nodejs/node.exe" "C:/Users/test/.codex/daxe-honcho.mjs" codex';
+  const command = '"C:/Program Files/nodejs/node.exe" "C:/Users/test/.codex/daxe-memory.mjs" codex';
   const fingerprint = 'a'.repeat(64);
   const requests: Array<{ url: string; method: string; body?: string }> = [];
   let failNext = true;

@@ -11,6 +11,7 @@ import { readAgentConnectionModelCatalog, type ModelCatalogPrice } from '../agen
 import { assertResource, requireTeam, resolveIssue } from './business-tools.ts';
 import { parseJson } from '../agents/view.ts';
 import { nativeChatProvider, type AgentRecord as NativeAgentRecord } from '../chat/native-sessions.ts';
+import { formatRemoteModelDisplay } from '../chat/remote-chat.ts';
 import { redactSecrets } from '../../lib/security.ts';
 import { BudgetService } from '../usage/budget.ts';
 import type { McpDispatchGateDecision } from '../agent-connections/mcp-dispatch-gate.ts';
@@ -327,7 +328,7 @@ export class McpDelegation {
     const agent = this.agent(identity, teamId, input);
     const connections = new AgentConnectionService(this.db).list(agent.id);
     const evidence = connections.flatMap(row => readAgentConnectionModelCatalog(this.db, row).models);
-    const settings = agent.scope === 'local' || agent.adapterType === 'workbuddy'
+    const settings = agent.scope === 'local' || agent.adapterType === 'workbuddy' || agent.adapterType === 'external'
       ? await this.execution.models(agent).catch(() => null) : null;
     const fixed = ['custom', 'superagent', 'acp'].includes(agent.adapterType);
     const config = this.db.sqlite.prepare('SELECT available_models AS models FROM agents WHERE id=?')
@@ -349,9 +350,12 @@ export class McpDelegation {
     const selectable = fixed ? candidates.filter(model => model.id === agent.modelRef) : candidates;
     const models = [...new Map(selectable.map(model => [model.id, model])).values()].map(model => {
       const observed = evidence.find(row => row.modelId === model.id || row.configuredAlias === model.id);
+      const display = formatRemoteModelDisplay(model.id, model.label);
       return {
-        id: model.id, label: model.label, price: observed?.price ?? null,
-        free: agent.adapterType === 'workbuddy' && model.id === 'hy4flash-free',
+        id: model.id, label: display.label,
+        ...(display.group ? { group: display.group } : {}),
+        price: observed?.price ?? null,
+        free: (agent.adapterType === 'workbuddy' || agent.adapterType === 'external') && model.id === 'hy4flash-free',
       };
     });
     return { agentId: agent.id, agentName: agent.name, models,

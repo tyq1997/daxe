@@ -8,7 +8,7 @@ interface MemoryStatus {
   configured: boolean;
   workspace: string;
   injectContext: boolean;
-  engine?: 'honcho' | 'sqlite-fts5';
+  engine?: 'sqlite-fts5';
   message?: string;
 }
 
@@ -69,7 +69,7 @@ export function AgentMemory({ api, teams, currentTeamId }: {
   return (
     <details className="agent-form workbench-memory" aria-label="团队共享记忆">
       <summary><WorkbenchIcon name="memory" /><strong>共享记忆</strong>
-        <span>{status?.engine === 'sqlite-fts5' ? '内置 SQLite' : 'Honcho'}</span>
+        <span>Daxe Memory · SQLite</span>
         <WorkbenchIcon name="chevron" /></summary>
       {!teams.length && <p className="muted">创建或加入团队后，即可设置共享记忆。</p>}
       <label className="agent-field">
@@ -81,8 +81,8 @@ export function AgentMemory({ api, teams, currentTeamId }: {
       </label>
       {status && <p className="muted">
         {status.configured
-          ? status.message ?? (status.engine === 'sqlite-fts5' ? '内置轻量记忆引擎 · 在线' : '已配置')
-          : '请在 Daxe 服务端配置 Honcho'} · 工作区 <code>{status.workspace}</code>
+          ? status.message ?? '内置轻量记忆引擎 · 在线'
+          : '共享记忆暂不可用，请检查团队绑定和授权'} · 工作区 <code>{status.workspace}</code>
       </p>}
       {status?.configured && <>
         <form onSubmit={(event) => { event.preventDefault(); if (query.trim()) void submit('search'); }}>

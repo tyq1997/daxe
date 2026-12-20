@@ -12,7 +12,8 @@ import { closeDatabase, openDatabase, type DbHandle } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { AuthService } from '../auth/service.ts';
 import { TeamsService } from '../teams/service.ts';
-import { HonchoMemory, personalMemoryWorkspace } from '../agent-memory/honcho.ts';
+import { personalMemoryWorkspace } from '../agent-memory/backend.ts';
+import { MemoryEngine } from '../agent-memory/memory-engine.ts';
 import { LOCAL_MCP_PATH } from './routes.ts';
 
 const authSecret = 'business-tools-test-secret-0123456789';
@@ -99,8 +100,8 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}): Promise<Fix
 }
 
 test('非本机用户首次添加智能体时自动写入独立的个人派单记忆', async t => {
-  const memory = t.mock.method(HonchoMemory.prototype, 'rememberRecords', async () => {});
-  const f = await fixture(t, { DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:9' });
+  const memory = t.mock.method(MemoryEngine.prototype, 'rememberRecords', async () => {});
+  const f = await fixture(t, {});
   const owner = await f.createUser('remote-memory-owner@example.com', 'Remote Owner');
   const team = f.teams.createTeam(owner.id, { name: 'Remote Memory', key: 'REM' });
   const result = await f.app.inject({

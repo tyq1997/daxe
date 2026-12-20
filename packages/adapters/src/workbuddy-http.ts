@@ -1102,8 +1102,8 @@ export class WorkBuddyHttpAdapter {
       throw new WorkBuddyGatewayError('IDENTITY_MISMATCH', '追加输入需要原 Job 和完整会话 ID');
     }
     if (!input.prompt.trim()) throw new WorkBuddyGatewayError('BAD_REQUEST', '追加输入不能为空');
-    const deadline = AbortSignal.timeout(input.timeoutMs ?? 10 * 60_000);
-    const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+    const deadline = input.timeoutMs && input.timeoutMs > 0 ? AbortSignal.timeout(input.timeoutMs) : undefined;
+    const signal = input.signal && deadline ? AbortSignal.any([input.signal, deadline]) : (input.signal ?? deadline ?? new AbortController().signal);
     const baseUrl = await this.baseUrl();
     const route = `/api/v1/jobs/${encodeURIComponent(sessionId)}`;
     const key = `${baseUrl}${joinPath(this.config.basePath, route)}`;

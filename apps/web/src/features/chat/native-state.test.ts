@@ -113,3 +113,31 @@ test('NativeStateRegistry：同智能体双草稿窗格槽位隔离与 session �
   assert.equal(registry.bucket(scope).runningTurns.get(slot2)?.answer.content, '来自草稿窗格2');
   assert.equal(formatThinkingElapsed(65_000), '1分05秒');
 });
+
+test('NativeStateRegistry：applyTrace 支持流式思考追加与工具状态原地更新，finishTurn 自动收尾', () => {
+  const registry = new NativeStateRegistry();
+  const scope = JSON.stringify([0, null, 'agent-trace']);
+  registry.startTurn(scope, 'sess-1', {
+    controller: new AbortController(),
+    startedAt: 1000,
+    user: { id: 'u1', role: 'user', content: '查状态', status: 'done', createdAt: '2026-12-21T00:00:00Z' },
+    answer: { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: '2026-12-21T00:00:00Z' },
+  });
+
+  registry.applyTrace(scope, 'sess-1', { id: 't0', kind: 'thinking', label: '思考', detail: '先查 ', status: 'running' }, true);
+  registry.applyTrace(scope, 'sess-1', { id: 't0', kind: 'thinking', label: '思考', detail: '数据库', status: 'running' }, true);
+  registry.applyTrace(scope, 'sess-1', { id: 'cmd-1', kind: 'tool', label: '运行命令 · check', toolName: 'run_command', status: 'running' });
+
+  const running = registry.bucket(scope).runningTurns.get('sess-1')?.answer;
+  assert.equal(running?.trace?.length, 2);
+  assert.equal(running?.trace?.[0]?.detail, '先查 数据库');
+  assert.equal(running?.trace?.[0]?.status, 'done');
+  assert.equal(running?.trace?.[1]?.status, 'running');
+
+  registry.applyTrace(scope, 'sess-1', { id: 'cmd-1', kind: 'tool', label: '运行命令 · check', toolName: 'run_command', status: 'done' });
+  assert.equal(running?.trace?.[1]?.status, 'done');
+
+  registry.applyTrace(scope, 'sess-1', { id: 'cmd-2', kind: 'tool', label: '读取文件', toolName: 'read_file', status: 'running' });
+  registry.finishTurn(scope, 'sess-1', 'done');
+  assert.equal(running?.trace?.[2]?.status, 'done');
+});

@@ -37,12 +37,12 @@ test('同 key 在排队或执行期间重复入队会去重，复用同一个 Pr
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const first = queue.enqueue('honcho:sync', async () => {
+  const first = queue.enqueue('memory:sync', async () => {
     runs += 1;
     await gate;
     return 'first';
   });
-  const duplicate = queue.enqueue('honcho:sync', () => {
+  const duplicate = queue.enqueue('memory:sync', () => {
     runs += 1;
     return 'duplicate';
   });
@@ -55,7 +55,7 @@ test('同 key 在排队或执行期间重复入队会去重，复用同一个 Pr
   assert.equal(runs, 1);
 
   // 任务结束后同一个 key 可以重新入队。
-  const again = queue.enqueue('honcho:sync', () => {
+  const again = queue.enqueue('memory:sync', () => {
     runs += 1;
     return 'again';
   });

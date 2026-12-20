@@ -38,6 +38,8 @@ export const Settings = z.object({
     model: Id.optional(),
     models: z.array(Id).max(100).transform(ids => [...new Set(ids)]).optional(),
     effort: Id.optional(),
+    /** 参与本次轮巡的账号 Profile 白名单；缺省/null 表示默认全选全部启用账号并在额度耗尽时自动切换。 */
+    accountProfileIds: z.array(Id).max(200).transform(ids => [...new Set(ids)]).nullable().optional(),
   }).strict().default({}),
   reviewer: z.union([z.literal('dispatch'), Runner, z.null()]).default(null),
   escalation: Runner.nullable().default(null),

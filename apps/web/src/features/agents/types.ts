@@ -138,7 +138,7 @@ export const AGENT_HEALTH_LABELS: Record<AgentHealth, string> = {
 export type AgentCapabilityState = 'ready' | 'configured' | 'partial' | 'unavailable' | 'unknown';
 
 export interface AgentCapabilityItem {
-  key: 'mcp' | 'honcho' | 'dispatcher' | 'executor';
+  key: 'mcp' | 'memory' | 'dispatcher' | 'executor';
   state: AgentCapabilityState;
   ready: boolean;
   /** 真实原因/证据；非 ready 时必定有可读说明，不编造数据。 */
@@ -188,7 +188,7 @@ export interface CodexProfileResponse {
   mcp: { options: CodexMcpOptionView[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -238,7 +238,7 @@ export interface DshProfileResponse {
   mcp: { options: DshProfileMcpOption[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -287,7 +287,7 @@ export interface SuperAgentProfileResponse {
   mcp: { options: SuperAgentMcpOptionView[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -314,7 +314,7 @@ export interface AgentMemoryConnection {
   state: 'connected' | 'disconnected';
   consent: 'granted' | 'withdrawn';
   writePolicy: 'read_write' | 'read_only';
-  /** 写入 Honcho 时使用的独立来源身份（同团队内每个 Agent 不同）。 */
+  /** 写入 Daxe Memory 时使用的独立来源身份（同团队内每个 Agent 不同）。 */
   sourceIdentity: string;
   workspace: string;
   configured: boolean;
@@ -329,7 +329,7 @@ export interface AgentMemoryConnection {
 export type DoubaoCapabilityStatus = 'verified' | 'configured' | 'blocked' | 'unsupported';
 
 export interface DoubaoCapabilityView {
-  key: 'mcp-tools' | 'honcho' | 'dispatcher' | 'issue-crud' | 'cross-platform-dispatch' | 'result-writeback';
+  key: 'mcp-tools' | 'memory' | 'dispatcher' | 'issue-crud' | 'cross-platform-dispatch' | 'result-writeback';
   label: string;
   status: DoubaoCapabilityStatus;
   detail: string;
@@ -387,7 +387,7 @@ export interface DoubaoProfileResponse {
   access: { recommended: 'desktop-connector' | 'ark-agent' | null; options: DoubaoOptionView[] };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };

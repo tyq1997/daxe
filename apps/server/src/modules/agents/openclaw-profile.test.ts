@@ -49,7 +49,7 @@ function capabilities(): AgentCapabilitiesView {
     restriction: null,
     items: [
       { key: 'mcp', state: 'configured', ready: false, detail: '密钥已生成，无实连心跳' },
-      { key: 'honcho', state: 'configured', ready: false, detail: '凭据已配置，未实连' },
+      { key: 'memory', state: 'configured', ready: false, detail: '凭据已配置，未实连' },
       { key: 'dispatcher', state: 'configured', ready: false, detail: '自动处理模式已配置' },
       { key: 'executor', state: 'unavailable', ready: false, detail: '无本机适配器' },
     ],
@@ -89,7 +89,7 @@ test('TAN-11037：能力状态跟随真实 capabilities，不把配置写成已�
     mcpProbeVerified: true,
   });
   const byKey = Object.fromEntries(profile.capabilities.map((item) => [item.key, item]));
-  assert.equal(byKey['honcho']?.state, 'configured');
+  assert.equal(byKey['memory']?.state, 'configured');
   assert.equal(byKey['cycleSync']?.state, 'partial');
   assert.match(byKey['cycleSync']?.detail ?? '', /尚无绑定/);
   assert.equal(byKey['mcpTools']?.state, 'configured');

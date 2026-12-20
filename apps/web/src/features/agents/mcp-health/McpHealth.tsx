@@ -185,7 +185,7 @@ export function McpConnectionDetail({
           </span>
           <span>
             <Glyph name="link" size={14} />
-            Honcho · {agent.memory}
+            Daxe Memory · {agent.memory}
           </span>
           <span className="mh-meta-source">
             <Glyph name="clock" size={14} />

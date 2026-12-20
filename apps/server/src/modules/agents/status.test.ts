@@ -12,7 +12,7 @@ import { McpAuthService } from '../mcp-auth/service.ts';
 import { AgentService } from './service.ts';
 import { AgentCapabilityChecks } from './capability-checks.ts';
 import { AgentMemoryConnections } from '../agent-memory/connections.ts';
-import { HonchoMemory } from '../agent-memory/honcho.ts';
+import { MemoryEngine } from '../agent-memory/memory-engine.ts';
 import { PatrolExecution } from '../automation-patrol/execution.ts';
 import {
   AgentStatusService,
@@ -57,7 +57,11 @@ test('自动检测复用原生模型目录和记忆连接，支持延迟启动�
   handle.db.insert(agents).values({ id: 'agent-2', name: 'Second', adapterType: 'codex',
     status: 'offline', scope: 'local', health: 'connected', cwd: dirname(path) }).run();
   const env: NodeJS.ProcessEnv = {};
-  const memory = new HonchoMemory(env);
+  const memory = new MemoryEngine({ db: () => handle, env });
+  t.after(() => memory.close());
+  let available = false;
+  const statusOf = memory.status.bind(memory);
+  memory.status = teamId => ({ ...statusOf(teamId), configured: available });
   const connections = new AgentMemoryConnections(() => handle, () => memory);
   const execution = new PatrolExecution(handle, env);
   let queries = 0;
@@ -83,7 +87,7 @@ test('自动检测复用原生模型目录和记忆连接，支持延迟启动�
   assert.deepEqual(status.get('agent-1').models, ['live-model']);
   assert.equal(status.list().find(a => a.agentId === 'agent-1')?.defaultModel, 'live-model');
   assert.deepEqual(registry.get('agent-1').models, []);
-  env['DAEX_HONCHO_BASE_URL'] = 'http://127.0.0.1:38742';
+  available = true;
   await capabilities.refresh(local);
   await capabilities.refresh(local);
   assert.equal(queries, 1);
@@ -828,7 +832,11 @@ test('Grok 模型同步：ACP 实时目录优先于创建时的默认候选', as
     availableModels: JSON.stringify(['grok-4.7', 'grok-4.6']),
   }).run();
   const env: NodeJS.ProcessEnv = {};
-  const memory = new HonchoMemory(env);
+  const memory = new MemoryEngine({ db: () => handle, env });
+  t.after(() => memory.close());
+  let available = false;
+  const statusOf = memory.status.bind(memory);
+  memory.status = teamId => ({ ...statusOf(teamId), configured: available });
   const connections = new AgentMemoryConnections(() => handle, () => memory);
   const execution = new PatrolExecution(handle, env);
   let enumerations = 0;

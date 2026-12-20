@@ -19,6 +19,7 @@ export interface DetectedCandidate {
   name: string;
   installed: boolean;
   authenticated: boolean;
+  alreadyConnected?: boolean;
   status: InstalledAgent['status'];
   version: string | null;
   command: string | null;
@@ -52,12 +53,31 @@ const WIZARD_STEPS = [
   { num: 5, label: '5. 开始使用' },
 ] as const;
 
+interface ExistingAgentSummary {
+  id: string;
+  platformId?: string | null;
+  adapterType?: string | null;
+  scope?: string | null;
+  deviceId?: string | null;
+}
+
+function canonicalLocalKey(value?: string | null): string | null {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'deepseek-harness' || normalized === 'dsh') return 'dsh';
+  if (normalized === 'anti-gravity' || normalized === 'antigravity') return 'antigravity';
+  if (['codex', 'claude', 'gemini', 'workbuddy', 'trae', 'grok'].includes(normalized)) return normalized;
+  return null;
+}
+
 function defaultRoleFor(key: string): string {
   if (key === 'dsh') return '代码实现 · 副驾协作';
   if (key === 'codex') return '代码实现 · 自动化执行';
   if (key === 'claude') return '架构规划 · 代码审查';
   if (key === 'antigravity' || key === 'anti-gravity') return '全栈协同 · 复杂规划';
   if (key === 'workbuddy') return '桌面助理 · 对话执行';
+  if (key === 'trae') return '代码实现 · ACP 协作';
+  if (key === 'grok') return '代码分析 · 对话执行';
   return '通用执行 · 对话协作';
 }
 
@@ -166,14 +186,44 @@ export function AgentOnboardingWizard({
     setScanError('');
     setScanDone(0);
     try {
-      const { items: presets } = await client.get<{ items: PresetItem[] }>('/api/agents/presets', { signal: controller.signal });
+      const [{ items: presets }, existingRes] = await Promise.all([
+        client.get<{ items: PresetItem[] }>('/api/agents/presets', { signal: controller.signal }),
+        client
+          .get<{ items: ExistingAgentSummary[] }>('/api/agents', {
+            signal: controller.signal,
+            headers: agentTeamHeaders(teamId),
+          })
+          .catch(() => ({ items: [] as ExistingAgentSummary[] })),
+      ]);
       if (gen !== scanGen.current) return;
-      const localPresets = presets.filter((p) => (p.localCli && p.command) || p.key === 'workbuddy');
+      const connectedLocalKeys = new Set<string>();
+      for (const existing of existingRes.items ?? []) {
+        if (existing.scope === 'remote' || existing.deviceId || existing.adapterType === 'external') continue;
+        const fromPlatform = canonicalLocalKey(existing.platformId);
+        if (fromPlatform) connectedLocalKeys.add(fromPlatform);
+        const fromAdapter = canonicalLocalKey(existing.adapterType);
+        if (fromAdapter) connectedLocalKeys.add(fromAdapter);
+      }
+      const localPresets: PresetItem[] = presets.filter((p) => (p.localCli && p.command) || p.key === 'workbuddy');
+      for (const extraId of ['trae', 'grok'] as const) {
+        if (localPresets.some((p) => p.key === extraId)) continue;
+        const platform = findAgentPlatform(extraId);
+        if (platform?.localCli && platform.command) {
+          localPresets.push({
+            key: extraId,
+            name: platform.label,
+            localCli: true,
+            command: platform.command,
+          });
+        }
+      }
       setScanTotal(localPresets.length);
 
       const detected: DetectedCandidate[] = [];
       await Promise.allSettled(
         localPresets.map(async (preset) => {
+          const canonical = canonicalLocalKey(preset.key);
+          const alreadyConnected = Boolean(canonical && connectedLocalKeys.has(canonical));
           try {
             const res = await client.post<{ items: InstalledAgent[] }>(
               '/api/agents/detect-installed',
@@ -190,6 +240,7 @@ export function AgentOnboardingWizard({
                 name: item.name || preset.name,
                 installed,
                 authenticated,
+                alreadyConnected,
                 status: item.status,
                 version: item.version ?? null,
                 command: item.command ?? preset.command,
@@ -204,6 +255,7 @@ export function AgentOnboardingWizard({
               name: preset.name,
               installed: false,
               authenticated: false,
+              alreadyConnected,
               status: 'missing',
               version: null,
               command: preset.command,
@@ -219,10 +271,16 @@ export function AgentOnboardingWizard({
       );
 
       if (gen !== scanGen.current) return;
-      detected.sort((a, b) => Number(b.installed) - Number(a.installed) || Number(b.authenticated) - Number(a.authenticated));
+      detected.sort(
+        (a, b) =>
+          Number(b.installed && !b.alreadyConnected) - Number(a.installed && !a.alreadyConnected) ||
+          Number(b.authenticated && !b.alreadyConnected) - Number(a.authenticated && !a.alreadyConnected) ||
+          Number(b.installed) - Number(a.installed) ||
+          Number(b.authenticated) - Number(a.authenticated),
+      );
       setCandidates(detected);
       setSelectedKeys(
-        detected.filter((c) => c.installed && c.authenticated).map((c) => c.presetKey),
+        detected.filter((c) => c.installed && c.authenticated && !c.alreadyConnected).map((c) => c.presetKey),
       );
     } catch (err) {
       if (gen === scanGen.current) {
@@ -233,7 +291,7 @@ export function AgentOnboardingWizard({
         setScanBusy(false);
       }
     }
-  }, [client]);
+  }, [client, teamId]);
 
   useEffect(() => {
     void runScan();
@@ -308,14 +366,19 @@ export function AgentOnboardingWizard({
       let agentId = pipelines[candidate.presetKey]?.agentId ?? null;
       try {
         if (!agentId) {
-          const platform = findAgentPlatform(candidate.id);
+          const platform = findAgentPlatform(candidate.id) ?? findAgentPlatform(candidate.presetKey);
+          const resolvedPresetKey =
+            candidate.presetKey === 'trae' || candidate.presetKey === 'grok'
+              ? (platform?.adapterType ?? 'acp')
+              : candidate.presetKey;
           const created = await client.post<{ id: string }>(
             '/api/agents',
             {
               name: candidate.name,
-              presetKey: candidate.presetKey,
+              presetKey: resolvedPresetKey,
               ...(platform ? { platformId: platform.id } : {}),
               ...(candidate.command ? { command: candidate.command } : {}),
+              ...(platform?.args?.length && resolvedPresetKey === 'acp' ? { args: platform.args } : {}),
               ...(teamId ? { teamId } : {}),
             },
             { headers: agentTeamHeaders(teamId) },
@@ -466,7 +529,12 @@ export function AgentOnboardingWizard({
                 <p className="muted">
                   {scanBusy
                     ? `正在扫描 (${scanDone}/${scanTotal || '…'})…`
-                    : `已发现 ${candidates.filter((c) => c.installed).length} 个本机智能体，未检测到 ${candidates.filter((c) => !c.installed).length} 个。`}
+                    : (() => {
+                        const installedCount = candidates.filter((c) => c.installed).length;
+                        const connectedCount = candidates.filter((c) => c.alreadyConnected).length;
+                        const missingCount = candidates.filter((c) => !c.installed).length;
+                        return `已发现 ${installedCount} 个本机智能体${connectedCount > 0 ? `（其中 ${connectedCount} 个已接入）` : ''}，未检测到 ${missingCount} 个。`;
+                      })()}
                 </p>
               </div>
               <button
@@ -488,13 +556,20 @@ export function AgentOnboardingWizard({
 
             <div className="onb-detect-list">
               {candidates.map((item) => {
-                const badge = !item.installed
-                  ? { text: '未检测到', tone: 'muted' }
-                  : item.authenticated
-                    ? { text: '已安装 · 已登录', tone: 'ok' }
-                    : { text: '已安装 · 未登录', tone: 'warn' };
+                const badge = item.alreadyConnected
+                  ? { text: '已接入', tone: 'muted' }
+                  : !item.installed
+                    ? { text: '未检测到', tone: 'muted' }
+                    : item.authenticated
+                      ? { text: '已安装 · 已登录', tone: 'ok' }
+                      : { text: '已安装 · 未登录', tone: 'warn' };
                 return (
-                  <div key={item.presetKey} className="onb-detect-card" data-testid={`onb-detect-${item.presetKey}`}>
+                  <div
+                    key={item.presetKey}
+                    className={`onb-detect-card${item.alreadyConnected ? ' is-connected' : ''}`}
+                    data-testid={`onb-detect-${item.presetKey}`}
+                    style={item.alreadyConnected ? { opacity: 0.62 } : undefined}
+                  >
                     <div className="onb-detect-title">
                       <strong>{item.name}</strong>
                       <span className={`onb-pill tone-${badge.tone}`}>{badge.text}</span>
@@ -517,6 +592,8 @@ export function AgentOnboardingWizard({
                   <option value="claude">Claude Code</option>
                   <option value="antigravity">反重力 AntiGravity</option>
                   <option value="workbuddy">WorkBuddy</option>
+                  <option value="trae">Trae</option>
+                  <option value="grok">Grok</option>
                 </select>
                 <input
                   type="text"
@@ -543,24 +620,30 @@ export function AgentOnboardingWizard({
             </div>
             <div className="onb-select-grid">
               {candidates.map((item) => {
-                const checked = selectedKeys.includes(item.presetKey);
-                const guide = !item.installed ? buildAgentInstallGuide(item.id) : null;
+                const disabled = !item.installed || Boolean(item.alreadyConnected);
+                const checked = !item.alreadyConnected && selectedKeys.includes(item.presetKey);
+                const guide = !item.installed && !item.alreadyConnected ? buildAgentInstallGuide(item.id) : null;
                 return (
                   <label
                     key={item.presetKey}
-                    className={`onb-select-card ${!item.installed ? 'is-uninstalled' : ''}`}
+                    className={`onb-select-card ${disabled ? 'is-uninstalled' : ''}`}
                     data-testid={`onb-select-${item.presetKey}`}
+                    style={item.alreadyConnected ? { opacity: 0.58, cursor: 'not-allowed' } : undefined}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={!item.installed}
-                      onChange={() => toggleSelect(item.presetKey)}
+                      disabled={disabled}
+                      onChange={() => {
+                        if (!disabled) toggleSelect(item.presetKey);
+                      }}
                     />
                     <div className="onb-select-meta">
                       <div className="onb-detect-title">
                         <strong>{item.name}</strong>
-                        {!item.installed ? (
+                        {item.alreadyConnected ? (
+                          <span className="onb-pill tone-muted">已接入</span>
+                        ) : !item.installed ? (
                           <span className="onb-pill tone-muted">未安装</span>
                         ) : !item.authenticated ? (
                           <span className="onb-pill tone-warn">下一步引导登录</span>

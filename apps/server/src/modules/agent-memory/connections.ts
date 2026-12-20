@@ -1,16 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { DbHandle } from '../../db/client.ts';
 import { AppError, appError } from '../../http/errors.ts';
-import type { MemoryBackend } from './backend.ts';
-import { personalMemoryWorkspace, type MemoryScopeKey } from './honcho.ts';
+import { personalMemoryWorkspace, type MemoryScopeKey, type MemoryBackend } from './backend.ts';
 
 /**
- * TAN-11026/11076：每个 Agent 与「统一 Honcho 服务 + 团队工作区映射」之间的绑定。
+ * TAN-11026/11076：每个 Agent 与「统一 Daxe Memory 服务 + 团队工作区映射」之间的绑定。
  *
  * - 团队与个人工作区分别按当前团队和所有者授权，跨工作区不可复用；
  * - TAN-11076 的分区由用户 + 项目决定，团队仍决定 workspace，connection 只作来源与回执；
  * - 同意撤回、只读策略或停用都会立即拒绝记忆访问，删除会回收该作用域的长期记忆；
- * - 本表不保存任何 Honcho 凭据，也不写入 C01 的原会话/连接标识。
+ * - 本表不保存任何 Daxe Memory 凭据，也不写入 C01 的原会话/连接标识。
  */
 
 export type MemoryConnectionState = 'connected' | 'disconnected';
@@ -82,9 +81,9 @@ export interface MemoryConnectionView {
   teamId: string;
   platformId: string | null;
   state: MemoryConnectionState;
-  /** 独立的 Honcho peer 来源身份；同一团队内每个 Agent 都不同。 */
+  /** 独立的 Daxe Memory peer 来源身份；同一团队内每个 Agent 都不同。 */
   sourceIdentity: string;
-  /** 复用 HonchoMemory 的统一工作区映射。 */
+  /** 复用 MemoryEngine 的统一工作区映射。 */
   workspace: string;
   configured: boolean;
   scope: MemoryScope;
@@ -167,7 +166,7 @@ export class AgentMemoryConnections {
 
   /**
    * 记忆读写前的统一门禁：绑定存在、团队未漂移、连接未停用、同意有效、写入策略允许。
-   * 返回独立来源身份、作用域与保留策略，供 Honcho 写入和反馈使用。
+   * 返回独立来源身份、作用域与保留策略，供 Daxe Memory 写入和反馈使用。
    */
   assertAllowed(agent: { id: string; teamId: string }, options: { write?: boolean } = {}): MemoryAccess {
     const row = this.row(agent.id);
@@ -328,7 +327,7 @@ export class AgentMemoryConnections {
   }
 
   /**
-   * 删除该作用域的长期记忆并落回执。仅操作 Honcho 记忆 session，
+   * 删除该作用域的长期记忆并落回执。仅操作 共享记忆 session，
    * 不删除或修改 agent_connections / upstream_session_id / runs。
    */
   async deleteScope(
@@ -492,7 +491,7 @@ function safeJson(value: string): Record<string, unknown> {
   }
 }
 
-/** 把 Honcho 请求错误归一为可区分的检测结论。 */
+/** 把 Daxe Memory 请求错误归一为可区分的检测结论。 */
 export function checkStatusOf(error: unknown): MemoryCheckStatus {
   if (error instanceof AppError) {
     const kind = (error.details as { kind?: unknown } | undefined)?.kind;

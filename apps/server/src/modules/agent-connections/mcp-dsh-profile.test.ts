@@ -15,7 +15,7 @@ function fixture(t: TestContext): string {
     JSON.stringify({
       name: 'dsh-profile-desktop',
       dependencies: {
-        '@honcho-ai/dsh-honcho': '0.1.4',
+        '@memory-ai/dsh-memory': '0.1.4',
         '@local/workbuddy-dispatch': 'link:D:/plugins/workbuddy-dispatch',
       },
       dsh: {
@@ -74,7 +74,7 @@ test('TAN-11172：只读识别 DSH profile 的 bundle、外部插件、版本与
     '@deepseek-ai/dsh-web-app',
     '@local/workbuddy-dispatch',
   ]);
-  assert.equal(evidence.versions['@honcho-ai/dsh-honcho'], null, '未安装的依赖不能编版本');
+  assert.equal(evidence.versions['@memory-ai/dsh-memory'], null, '未安装的依赖不能编版本');
   assert.ok(
     evidence.externalPlugins.some((item) => item.id === 'feishu-bridge' && item.source === 'file'),
   );

@@ -22,8 +22,6 @@ files:
   - '!dist/builder-*.yml'
   - '!dist/.icon-ico{,/**}'
 extraResources:
-  - from: build/honcho-local
-    to: honcho-local
   - from: stage/server
     to: server
   - from: stage/server/node_modules

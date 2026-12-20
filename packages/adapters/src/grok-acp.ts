@@ -5,11 +5,13 @@ import { CodexAppServerChannel } from './codex-app-server.ts';
 import {
   allowAcpToolOnce,
   approveNativeAcpMemory,
+  extractAcpContentText,
   nativeAcpMemoryServers,
   nativeAcpPrompt,
   withNativeAcp,
 } from './native-acp.ts';
 import type { NativeChatSettings, NativeChatTurn } from './codex-chat.ts';
+import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
 interface GrokAuthMethod {
   id?: string;
@@ -239,8 +241,9 @@ export async function grokAcpTurn(
   options: GrokAcpTurnOptions,
   turn: NativeChatTurn,
 ): Promise<{ id: string; settings: NativeChatSettings }> {
-  const idleMs = turn.timeoutMs ?? TURN_IDLE_MS;
+  const idleMs = turn.timeoutMs;
   const activity = acpActivity(idleMs);
+  const traceEmitter = createAcpTraceEmitter(turn.onTrace);
   let watchdog: ReturnType<typeof setInterval> | undefined;
   let target = options.sessionId;
   let prompting = false;
@@ -271,20 +274,14 @@ export async function grokAcpTurn(
           channel.close(new Error('Grok 返回了其他会话的消息'));
           return;
         }
-        const update = params?.['update'] as {
-          sessionUpdate?: string;
-          toolCallId?: string;
-          title?: string;
-          kind?: string;
-          status?: string;
-          content?: { type?: string; text?: string };
-        } | undefined;
+        const update = params?.['update'] as AcpSessionUpdatePayload | undefined;
         const progress = activity.observe(update);
-        if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' &&
-            typeof update.content.text === 'string') {
+        traceEmitter.observe(update);
+        const chunkText = extractAcpContentText(update?.content);
+        if (update?.sessionUpdate === 'agent_message_chunk' && chunkText) {
           turn.onProgress?.({ kind: 'text' });
-          turn.onDelta(update.content.text);
-        } else if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text' &&
+          turn.onDelta(chunkText);
+        } else if (update?.sessionUpdate === 'agent_thought_chunk' && !Array.isArray(update.content) && update.content?.type === 'text' &&
             typeof update.content.text === 'string') {
           turn.onProgress?.({ kind: 'status', detail: `thinking:${update.content.text}` });
         } else if ((update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') &&
@@ -318,16 +315,19 @@ export async function grokAcpTurn(
       turn.signal.throwIfAborted();
       prompting = true;
       turn.onAccepted?.();
-      const minutes = Math.max(1, Math.round(idleMs / 60_000));
-      watchdog = setInterval(() => {
-        if (activity.stale()) channel.close(new Error(`Grok 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
-      }, 15_000);
-      watchdog.unref?.();
+      if (idleMs && idleMs > 0) {
+        const minutes = Math.max(1, Math.round(idleMs / 60_000));
+        watchdog = setInterval(() => {
+          if (activity.stale()) channel.close(new Error(`Grok 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
+        }, 15_000);
+        watchdog.unref?.();
+      }
       try {
         const reply = (await channel.request('session/prompt', {
           sessionId: target,
           prompt: nativeAcpPrompt(turn.prompt, turn.images),
-        }, idleMs)).result as { sessionId?: string; stopReason?: string } | undefined;
+        }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string } | undefined;
+        traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== target) throw new Error('Grok 返回了其他会话的结果');
         if (permissionRequested) throw new Error('Grok 需要在原客户端确认此授权，请确认后重试。');
         if (reply?.stopReason !== 'end_turn') {

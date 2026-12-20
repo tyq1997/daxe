@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,56 +7,10 @@ import { buildApp } from '../../app.ts';
 import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 
-type HonchoMode = { kind: 'ok' | 'unauthorized' | 'hang' };
+import { SqliteMemoryBackend } from './sqlite-memory.ts';
+import { AppError } from '../../http/errors.ts';
 
-/** 假 Honcho：只支持 SDK 实际用到的 search / messages，可切换 401 与挂起。 */
-function createHoncho() {
-  const mode: HonchoMode = { kind: 'ok' };
-  const requests: string[] = [];
-  const peers: string[] = [];
-  const stored = new Map<string, unknown[]>();
-  const server = createServer(async (request, response) => {
-    requests.push(request.url ?? '');
-    if (mode.kind === 'hang') return; // 故意不响应，触发客户端超时
-    if (mode.kind === 'unauthorized') {
-      response.writeHead(401, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: 'invalid api key' } }));
-      return;
-    }
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-    const parts = request.url?.split(/[/?]/) ?? [];
-    const resource = parts.at(-1);
-    let output: unknown = { id: body.id };
-    if (resource === 'messages') {
-      const messages = (body.messages ?? []) as Array<{ content: string; peer_id: string }>;
-      // 自动注入的接入指南也会写入 Honcho，只比较两条由测试智能体发出的交接消息。
-      for (const item of messages) {
-        if (item.content === '同团队共享记忆' || item.content === '另一平台的交接摘要') peers.push(item.peer_id);
-      }
-      output = messages.map(({ content, peer_id }) => ({
-        id: 'memory-1',
-        session_id: parts[5],
-        workspace_id: parts[3],
-        content,
-        peer_id,
-        created_at: new Date().toISOString(),
-        token_count: 5,
-        metadata: {},
-      }));
-      const previous = stored.get(parts[3]!) ?? [];
-      stored.set(parts[3]!, [...previous, ...(output as unknown[])]);
-    } else if (resource === 'search') {
-      output = stored.get(parts[3]!) ?? [];
-    }
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify(output));
-  });
-  return { server, mode, requests, peers, stored };
-}
-
-async function setup(timeoutMs = '300') {
+async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'daex-t11026-'));
   const path = join(dir, 'test.db');
   const handle = openDatabase(path);
@@ -73,10 +26,6 @@ async function setup(timeoutMs = '300') {
       )
       .run(id);
   }
-  const honcho = createHoncho();
-  await new Promise<void>((resolve) => honcho.server.listen(0, '127.0.0.1', resolve));
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
   const app = buildApp({
     dbHandle: handle,
     env: {
@@ -85,26 +34,20 @@ async function setup(timeoutMs = '300') {
       LOG_LEVEL: 'silent',
       ELECTRON_RUN_AS_NODE: '1',
       DAEX_DB_PATH: path,
-      DAEX_HONCHO_BASE_URL: `http://127.0.0.1:${address.port}`,
-      DAEX_HONCHO_API_KEY: 'honcho-master-secret-test',
-      DAEX_HONCHO_TIMEOUT_MS: timeoutMs,
     },
   });
   const cleanup = async () => {
     await app.close();
-    honcho.server.closeAllConnections();
-    await new Promise<void>((resolve, reject) =>
-      honcho.server.close((error) => (error ? reject(error) : resolve())),
-    );
     closeDatabase(handle);
     rmSync(dir, { recursive: true, force: true });
   };
   const dashboard = { 'x-daex-token': 'test-dashboard-token' } as Record<string, string>;
-  return { app, handle, honcho, dashboard, cleanup };
+  const writes = () => handle.sqlite.prepare("SELECT author FROM memory_entries WHERE author <> 'daxe-official'").all();
+  return { app, handle, writes, dashboard, cleanup };
 }
 
 test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台共享、跨团队隔离、断连停止访问', async (t) => {
-  const { app, handle, honcho, dashboard, cleanup } = await setup();
+  const { app, handle, writes, dashboard, cleanup } = await setup();
   t.after(cleanup);
   const post = (url: string, payload = {}, headers = dashboard as Record<string, string>) =>
     app.inject({ method: 'POST', url, headers, payload });
@@ -121,17 +64,16 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
     assert.equal(created.statusCode, 201, created.body);
   }
 
-  // 添加时自动绑定：同一 Honcho 服务/工作区，但每个 Agent 的来源身份不同。
+  // 添加时自动绑定：同一 Daxe Memory 服务/工作区，但每个 Agent 的来源身份不同。
   const mA = await get('/api/agents/a/memory');
   const mB = await get('/api/agents/b/memory');
   assert.equal(mA.statusCode, 200, mA.body);
   assert.equal(mB.statusCode, 200, mB.body);
   assert.equal(mA.json().state, 'connected');
   assert.equal(mA.json().workspace, mB.json().workspace, '同团队复用同一工作区映射');
-  assert.match(mA.json().workspace, /^daxe-/);
+  assert.match(mA.json().workspace, /^sqlite-memory-/);
   assert.notEqual(mA.json().sourceIdentity, mB.json().sourceIdentity, '每个 Agent 独立来源身份');
-  assert.ok(!mA.body.includes('honcho-master-secret-test'), '主密钥不下发到平台');
-  assert.ok(!mB.body.includes('DAEX_HONCHO_API_KEY'));
+  assert.ok(!mB.body.includes('apiKey'));
 
   // 平台标识 + 显式绑定：来源身份包含平台，重绑不改变停用状态。
   handle.sqlite.prepare("UPDATE agents SET platform_id = 'coze' WHERE id = 'a'").run();
@@ -147,7 +89,6 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
   assert.equal(keyA.statusCode, 200, keyA.body);
   assert.equal(keyB.statusCode, 200, keyB.body);
   assert.equal(keyC.statusCode, 200, keyC.body);
-  assert.ok(!keyA.body.includes('honcho-master-secret-test'));
   const a = { authorization: `Bearer ${keyA.json().token}` };
   const b = { authorization: `Bearer ${keyB.json().token}` };
   const c = { authorization: `Bearer ${keyC.json().token}` };
@@ -184,7 +125,7 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
     b,
   );
   assert.equal(savedByB.statusCode, 200, savedByB.body);
-  assert.equal(new Set(honcho.peers).size, 2, '同团队共享工作区但保留独立来源身份');
+  assert.equal(new Set((writes() as {author:string}[]).map(r => r.author)).size, 2, '同团队共享工作区但保留独立来源身份');
 
   // 跨团队隔离：另一个团队的 Agent 查不到允许的记忆。
   const separate = await post('/api/agent-worker/memory/search', { query: '共享' }, c);
@@ -193,8 +134,8 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
   const mC = await get('/api/agents/c/memory');
   assert.notEqual(mC.json().workspace, mA.json().workspace, '跨团队工作区不同');
 
-  // 停用后停止访问：REST 403、MCP isError，且不再向 Honcho 发请求。
-  const before = honcho.requests.length;
+  // 停用后停止访问：REST 403、MCP isError，且不再向 Daxe Memory 发请求。
+  const before = writes().length;
   const off = await post('/api/agents/a/memory/disconnect');
   assert.equal(off.json().state, 'disconnected');
   const denied = await post('/api/agent-worker/memory/search', { query: '共享' }, a);
@@ -206,7 +147,7 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
   });
   assert.equal(deniedMcp.json().result.isError, true);
   assert.match(deniedMcp.json().result.content[0].text, /停用/);
-  assert.equal(honcho.requests.length, before, '断连后不再访问 Honcho');
+  assert.equal(writes().length, before, '断连后不再访问 Daxe Memory');
   assert.equal(
     (await post('/api/agent-worker/memory/search', { query: '共享' }, b)).statusCode,
     200,
@@ -233,7 +174,7 @@ test('TAN-11026：添加 Agent 时绑定统一团队记忆，同团队两平台�
 });
 
 test('TAN-11026：检测可区分成功、权限与超时，并落库检测结论', async (t) => {
-  const { app, honcho, dashboard, cleanup } = await setup();
+  const { app, dashboard, cleanup } = await setup();
   t.after(cleanup);
   const post = (url: string, payload = {}) =>
     app.inject({ method: 'POST', url, headers: dashboard, payload });
@@ -251,14 +192,14 @@ test('TAN-11026：检测可区分成功、权限与超时，并落库检测结�
   assert.equal(ok.json().ok, true);
   assert.equal(ok.json().connection.lastCheck.status, 'ok');
 
-  honcho.mode.kind = 'unauthorized';
+  const check = t.mock.method(SqliteMemoryBackend.prototype, 'check', async () => { throw new AppError('FORBIDDEN', '拒绝访问', 403, { kind: 'permission' }); });
   const permission = await post('/api/agents/probe/memory/check');
   assert.equal(permission.statusCode, 403, permission.body);
   assert.equal(permission.json().error.code, 'FORBIDDEN');
   assert.equal(permission.json().error.details.kind, 'permission');
   assert.equal((await get('/api/agents/probe/memory')).json().lastCheck.status, 'permission');
 
-  honcho.mode.kind = 'hang';
+  check.mock.mockImplementation(async () => { throw new AppError('INTERNAL', '查询超时', 504, { kind: 'timeout' }); });
   const timeout = await post('/api/agents/probe/memory/check');
   assert.equal(timeout.statusCode, 504, timeout.body);
   assert.equal(timeout.json().error.details.kind, 'timeout');

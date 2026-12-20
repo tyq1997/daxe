@@ -1,6 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
-import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { antigravityReply } from './native-antigravity.ts';
@@ -43,7 +42,7 @@ function workBuddyAccount(root: string, db: DbHandle, agent: string, input: Reca
   } finally { buddy.close(); }
 }
 
-export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home = homedir()) {
+export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home: string) {
   const dir = (key: string, fallback: string) => env[key] && isAbsolute(env[key]) ? env[key] : join(home, fallback);
   const roots = {
     dsh: dir('DSH_HOME', '.dsh'), workbuddy: join(home, '.workbuddy'), codex: dir('CODEX_HOME', '.codex'),
@@ -147,7 +146,7 @@ export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home = 
         // Every finished turn is a delta: use a unique key so same-session turns merge only by concurrency,
         // never by dedupe. The single-flight queue still serializes the actual SQLite writes.
         const scheduled = deps.background
-          ? deps.background(`honcho:bridge:${client}:${input.sessionId}:${++writeSequence}`, write)
+          ? deps.background(`memory:bridge:${client}:${input.sessionId}:${++writeSequence}`, write)
           : write();
         const finished = Promise.resolve(scheduled).then(() => undefined)
           .catch(() => deps.log(client + ' 原生会话回写未完成'));
@@ -234,7 +233,7 @@ export function nativeBridge(deps: Dependencies, env: NodeJS.ProcessEnv, home = 
       server.close();
       server.closeAllConnections();
       for (const client of clients) {
-        const path = join(roots[client], 'daxe-honcho.json');
+        const path = join(roots[client], 'daxe-memory.json');
         try {
           if (existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).token === tokens[client]) unlinkSync(path);
         } catch { deps.log(client + ' 原生记忆临时连接已失效'); }

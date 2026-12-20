@@ -17,7 +17,7 @@ test('parseCozeAdapterConfig：空配置报 botId 必填，其余落到默认值
   assert.equal(config.mode, 'async');
   assert.equal(config.pollIntervalMs, 1_000);
   assert.equal(config.userId, 'daxe');
-  assert.deepEqual(config.enable, { mcp: true, honcho: true, scheduler: false });
+  assert.deepEqual(config.enable, { mcp: true, memory: true, scheduler: false });
   assert.deepEqual(
     issues.map((issue) => issue.field),
     ['adapterConfig.botId'],
@@ -31,7 +31,7 @@ test('parseCozeAdapterConfig：合法配置归一化（去尾斜杠、裁剪、�
     mode: 'stream',
     pollIntervalMs: 1_500,
     userId: 'team-a',
-    enable: { mcp: true, honcho: false, scheduler: true },
+    enable: { mcp: true, memory: false, scheduler: true },
   });
   assert.deepEqual(issues, []);
   assert.equal(config.botId, '738216760624714');
@@ -39,7 +39,7 @@ test('parseCozeAdapterConfig：合法配置归一化（去尾斜杠、裁剪、�
   assert.equal(config.mode, 'stream');
   assert.equal(config.pollIntervalMs, 1_500);
   assert.equal(config.userId, 'team-a');
-  assert.deepEqual(config.enable, { mcp: true, honcho: false, scheduler: true });
+  assert.deepEqual(config.enable, { mcp: true, memory: false, scheduler: true });
   assert.equal(cozeNeedsTeam(config.enable), true);
 });
 
@@ -65,8 +65,8 @@ test('parseCozeAdapterConfig：非法地址/执行方式/轮询间隔逐项报�
 });
 
 test('cozeNeedsTeam：只关闭全部开关时不需要团队', () => {
-  assert.equal(cozeNeedsTeam({ mcp: false, honcho: false, scheduler: false }), false);
-  assert.equal(cozeNeedsTeam({ mcp: false, honcho: false, scheduler: true }), true);
+  assert.equal(cozeNeedsTeam({ mcp: false, memory: false, scheduler: false }), false);
+  assert.equal(cozeNeedsTeam({ mcp: false, memory: false, scheduler: true }), true);
 });
 
 test('buildCozeChatBody：流式/非流式都保存历史，非流式 stream=false', () => {

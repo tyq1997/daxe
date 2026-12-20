@@ -11,9 +11,9 @@ import {
   registerMemoryRelayRoutes,
   syncLocalMemoryRelaysOnce,
 } from './relay-routes.ts';
-import type { HonchoMemory } from './honcho.ts';
+import type { MemoryBackend } from './backend.ts';
 
-test('云端记忆中转：外网推送 → 本机定时拉取写入 Honcho → ACK 自动清理', async (t) => {
+test('云端记忆中转：外网推送 → 本机定时拉取写入 Daxe Memory → ACK 自动清理', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'daex-relay-'));
   const cloudDb = openDatabase(join(dir, 'cloud.db'));
   const localDb = openDatabase(join(dir, 'local.db'));
@@ -73,7 +73,7 @@ test('云端记忆中转：外网推送 → 本机定时拉取写入 Honcho → 
     remember: async (teamId: string, _author: string, content: string) => {
       remembered.push({ teamId, content });
     },
-  } as unknown as HonchoMemory;
+  } as unknown as MemoryBackend;
 
   const synced = await syncLocalMemoryRelaysOnce({
     db: () => localDb,

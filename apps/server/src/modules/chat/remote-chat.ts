@@ -3,7 +3,7 @@ import type { NativeChatMessage, NativeChatSettings, NativeChatSnapshot, NativeC
 import type { DbHandle } from '../../db/client.ts';
 import { runInBatches } from '../../lib/background-queue.ts';
 import type { AgentRecord } from './native-sessions.ts';
-import type { RemoteLoginPlatform } from './remote-bridges.ts';
+import { readAgentRemotePlatform, type RemoteBridgePlatform, type RemoteLoginPlatform } from './remote-bridges.ts';
 
 export function ensureRemoteChatTables(db: DbHandle): void {
   db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_links (
@@ -130,6 +130,108 @@ export interface RemoteModelOption {
   defaultEffort?: string;
 }
 
+const DSH_PROVIDER_GROUPS: Readonly<Record<string, string>> = {
+  'deepseek-account': 'DeepSeek 账号',
+  'deepseek-official': 'DeepSeek 官方 API',
+  'volcengine-ark': '火山方舟',
+};
+
+const DSH_KNOWN_MODEL_LABELS: Readonly<Record<string, string>> = {
+  'deepseek-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-1-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-1-flash-261017': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-pro': 'DeepSeek-V4-Pro',
+  'deepseek-v4-flash': 'deepseek-v4-flash',
+  'deepseek-chat': 'DeepSeek-Chat',
+  'deepseek-reasoner': 'DeepSeek-Reasoner',
+};
+
+const WORKBUDDY_KNOWN_MODEL_LABELS: Readonly<Record<string, string>> = {
+  hy4flash: 'Hy4 flash 付费版',
+  'hy4flash-free': 'Hy4 flash 免费版',
+};
+
+const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '很高（Extra High）',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+export function parseDshModelTuple(modelId: string): { provider: string; model: string } | null {
+  const trimmed = modelId.trim();
+  if (!trimmed.startsWith('[')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (
+      Array.isArray(parsed) &&
+      parsed.length >= 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      parsed[0].trim() &&
+      parsed[1].trim()
+    ) {
+      return { provider: parsed[0].trim(), model: parsed[1].trim() };
+    }
+  } catch {
+    // 非 JSON 元组格式忽略
+  }
+  return null;
+}
+
+export function formatRemoteEffortLabel(id: string, rawLabel?: string): string {
+  const cleanId = id.trim();
+  const cleanLabel = rawLabel?.trim() || '';
+  const lowerId = cleanId.toLowerCase();
+  const localized = REASONING_EFFORT_LABELS[lowerId];
+  if (localized && (!cleanLabel || cleanLabel.toLowerCase() === lowerId)) {
+    return localized;
+  }
+  return cleanLabel || cleanId;
+}
+
+/**
+ * 统一规范远程模型的展示名称与分组，确保云电脑及各类远程 Agent 的模型显示与本机完全一致：
+ * - DSH JSON 元组 `["provider","model"]` → 映射为本机一致的中文提供方分组与模型名称；
+ * - WorkBuddy 已知模型（hy4flash / hy4flash-free）→ 映射为本机一致的中文说明；
+ * - 其余已提供人类可读 label 的模型保持原值。
+ */
+export function formatRemoteModelDisplay(
+  id: string,
+  rawLabel?: string,
+  rawGroup?: string,
+): { label: string; group?: string } {
+  const cleanId = id.trim();
+  const cleanLabel = rawLabel?.trim() || '';
+  const cleanGroup = rawGroup?.trim() || '';
+  const tuple = parseDshModelTuple(cleanId);
+  if (tuple) {
+    const mappedGroup = DSH_PROVIDER_GROUPS[tuple.provider] ?? (cleanGroup || tuple.provider);
+    const hasCustomLabel = Boolean(cleanLabel && cleanLabel !== cleanId && cleanLabel !== tuple.model);
+    const label = hasCustomLabel
+      ? cleanLabel
+      : (DSH_KNOWN_MODEL_LABELS[tuple.model] ?? tuple.model);
+    return { label, group: mappedGroup };
+  }
+  const wbLabel = WORKBUDDY_KNOWN_MODEL_LABELS[cleanId];
+  if (wbLabel && (!cleanLabel || cleanLabel === cleanId)) {
+    return { label: wbLabel, ...(cleanGroup ? { group: cleanGroup } : {}) };
+  }
+  const dshKnown = DSH_KNOWN_MODEL_LABELS[cleanId];
+  if (dshKnown && (!cleanLabel || cleanLabel === cleanId)) {
+    return { label: dshKnown, ...(cleanGroup ? { group: cleanGroup } : {}) };
+  }
+  const mappedGroup = cleanGroup ? (DSH_PROVIDER_GROUPS[cleanGroup] ?? cleanGroup) : undefined;
+  return {
+    label: cleanLabel || cleanId,
+    ...(mappedGroup ? { group: mappedGroup } : {}),
+  };
+}
+
 /** TAN-11237：归一化平台上报的 effort 选项（字符串或 {id,label,description}）。 */
 export function normalizeRemoteEfforts(input: ReadonlyArray<unknown> | undefined): RemoteEffortOption[] {
   if (!Array.isArray(input)) return [];
@@ -140,12 +242,12 @@ export function normalizeRemoteEfforts(input: ReadonlyArray<unknown> | undefined
     let description: string | undefined;
     if (typeof raw === 'string') {
       id = raw.trim();
-      label = id;
+      label = formatRemoteEffortLabel(id);
     } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const item = raw as { id?: unknown; label?: unknown; description?: unknown };
       if (typeof item.id !== 'string') continue;
       id = item.id.trim();
-      label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : id;
+      label = formatRemoteEffortLabel(id, typeof item.label === 'string' ? item.label : undefined);
       if (typeof item.description === 'string' && item.description.trim()) description = item.description.trim();
     }
     if (!id || seen.has(id)) continue;
@@ -158,6 +260,7 @@ export function normalizeRemoteEfforts(input: ReadonlyArray<unknown> | undefined
 export function normalizeRemoteModels(
   input: ReadonlyArray<string | RemoteModelOption>,
   fallbackEfforts?: ReadonlyArray<unknown>,
+  options: { platform?: RemoteBridgePlatform | null } = {},
 ): NativeChatSettings['models'] {
   const fallback = normalizeRemoteEfforts(fallbackEfforts);
   const seen = new Map<string, NativeChatSettings['models'][number]>();
@@ -165,7 +268,13 @@ export function normalizeRemoteModels(
     if (typeof item === 'string') {
       const id = item.trim();
       if (!id || seen.has(id)) continue;
-      seen.set(id, { id, label: id, efforts: fallback.map((effort) => ({ ...effort })) });
+      const display = formatRemoteModelDisplay(id);
+      seen.set(id, {
+        id,
+        label: display.label,
+        ...(display.group ? { group: display.group } : {}),
+        efforts: fallback.map((effort) => ({ ...effort })),
+      });
       continue;
     }
     const id = item?.id?.trim();
@@ -175,20 +284,30 @@ export function normalizeRemoteModels(
           .filter((e) => e && typeof e.id === 'string' && e.id.trim())
           .map((e) => ({
             id: e.id.trim(),
-            label: (e.label?.trim() || e.id.trim()),
+            label: formatRemoteEffortLabel(e.id, e.label),
             ...(e.description?.trim() ? { description: e.description.trim() } : {}),
           }))
       : fallback.map((effort) => ({ ...effort }));
+    const display = formatRemoteModelDisplay(id, item.label, item.group);
     seen.set(id, {
       id,
-      label: item.label?.trim() || id,
+      label: display.label,
       ...(item.description?.trim() ? { description: item.description.trim() } : {}),
-      ...(item.group?.trim() ? { group: item.group.trim() } : {}),
+      ...(display.group ? { group: display.group } : {}),
       efforts,
       ...(item.defaultEffort?.trim() ? { defaultEffort: item.defaultEffort.trim() } : {}),
     });
   }
-  return [...seen.values()];
+  const result = [...seen.values()];
+  // 本机 Codex 模型目录不包一层固定的 "OpenAI" 分组，远程 Codex 保持同样平铺展示。
+  if (
+    options.platform === 'codex' &&
+    result.length > 0 &&
+    result.every((entry) => !entry.group || entry.group === 'OpenAI')
+  ) {
+    for (const entry of result) delete entry.group;
+  }
+  return result;
 }
 
 export function saveRemoteChatModels(
@@ -1469,6 +1588,7 @@ export class RemoteWorkerChat {
   }
 
   private defaultSettings(): NativeChatSettings {
+    const platform = readAgentRemotePlatform(this.db, this.agent.id);
     const reported = this.db.sqlite.prepare(
       'SELECT models_json AS modelsJson, current_model AS currentModel FROM remote_chat_models WHERE agent_id = ?',
     ).get(this.agent.id) as { modelsJson: string; currentModel: string | null } | undefined;
@@ -1476,7 +1596,9 @@ export class RemoteWorkerChat {
     if (reported?.modelsJson) {
       try {
         const parsed = JSON.parse(reported.modelsJson) as unknown;
-        if (Array.isArray(parsed)) models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>);
+        if (Array.isArray(parsed)) {
+          models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>, undefined, { platform });
+        }
       } catch { /* ignore */ }
     }
     const agentRow = this.db.sqlite.prepare(
@@ -1485,10 +1607,15 @@ export class RemoteWorkerChat {
     if (!models.length && agentRow?.availableModels) {
       try {
         const parsed = JSON.parse(agentRow.availableModels) as unknown;
-        if (Array.isArray(parsed)) models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>);
+        if (Array.isArray(parsed)) {
+          models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>, undefined, { platform });
+        }
       } catch { /* ignore */ }
     }
     const currentModel = reported?.currentModel?.trim() || agentRow?.modelRef?.trim() || this.agent.modelRef?.trim() || models[0]?.id;
+    if (currentModel && !models.some((entry) => entry.id === currentModel)) {
+      models = [...normalizeRemoteModels([currentModel], undefined, { platform }), ...models];
+    }
     return {
       models,
       ...(currentModel ? { currentModel } : {}),

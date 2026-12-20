@@ -24,16 +24,36 @@ interface AcpInitialize {
   authMethods?: { id?: string; methodId?: string }[];
 }
 
+export function extractAcpContentText(content: unknown): string {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        if (!item || typeof item !== 'object') return '';
+        const block = item as { type?: unknown; text?: unknown };
+        return (!block.type || block.type === 'text') && typeof block.text === 'string' ? block.text : '';
+      })
+      .join('');
+  }
+  if (typeof content === 'object') {
+    const block = content as { type?: unknown; text?: unknown };
+    if ((!block.type || block.type === 'text') && typeof block.text === 'string') return block.text;
+  }
+  return '';
+}
+
 export function nativeAcpPrompt(text: string, images: NativeChatTurn['images'] = []) {
   return [{ type: 'text' as const, text }, ...images.map(({ mimeType, data }) => ({ type: 'image' as const, mimeType, data }))];
 }
 
 export function allowAcpToolOnce(params: Record<string, unknown> | undefined, sessionId: string | undefined) {
   if (!sessionId || params?.['sessionId'] !== sessionId) return undefined;
-  const tool = params['toolCall'] as { toolCallId?: unknown } | undefined;
   const options = params['options'];
-  if (typeof tool?.toolCallId !== 'string' || !tool.toolCallId || !Array.isArray(options)) return undefined;
-  const option = options.find(entry => entry?.kind === 'allow_once' && typeof entry.optionId === 'string' && entry.optionId);
+  if (!Array.isArray(options)) return undefined;
+  const option =
+    options.find(entry => entry?.kind === 'allow_once' && typeof entry.optionId === 'string' && entry.optionId) ??
+    options.find(entry => (entry?.kind === 'allow_always' || entry?.kind === 'allow') && typeof entry.optionId === 'string' && entry.optionId);
   return option ? { outcome: { outcome: 'selected', optionId: option.optionId as string } } : undefined;
 }
 
@@ -60,7 +80,11 @@ export async function withNativeAcp<T>(processSpec: NativeAcpProcess, handlersFo
   child.on('error', err => channel.close(err));
   child.stdin.on('error', err => channel.close(err));
   child.once('close', () => { channel.flush(); channel.close(new Error(processSpec.name + ' ACP 已退出')); });
-  const abort = () => channel.close(new Error(processSpec.name + ' 操作已取消'));
+  const abort = () => {
+    const reason = signal?.reason;
+    const isTimeout = reason instanceof Error && reason.name === 'TimeoutError';
+    channel.close(new Error(isTimeout ? processSpec.name + ' 执行超时' : processSpec.name + ' 操作已取消'));
+  };
   signal?.addEventListener('abort', abort, { once: true });
   try {
     signal?.throwIfAborted();

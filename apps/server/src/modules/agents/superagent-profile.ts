@@ -4,7 +4,7 @@
  * 只呈现真实存在的接口与本机实测证据：
  * - 执行走 orchestrator 管理 API（异步 intake + ticket 回传），没有结构化输出与 resume；
  * - MCP 走 DSH 自带 @deepseek-ai/dsh-mcp-client 的 cordis patch，不伪造平台设置界面；
- * - 团队 Honcho、调度、事项 CRUD 与派单是 Daxe 既有能力，只有满足前置条件才标为 configured。
+ * - 团队 Daxe Memory、调度、事项 CRUD 与派单是 Daxe 既有能力，只有满足前置条件才标为 configured。
  */
 import {
   SUPERAGENT_PLATFORM_FACTS,
@@ -65,7 +65,7 @@ export interface SuperAgentAgentProfile {
   mcp: { options: SuperAgentMcpOption[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -78,7 +78,7 @@ export interface SuperAgentProfileContext {
   agent: AgentView;
   /** Daxe 对外可达根地址，用于生成 Worker MCP URL。 */
   origin: string;
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
   probe?: SuperAgentProbe;
 }
@@ -207,7 +207,7 @@ export function buildSuperAgentProfile(context: SuperAgentProfileContext): Super
     },
     team: {
       teamId: agent.teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeDispatcher,
       dispatcherReason,
     },

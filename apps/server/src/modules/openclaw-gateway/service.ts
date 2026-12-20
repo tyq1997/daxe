@@ -2,7 +2,7 @@
  * TAN-11065 (C10)：用户授权的 OpenClaw Gateway 会话服务。
  *
  * 只把「已授权的用户 + 团队 + Agent + vault 凭据引用 + 设备 + 会话名」映射到
- * Daxe 连接记录；scope 复用 E02 的 MCP 能力模型，Honcho 读写也由同一 scope 决定。
+ * Daxe 连接记录；scope 复用 E02 的 MCP 能力模型，Daxe Memory 读写也由同一 scope 决定。
  * 服务本身不启动 Gateway、不读取生产环境、不接收令牌明文。
  */
 import { randomUUID } from 'node:crypto';
@@ -325,9 +325,9 @@ export class OpenClawGatewayService {
       );
       this.deps.agentConnections().recordCapability(
         connection.id,
-        'honcho',
+        'memory',
         scopes.includes('read') || scopes.includes('write') ? 'configured' : 'unavailable',
-        'Honcho 读写按同一团队 scope 过滤',
+        'Daxe Memory 读写按同一团队 scope 过滤',
       );
       return this.view(row);
     } catch (error) {
@@ -435,7 +435,7 @@ export class OpenClawGatewayService {
 
   tools(id: string, role: Role | null): {
     mcp: string[];
-    honcho: { read: boolean; write: boolean };
+    memory: { read: boolean; write: boolean };
   } {
     const { row, session } = this.session(id);
     const scopes = parseList(row.scopesJson);
@@ -445,7 +445,7 @@ export class OpenClawGatewayService {
     const mcp = authorizedTools.filter((tool) => roleAllowed.has(tool));
     return {
       mcp,
-      honcho: {
+      memory: {
         read: mcp.includes('search_team_memory'),
         write: mcp.includes('save_team_memory'),
       },

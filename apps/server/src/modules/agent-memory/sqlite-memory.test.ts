@@ -8,7 +8,6 @@ import { closeDatabase, openDatabase, type DbHandle } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { AppError } from '../../http/errors.ts';
 import { memoryDigest, type MemoryBackend, type MemoryScopeKey } from './backend.ts';
-import { HonchoMemory } from './honcho.ts';
 import {
   SqliteMemoryBackend,
   buildMemoryFtsQuery,
@@ -132,9 +131,9 @@ test('中文 bigram + 英文标识符分词与 FTS5 MATCH 表达式', () => {
   );
 });
 
-test('MemoryBackend 契约：HonchoMemory 与 SqliteMemoryBackend 均满足统一接口', (t) => {
+test('MemoryBackend 契约：SqliteMemoryBackend 满足统一接口', (t) => {
   const { backend } = setup(t);
-  const backends: MemoryBackend[] = [new HonchoMemory({}), backend];
+  const backends: MemoryBackend[] = [backend];
   for (const candidate of backends) {
     for (const method of [
       'search', 'remember', 'rememberEntries', 'rememberRecords', 'indexImport', 'removeImportRevision',
@@ -283,7 +282,7 @@ test('多团队/多项目/个人作用域严格隔离，无 scope 的团队级�
   assert.deepEqual(await found('team-alpha-marker', scopes.teamB), []);
   assert.deepEqual(await found('team-bravo-marker', scopes.teamA), []);
 
-  // 不传 scope 时保持 Honcho 的 workspace 级行为：本团队全部 draft/memory 可见，但绝不跨团队。
+  // 不传 scope 时保持 Daxe Memory 的 workspace 级行为：本团队全部 draft/memory 可见，但绝不跨团队。
   const allTeamA = await backend.search('team-a', 'marker', 20);
   assert.equal(allTeamA.length, 6);
   assert.ok(allTeamA.every((hit) => hit.content !== markers.teamB));

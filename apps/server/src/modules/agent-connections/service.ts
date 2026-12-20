@@ -55,7 +55,7 @@ export const AGENT_CONNECTION_EVENT_KINDS = [
   'approval',
   'model',
   'mcp',
-  'honcho',
+  'memory',
   'probe',
 ] as const;
 export type AgentConnectionEventKind = (typeof AGENT_CONNECTION_EVENT_KINDS)[number];
@@ -94,7 +94,7 @@ export interface AgentConnectionProbeResult {
   detail: string;
   model?: CapabilityState;
   mcp?: CapabilityState;
-  honcho?: CapabilityState;
+  memory?: CapabilityState;
 }
 
 /**
@@ -150,7 +150,7 @@ export interface AgentConnectionView {
   capabilities: {
     model: CapabilityState;
     mcp: CapabilityState;
-    honcho: CapabilityState;
+    memory: CapabilityState;
   };
   createdAt: string;
   updatedAt: string;
@@ -404,7 +404,7 @@ export class AgentConnectionService {
       capabilities: {
         model: this.connectionModelState(row),
         mcp: row.mcpState as CapabilityState,
-        honcho: row.honchoState as CapabilityState,
+        memory: row.memoryState as CapabilityState,
       },
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -659,7 +659,7 @@ export class AgentConnectionService {
     return result;
   }
 
-  /** 能力探测结果按 model/mcp/honcho 分列保存，并写入独立事件。 */
+  /** 能力探测结果按 model/mcp/memory 分列保存，并写入独立事件。 */
   async probe(connectionId: string): Promise<AgentConnectionView> {
     const row = this.requireRow(connectionId);
     const input: AgentConnectionProbeInput = {
@@ -686,7 +686,7 @@ export class AgentConnectionService {
       .run();
     if (result.model) this.recordCapability(connectionId, 'model', result.model, result.detail);
     if (result.mcp) this.recordCapability(connectionId, 'mcp', result.mcp, result.detail);
-    if (result.honcho) this.recordCapability(connectionId, 'honcho', result.honcho, result.detail);
+    if (result.memory) this.recordCapability(connectionId, 'memory', result.memory, result.detail);
     this.addEvent({
       connectionId,
       kind: 'probe',
@@ -695,10 +695,10 @@ export class AgentConnectionService {
     return this.get(connectionId);
   }
 
-  /** 单独写一类能力状态，避免模型/MCP/Honcho 互相覆盖。 */
+  /** 单独写一类能力状态，避免模型/MCP/Daxe Memory 互相覆盖。 */
   recordCapability(
     connectionId: string,
-    capability: 'model' | 'mcp' | 'honcho',
+    capability: 'model' | 'mcp' | 'memory',
     state: CapabilityState,
     detail = '',
     /** TAN-11171：附加证据只允许白名单标量（如 toolCount），由调用方负责脱敏。 */
@@ -708,7 +708,7 @@ export class AgentConnectionService {
     const patch: Partial<typeof agentConnections.$inferInsert> = { updatedAt: this.now() };
     if (capability === 'model') patch.modelState = state;
     if (capability === 'mcp') patch.mcpState = state;
-    if (capability === 'honcho') patch.honchoState = state;
+    if (capability === 'memory') patch.memoryState = state;
     this.handle.db
       .update(agentConnections)
       .set(patch)

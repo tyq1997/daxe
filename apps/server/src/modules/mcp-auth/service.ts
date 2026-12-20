@@ -125,7 +125,7 @@ export const MCP_TOOL_POLICIES: Readonly<Record<string, McpToolPolicy>> = {
   list_kb_collections: { scope: 'read', permission: 'team.read' },
   search_kb: { scope: 'read', permission: 'team.read' },
   get_kb_document: { scope: 'read', permission: 'team.read' },
-  get_honcho_status: { scope: 'read', permission: 'team.read' },
+  get_memory_status: { scope: 'read', permission: 'team.read' },
   get_daxe_mcp_guide: { scope: 'read', permission: 'team.read' },
   search_common_memory: { scope: 'read', permission: 'team.read' },
   search_team_memory: { scope: 'read', permission: 'team.read' },

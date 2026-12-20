@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -16,7 +16,7 @@ export type Client = typeof clients[number];
 export type RoutingClient = Client | 'trae';
 const configFiles: Record<Client, string> = {
   dsh: 'profiles/desktop/cordis.patch.yml', workbuddy: 'settings.json', claude: 'settings.json',
-  codex: 'hooks.json', antigravity: 'hooks.json', gemini: 'settings.json', grok: 'hooks/daxe-honcho.json',
+  codex: 'hooks.json', antigravity: 'hooks.json', gemini: 'settings.json', grok: 'hooks/daxe-memory.json',
 };
 const routingRuleFiles: Record<RoutingClient, string> = {
   dsh: 'AGENTS.md',
@@ -29,9 +29,9 @@ const routingRuleFiles: Record<RoutingClient, string> = {
   trae: 'AGENTS.md',
 };
 const clientSkillRelativePath = join('skills', 'daxe-mcp', 'SKILL.md');
-const start = '# BEGIN Daxe Honcho (managed)';
-const end = '# END Daxe Honcho (managed)';
-const marker = 'Daxe Honcho (managed)';
+const start = '# BEGIN Daxe Memory (managed)';
+const end = '# END Daxe Memory (managed)';
+const marker = 'Daxe Memory (managed)';
 function previous(path: string) {
   if (!existsSync(path)) return '';
   if (!lstatSync(path).isFile()) throw Error('非普通配置文件');
@@ -61,9 +61,9 @@ function configureDsh(original: string, script: string, enabled: boolean) {
   if (body === '[]') base = base.replace(/^[ \t]*\[\][ \t]*(?:\r?\n|$)/m, '');
   else if (body && !body.startsWith('- ')) throw Error('DSH 补丁必须是条目列表');
   if (!enabled) return body ? base : base + '[]\n';
-  if (/^\s*- id: daxe-honcho-memory\s*$/m.test(base)) throw Error('已有手动管理的 DSH 记忆插件');
+  if (/^\s*- id: daxe-memory\s*$/m.test(base)) throw Error('已有手动管理的 DSH 记忆插件');
   return base + (base && !base.endsWith('\n') ? '\n' : '') + start +
-    '\n- insert:\n    - id: daxe-honcho-memory\n      name: ' + JSON.stringify(pathToFileURL(script).href) + '\n' + end + '\n';
+    '\n- insert:\n    - id: daxe-memory\n      name: ' + JSON.stringify(pathToFileURL(script).href) + '\n' + end + '\n';
 }
 
 export function nativeCommand(client: Client, script: string, node = process.execPath) {
@@ -77,10 +77,10 @@ function configureJson(client: Client, original: string, script: string, enabled
   const command = nativeCommand(client, script, node);
   const before = JSON.stringify(settings);
   if (client === 'antigravity') {
-    const key = 'daxe-honcho-memory';
+    const key = 'daxe-memory';
     const existing = settings[key];
     if (existing && !existing.PreInvocation?.some((h: { command?: string }) =>
-      h.command?.endsWith('/daxe-honcho.mjs" antigravity'))) throw Error('已有同名 Antigravity 配置');
+      h.command?.endsWith('/daxe-memory.mjs" antigravity'))) throw Error('已有同名 Antigravity 配置');
     const entry = { type: 'command', command, timeout: 8 };
     if (enabled) settings[key] = { ...existing, PreInvocation: [entry], Stop: [entry] };
     else delete settings[key];
@@ -100,13 +100,13 @@ function configureJson(client: Client, original: string, script: string, enabled
         if (!Array.isArray(group?.hooks)) return [group];
         const kept = group.hooks.filter((h: { description?: string; command?: string }) =>
           !(client === 'workbuddy' && h?.description === marker) &&
-          !(typeof h?.command === 'string' && h.command.endsWith('/daxe-honcho.mjs" ' + client)));
+          !(typeof h?.command === 'string' && h.command.endsWith('/daxe-memory.mjs" ' + client)));
         return kept.length === group.hooks.length ? [group] : kept.length ? [{ ...group, hooks: kept }] : [];
       });
       if (enabled && !settings.disableAllHooks && !settings.allowManagedHooksOnly) {
         entries.push({ hooks: [{ type: 'command', command, timeout: client === 'gemini' ? 8000 : 8,
           ...(client === 'workbuddy' ? { description: marker } : {}),
-          ...(client === 'gemini' ? { name: 'daxe-honcho' } : {}),
+          ...(client === 'gemini' ? { name: 'daxe-memory' } : {}),
         }] });
       }
       if (entries.length) hooks[event] = entries;
@@ -166,19 +166,80 @@ export function installClientMcpRouting(client: RoutingClient, root: string, ena
   }
 }
 
-export function installNativeHook(client: Client, root: string, descriptor: string | null, node = process.execPath) {
+// Only retire a shipped hook. Never load an obsolete plugin or pass its token to a service.
+function retiredHook(client: Client, root: string) {
   const script = join(root, 'daxe-honcho.mjs');
-  const config = join(root, configFiles[client]);
+  const source = previous(script);
+  if (!source || createHash('sha256').update(source.replaceAll('\r\n', '\n')).digest('hex') !==
+    '683c08da9758352711e25b4eb63c5b164091ec00ebc1edd5c8060940990fe8f7') return;
   const endpoint = join(root, 'daxe-honcho.json');
-  if (!descriptor && !existsSync(script)) return;
+  const config = client === 'grok' ? join(root, 'hooks', 'daxe-honcho.json') : join(root, configFiles[client]);
   const original = previous(config);
-  const updated = client === 'dsh' ? configureDsh(original, script, !!descriptor)
-    : configureJson(client, original, script, !!descriptor, node);
+  let cleaned = original;
+  if (client === 'dsh') {
+    const block = /(?:^|\r?\n)# BEGIN Daxe Honcho \(managed\)\r?\n- insert:\r?\n    - id: daxe-honcho-memory\r?\n      name: (.+)\r?\n# END Daxe Honcho \(managed\)(?:\r?\n|$)/;
+    const match = block.exec(original);
+    if (match && match[1] === JSON.stringify(pathToFileURL(script).href)) cleaned = original.replace(block, '\n');
+  } else if (original) {
+    const settings = JSON.parse(original.replace(/^\uFEFF/, ''));
+    const suffix = '"' + script.replaceAll('\\', '/') + '" ' + client;
+    const managed = (h: { command?: string }) => typeof h?.command === 'string' && h.command.endsWith(suffix);
+    const before = JSON.stringify(settings);
+    if (client === 'antigravity') {
+      const entry = settings['daxe-honcho-memory'];
+      if (entry?.PreInvocation?.every(managed) && entry.PreInvocation.length && (!entry.Stop || entry.Stop.every(managed)) &&
+          Object.keys(entry).every(name => ['PreInvocation', 'Stop'].includes(name))) {
+        delete settings['daxe-honcho-memory'];
+      }
+    } else if (settings.hooks) {
+      for (const event of Object.keys(settings.hooks)) {
+        const groups = settings.hooks[event];
+        if (!Array.isArray(groups)) continue;
+        const kept = groups.flatMap((group: { hooks?: { command?: string }[] }) => {
+          if (!Array.isArray(group?.hooks) || !group.hooks.some(managed)) return [group];
+          const hooks = group.hooks.filter(h => !managed(h));
+          return hooks.length ? [{ ...group, hooks }] : [];
+        });
+        if (kept.length) settings.hooks[event] = kept;
+        else if (groups.length) delete settings.hooks[event];
+      }
+      if (before !== JSON.stringify(settings) && !Object.keys(settings.hooks).length) delete settings.hooks;
+    }
+    if (before !== JSON.stringify(settings)) cleaned = JSON.stringify(settings, null, 2) + '\n';
+  }
+  return { config, original, cleaned, finish() {
+    if (client === 'grok' && cleaned !== original) {
+      if (cleaned.trim() === '{}' && previous(config) === original) unlinkSync(config);
+      else atomic(config, cleaned, original);
+    }
+    if (cleaned.includes('daxe-honcho.mjs') || previous(script) !== source) return;
+    const text = previous(endpoint);
+    if (text) {
+      const meta = JSON.parse(text);
+      if (Object.keys(meta).length !== 2 || !Number.isInteger(meta.port) || !/^[a-f0-9]{64}$/.test(meta.token)) return;
+      if (previous(endpoint) !== text) return;
+      unlinkSync(endpoint);
+    }
+    unlinkSync(script);
+  } };
+}
+
+export function installNativeHook(client: Client, root: string, descriptor: string | null, node = process.execPath) {
+  const script = join(root, 'daxe-memory.mjs');
+  const config = join(root, configFiles[client]);
+  const endpoint = join(root, 'daxe-memory.json');
+  const retired = retiredHook(client, root);
+  if (!descriptor && !existsSync(script) && !retired) return;
+  const original = retired?.config === config ? retired.original : previous(config);
+  const base = retired?.config === config ? retired.cleaned : original;
+  const updated = client === 'dsh' ? configureDsh(base, script, !!descriptor)
+    : configureJson(client, base, script, !!descriptor, node);
   if (descriptor) {
     atomic(script, readFileSync(new URL('./native-hook.mjs', import.meta.url), 'utf8'));
     atomic(endpoint, descriptor);
   }
   atomic(config, updated, original);
+  retired?.finish();
   installClientMcpRouting(client, root, !!descriptor);
   // A running DSH instance can still hold the module until it closes.
   if (!descriptor && existsSync(endpoint)) unlinkSync(endpoint);

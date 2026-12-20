@@ -12,10 +12,11 @@ import { ApiError, createApiClient, defaultToken, normalizeResponseError } from 
 import { encodeFile } from '../../lib/encode-file.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
 import { agentTeamHeaders } from '../agents/team-auth.ts';
+import { formatEffortLabel, formatModelDisplay, formatModelLabel } from '../agents/model-display.ts';
 import { readCurrentTeam } from '../teams/team-context.ts';
-import { hasTransferredFiles, transferredChatFiles, useChatAttachments } from './ChatAttachments.tsx';
+import { DraftAttachmentItem, hasTransferredFiles, transferredChatFiles, useChatAttachments } from './ChatAttachments.tsx';
 import { ChatAgentIcon } from './ChatAgentIcon.tsx';
-import type { ChatAttachment, ChatMessage, ChatPaneState } from './chatStore.ts';
+import type { ChatAttachment, ChatMessage, ChatPaneState, ChatTraceStep } from './chatStore.ts';
 import { MessageList } from './MessageList.tsx';
 import {
   defaultNativeRegistry,
@@ -28,6 +29,7 @@ import {
   type NativeCachedHistory,
 } from './native-state.ts';
 import { WorktreeControls } from './WorktreePopover.tsx';
+import { ChatAccountBadge } from './ChatAccountBadge.tsx';
 
 export type NativeSessionCategory = 'manual' | 'patrol';
 
@@ -99,6 +101,7 @@ interface NativeSnapshot {
 type ChatEvent =
   | { type: 'session'; session: NativeSession }
   | { type: 'delta'; text: string }
+  | { type: 'trace'; step: ChatTraceStep; append?: boolean }
   | { type: 'attachments'; items: ChatAttachment[] }
   | { type: 'error'; message: string; code?: string }
   | { type: 'accepted' }
@@ -117,7 +120,7 @@ async function streamTurn(
   cwd: string | null | undefined,
   fork: boolean,
   memoryWrite: boolean,
-  selection: { model?: string; effort?: string; permission?: ChatPermission },
+  selection: { model?: string; effort?: string; permission?: ChatPermission; accountProfileId?: string },
   signal: AbortSignal,
   onEvent: (event: ChatEvent) => void,
 ): Promise<void> {
@@ -330,11 +333,21 @@ export function NativeChatPane({
   const settingsRead = useRef<AbortController>();
   const modelUpdate = useRef<AbortController>();
   const olderRequest = useRef<AbortController>();
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const lastSavedId = useRef<string | undefined>(initialEntry?.lastSavedId);
   const pending = useRef<{ afterId?: string; user: ChatMessage; answer: ChatMessage }>();
   const alive = useRef(true);
   const [wtOpen, setWtOpen] = useState(false);
   const [wtRefreshKey, setWtRefreshKey] = useState(0);
+  const accountProfileKey = `${storage}accountProfile:${active || 'new'}`;
+  const [selectedAccountProfileId, setSelectedAccountProfileId] = useState(() => readChatDraft(accountProfileKey));
+  useEffect(() => {
+    setSelectedAccountProfileId(readChatDraft(accountProfileKey));
+  }, [accountProfileKey]);
+  const handleSelectAccountProfile = useCallback((profileId: string) => {
+    setSelectedAccountProfileId(profileId);
+    writeChatDraft(accountProfileKey, profileId);
+  }, [accountProfileKey]);
   const [dragState, setDragState] = useState<'none' | 'files' | 'session'>('none');
 
   const draftKey = storage + 'draft.' + (active ? `thread:${active}` : `new:${pane.paneId}`);
@@ -414,7 +427,7 @@ export function NativeChatPane({
       onClearPreparedRef.current?.();
       return;
     }
-    if (!settingsScope || (settingsScope === 'session' && !settingsSession)) {
+    if (!settingsScope) {
       setLoadedSettings(undefined);
       return;
     }
@@ -481,7 +494,7 @@ export function NativeChatPane({
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
       const listed = latestListRef.current?.items.find(item => item.id === active);
-      timer = setTimeout(() => void sync(), entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 2500 : 8000);
+      timer = setTimeout(() => void sync(), entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
     };
     const sync = async (first = false) => {
       if (reading || controller.signal.aborted) return;
@@ -555,6 +568,10 @@ export function NativeChatPane({
           );
           setOlderCursor(cursor);
           setSessionError('');
+          const latestSaved = saved.at(-1);
+          if (latestSaved?.role === 'assistant' && latestSaved.status === 'done' && !result.busy && !result.interrupted) {
+            setSendError((current) => (/已取消|连接.*关闭|aborted|canceled/i.test(current) ? '' : current));
+          }
           setOtherClientBusy(result.busy);
           setHasQueuedMessages(Boolean(result.hasQueuedMessages));
           setDesktopSync(Boolean(result.desktopSync));
@@ -672,9 +689,10 @@ export function NativeChatPane({
         hasOlder={Boolean(olderCursor)}
         loadingOlder={loadingOlder}
         onLoadOlder={() => void loadOlder()}
+        splitMode={splitMode}
       />
     ),
-    [pane.paneId, active, messages, olderAction, scrollKey, olderCursor, loadingOlder, loadOlder],
+    [pane.paneId, active, messages, olderAction, scrollKey, olderCursor, loadingOlder, loadOlder, splitMode],
   );
 
   const selectedTeam = readCurrentTeam(localStorage);
@@ -687,7 +705,22 @@ export function NativeChatPane({
   const inheritedModel =
     settings?.currentModel || currentSession?.model || (!active ? settings?.defaultModel : undefined);
   const inheritedEffort = settings?.currentEffort || currentSession?.effort;
-  const models = settings?.models ?? [];
+  const models = useMemo(
+    () =>
+      (settings?.models ?? []).map((item) => {
+        const display = formatModelDisplay(item.id, item.label, item.group);
+        return {
+          ...item,
+          label: display.label,
+          ...(display.group ? { group: display.group } : {}),
+          efforts: (item.efforts ?? []).map((effort) => ({
+            ...effort,
+            label: formatEffortLabel(effort.id, effort.label),
+          })),
+        };
+      }),
+    [settings?.models],
+  );
   const modelOverride = settings?.modelOverride;
   const managesModel = modelOverride !== undefined;
   const selectedModel = models.find(
@@ -697,23 +730,25 @@ export function NativeChatPane({
   );
   const unavailableModel = Boolean(modelOverride && !selectedModel);
   const canQueue = desktopSync || Boolean(info?.canQueue);
-  const canSend = Boolean(
+  const canCompose = Boolean(
     info?.canSend &&
       (active || hasDraftSession) &&
-      (!otherClientBusy || canQueue) &&
       !opening &&
       !updatingModel &&
       !creatingSession &&
       !unavailableModel,
   );
+  const canSend = Boolean(canCompose && (!otherClientBusy || canQueue));
+  const canQueueLocally = Boolean(canCompose && (busy || (otherClientBusy && !canQueue)));
+  const [localQueue, setLocalQueue] = useState<
+    Array<{ id: string; slotKey: string; text: string; files: typeof attachments.files }>
+  >([]);
+  const slotQueue = useMemo(() => localQueue.filter((item) => item.slotKey === slot), [localQueue, slot]);
+  const interjectingRef = useRef(false);
 
   const acceptFilesRef = useRef<(files: File[]) => void>(() => {});
   acceptFilesRef.current = (files: File[]) => {
     if (!files.length) return;
-    if (busy) {
-      attachments.fail('当前正在回复中，请等本轮完成后再添加附件。');
-      return;
-    }
     if (!info?.canSend) {
       attachments.fail('当前智能体暂不支持发送消息或附件。');
       return;
@@ -725,10 +760,6 @@ export function NativeChatPane({
         return;
       }
       attachments.fail('请先选择或新建一个会话后再添加附件。');
-      return;
-    }
-    if (!canSend) {
-      attachments.fail('当前会话暂时不可发送，请稍候再添加附件。');
       return;
     }
     attachments.choose(files);
@@ -811,14 +842,29 @@ export function NativeChatPane({
     }
   };
 
-  const send = async (fork = false, inheritSettings = false, overridePrompt?: string) => {
+  const send = async (
+    fork = false,
+    inheritSettings = false,
+    overridePrompt?: string,
+    overrideFiles?: typeof attachments.files,
+    forceNow = false,
+  ) => {
+    const isManualSubmit = overridePrompt === undefined && overrideFiles === undefined;
     const text = (overridePrompt ?? draft).trim();
-    const files = overridePrompt !== undefined ? [] : attachments.files;
+    const files = overrideFiles !== undefined ? overrideFiles : overridePrompt !== undefined ? [] : attachments.files;
     const startSession = active;
     const startSlot = nativeTurnSlot(startSession, pane.paneId);
+    if (!text && !files.length) return;
+    if (isManualSubmit && !fork && canQueueLocally) {
+      setLocalQueue((prev) => [...prev, { id: crypto.randomUUID(), slotKey: startSlot, text, files: [...files] }]);
+      setDraft('');
+      writeChatDraft(draftKey, '');
+      if (files.length) attachments.reset();
+      setSendError('');
+      return;
+    }
     if (
-      (!canSend && !(fork && info?.canFork && startSession)) ||
-      (!text && !files.length) ||
+      (!(forceNow ? canCompose : canSend) && !(fork && info?.canFork && startSession)) ||
       activeTurnsMap.has(startSlot) ||
       modelUpdate.current ||
       creatingSession
@@ -854,7 +900,7 @@ export function NativeChatPane({
     const originalFiles = [...files];
     const turnDraftKey = draftKey;
     if (overridePrompt === undefined) setDraft('');
-    if (originalFiles.length) attachments.reset();
+    if (overrideFiles === undefined && originalFiles.length) attachments.reset();
     const accept = () => {
       if (accepted) return;
       accepted = true;
@@ -874,8 +920,13 @@ export function NativeChatPane({
         fork,
         canWriteMemory && memoryWrite,
         inheritSettings || desktopSync
-          ? {}
-          : { model: selectedModel?.id, effort: selectedEffort?.id, permission },
+          ? (selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {})
+          : {
+              model: selectedModel?.id,
+              effort: selectedEffort?.id,
+              permission,
+              ...(selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {}),
+            },
         controller.signal,
         (event) => {
           if (event.type === 'session') {
@@ -885,10 +936,19 @@ export function NativeChatPane({
               const oldSlot = activeSlot;
               activeSlot = upstream;
               defaultNativeRegistry.migrateTurn(scopeKey, oldSlot, activeSlot);
+              setLocalQueue((prev) =>
+                prev.some((item) => item.slotKey === oldSlot)
+                  ? prev.map((item) => (item.slotKey === oldSlot ? { ...item, slotKey: activeSlot } : item))
+                  : prev,
+              );
             }
             const entry = cache.get(upstream);
             if (entry) entry.stale = true;
             if (upstream !== startSession) {
+              if (startSession) {
+                const prevEntry = cache.get(startSession);
+                if (prevEntry) prevEntry.busy = false;
+              }
               const target = storage + 'draft.thread:' + upstream;
               writeChatDraft(target + '.model', modelChoice);
               writeChatDraft(target + '.effort', effortChoice);
@@ -900,10 +960,16 @@ export function NativeChatPane({
               currentSelection.current = upstream;
             }
           }
-          if (event.type === 'accepted' || event.type === 'queued' || event.type === 'delta') accept();
+          if (event.type === 'accepted' || event.type === 'queued' || event.type === 'delta' || event.type === 'trace') accept();
           if (event.type === 'queued') queued = true;
           if (event.type === 'delta') {
             defaultNativeRegistry.appendDelta(scopeKey, activeSlot, event.text);
+            if (isViewingTurn()) {
+              setHistory((previous) => previous.map((row) => (row.id === id ? { ...answer } : row)));
+            }
+          }
+          if (event.type === 'trace') {
+            defaultNativeRegistry.applyTrace(scopeKey, activeSlot, event.step, Boolean(event.append));
             if (isViewingTurn()) {
               setHistory((previous) => previous.map((row) => (row.id === id ? { ...answer } : row)));
             }
@@ -1011,6 +1077,24 @@ export function NativeChatPane({
     }
   };
 
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  useEffect(() => {
+    if (busy || !canSend || !slotQueue.length) return;
+    const next = slotQueue[0]!;
+    const sendNext = () => {
+      interjectingRef.current = false;
+      setLocalQueue((prev) => prev.filter((item) => item.id !== next.id));
+      void sendRef.current(false, false, next.text, next.files);
+    };
+    if (interjectingRef.current) {
+      // 给服务端中断回调留出释放会话锁与子进程的时间，避免插话并发触发兜底新建会话。
+      const timer = setTimeout(sendNext, 350);
+      return () => clearTimeout(timer);
+    }
+    sendNext();
+  }, [busy, canSend, slotQueue]);
+
   const newDesktopTasks = sharedDesktopBaseline
     ? info?.items.filter((session) => session.workBuddySource === 'desktop' && !sharedDesktopBaseline.has(session.id)) ??
       []
@@ -1078,7 +1162,9 @@ export function NativeChatPane({
 
   const activeWorktreeCwd = pane.worktreeCwd || currentSession?.cwd || undefined;
   const headerModelLabel =
-    effectiveModel?.label || currentSession?.model || settings?.defaultModel || '';
+    effectiveModel?.label ||
+    formatModelLabel(currentSession?.model || settings?.defaultModel) ||
+    '';
   const currentAgentMeta = useMemo(
     () => agents.find((item) => item.id === agentId) ?? { id: agentId, name: agentName },
     [agentId, agentName, agents],
@@ -1141,6 +1227,12 @@ export function NativeChatPane({
                 onCreatedIsolatedWorktree(pane.paneId, created.path);
               }}
             />
+            <ChatAccountBadge
+              agentId={agentId}
+              selectedProfileId={selectedAccountProfileId}
+              onSelectProfile={handleSelectAccountProfile}
+              disabled={busy}
+            />
           </div>
           <div className="chat-pane__head-actions">
             {splitMode !== '1' && isFocused && (
@@ -1187,12 +1279,6 @@ export function NativeChatPane({
             )}
           </div>
         </div>
-        <span className="chat-page__subtitle">
-          {currentSession?.title ? `${currentSession.title} · ` : ''}
-          {pane.worktreeCwd ? '独立隔离 Worktree · ' : ''}
-          {info?.detail ?? (checking ? '正在读取会话…' : '')}
-          {desktopSync ? ' · 正在同步 DSH 原会话' : info?.autoMcp ? ' · Daxe MCP 自动配置' : ''}
-        </span>
       </header>
 
       {isFocused && (sharedDesktopBaseline || sharedDesktopLaunchError) && info?.canOpenDesktopTask && (
@@ -1316,10 +1402,6 @@ export function NativeChatPane({
             {attachments.error}
           </p>
         )}
-        {info?.mode === 'managed' &&
-          attachments.files.some(
-            (file) => file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(file.name),
-          ) && <p className="chat-page__hint">远端需要支持图片的桥接插件才能领取这条消息。</p>}
         {hasQueuedMessages && (
           <p className="chat-page__hint" role="status">
             {info?.mode === 'managed' && !canQueue
@@ -1332,13 +1414,8 @@ export function NativeChatPane({
             {desktopSync ? 'DSH' : agentName || '智能体'} 正在处理当前回合。排队消息沿用原会话的模型、档位和权限。
           </p>
         )}
-        {((otherClientBusy && !canQueue) || conflict) && (
+        {((otherClientBusy && !canQueue && Boolean(info?.canFork)) || conflict) && (
           <div className="chat-page__options">
-            {otherClientBusy && !hasQueuedMessages && conflict !== 'running' && (
-              <span className="chat-page__hint" role="status">
-                原会话正在运行，草稿已保留。
-              </span>
-            )}
             {conflict === 'writer' && (
               <span className="chat-page__hint">要续接原会话，请完全退出 Codex 桌面客户端后重试。</span>
             )}
@@ -1367,22 +1444,92 @@ export function NativeChatPane({
         {attachments.files.length > 0 && (
           <ul className="chat-attachment-drafts" aria-label="待发送附件">
             {attachments.files.map((file, index) => (
-              <li key={`${file.name}-${index}`}>
-                <span>{file.name}</span>
-                <button
-                  type="button"
-                  aria-label={`移除 ${file.name}`}
-                  disabled={busy}
-                  onClick={() => attachments.remove(index)}
-                >
-                  ×
-                </button>
-              </li>
+              <DraftAttachmentItem
+                key={`${file.name}-${file.size}-${index}`}
+                file={file}
+                onRemove={() => attachments.remove(index)}
+              />
             ))}
           </ul>
         )}
+        {slotQueue.length > 0 && (
+          <div className="chat-page__local-queue" role="status">
+            {slotQueue.map((item) => (
+              <div key={item.id} className="chat-queue-item" data-queue-item-id={item.id}>
+                <span className="chat-queue-item__badge">排队中</span>
+                <span
+                  className="chat-queue-item__text"
+                  title={item.text || `附件（${item.files.length} 个）`}
+                >
+                  {item.text || `附件（${item.files.length} 个）`}
+                  {item.text && item.files.length > 0 ? ` · ${item.files.length} 个附件` : ''}
+                </span>
+                <div className="chat-queue-item__actions" aria-label="排队消息操作">
+                  <button
+                    type="button"
+                    className="chat-queue-item__btn"
+                    title="编辑（放回输入框修改）"
+                    aria-label="编辑排队消息"
+                    onClick={() => {
+                      const nextDraft = draft.trim()
+                        ? item.text
+                          ? `${draft}\n\n${item.text}`
+                          : draft
+                        : item.text;
+                      setDraft(nextDraft);
+                      writeChatDraft(draftKey, nextDraft);
+                      if (item.files.length > 0) {
+                        attachments.choose([...attachments.files, ...item.files]);
+                      }
+                      setLocalQueue((prev) => prev.filter((q) => q.id !== item.id));
+                      setTimeout(() => composerInputRef.current?.focus(), 0);
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M11.6 2.2a1.6 1.6 0 0 1 2.2 2.2L5.5 12.7 2.4 13.6l.9-3.1 8.3-8.3Z" />
+                      <path d="M10.2 3.6 12.4 5.8" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-queue-item__btn is-interject"
+                    title={busy ? '插话（中断当前回复并立即发送）' : '立即发送'}
+                    aria-label={busy ? '插话并立即发送' : '立即发送'}
+                    onClick={() => {
+                      if (!busy) {
+                        setLocalQueue((prev) => prev.filter((q) => q.id !== item.id));
+                        void send(false, false, item.text, item.files, true);
+                        return;
+                      }
+                      // 置顶到队列首位，中断当前回合后等待服务端释放锁再由队列 effect 自动发送
+                      interjectingRef.current = true;
+                      setLocalQueue((prev) => [item, ...prev.filter((q) => q.id !== item.id)]);
+                      activeTurnsMap.get(slotRef.current)?.controller.abort();
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M9.1 1.8 3.6 9h4.1l-.8 5.2L12.4 7H8.3l.8-5.2Z" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-queue-item__btn is-danger"
+                    title="取消排队"
+                    aria-label="取消排队"
+                    onClick={() => setLocalQueue((prev) => prev.filter((q) => q.id !== item.id))}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+                      <path d="M4 4l8 8M12 4l-8 8" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="chat-page__composer-box">
           <textarea
+            ref={composerInputRef}
             className="chat-page__input"
             rows={splitMode === '4' ? 2 : 4}
             placeholder={
@@ -1394,7 +1541,6 @@ export function NativeChatPane({
             }
             aria-label="输入消息"
             value={draft}
-            disabled={busy}
             maxLength={40_000}
             onChange={(event) => {
               const value = event.target.value;
@@ -1416,7 +1562,7 @@ export function NativeChatPane({
           />
           <div className="chat-page__composer-toolbar">
             {desktopSync && <span className="chat-page__hint">沿用 DSH 桌面端的模型和权限</span>}
-            {!desktopSync && info?.canSend && (active || hasDraftSession) && (
+            {!desktopSync && info?.canSend && (active || hasDraftSession || info?.canCreate) && (
               <div className="chat-page__model-settings">
                 <label>
                   <span>模型</span>
@@ -1438,15 +1584,13 @@ export function NativeChatPane({
                         ? '沿用 WorkBuddy 默认模型'
                         : !settingsScope
                           ? '沿用智能体配置'
-                          : settingsScope === 'session' && !active
-                            ? '建立会话后可选'
-                            : inheritedModel
-                              ? models.find(({ id }) => id === inheritedModel)?.label ?? inheritedModel
-                              : '沿用当前设置'}
+                          : inheritedModel
+                            ? `${formatModelLabel(inheritedModel, models.find(({ id }) => id === inheritedModel)?.label)}（默认）`
+                            : '沿用当前设置'}
                     </option>
                     {unavailableModel && !models.some(({ id }) => id === modelOverride) && (
                       <option value={modelOverride!} disabled>
-                        {modelOverride}（不可用）
+                        {formatModelLabel(modelOverride)}（不可用）
                       </option>
                     )}
                     {(() => {
@@ -1540,27 +1684,42 @@ export function NativeChatPane({
               <button
                 type="button"
                 className="chat-page__add-file"
-                disabled={!canSend || busy}
+                disabled={!info?.canSend || (!active && !hasDraftSession && !info?.canCreate) || creatingSession}
                 onClick={attachments.open}
               >
                 添加附件
               </button>
               {busy ? (
-                <button
-                  className="chat-page__send is-stop"
-                  type="button"
-                  onClick={() => activeTurnsMap.get(slotRef.current)?.controller.abort()}
-                >
-                  停止
-                </button>
+                <>
+                  {(draft.trim() || attachments.files.length > 0) && canQueueLocally && (
+                    <button
+                      className="chat-page__send"
+                      type="button"
+                      onClick={() => void send()}
+                    >
+                      排队发送
+                    </button>
+                  )}
+                  <button
+                    className="chat-page__send is-stop"
+                    type="button"
+                    onClick={() => activeTurnsMap.get(slotRef.current)?.controller.abort()}
+                  >
+                    停止
+                  </button>
+                </>
               ) : (
                 <button
                   className="chat-page__send"
                   type="button"
                   onClick={() => void send()}
-                  disabled={!canSend || (!draft.trim() && !attachments.files.length)}
+                  disabled={(!canSend && !canQueueLocally) || (!draft.trim() && !attachments.files.length)}
                 >
-                  {conflict === 'writer' || conflict === 'dsh-writer' ? '重试原会话' : '发送'}
+                  {conflict === 'writer' || conflict === 'dsh-writer'
+                    ? '重试原会话'
+                    : canQueueLocally
+                      ? '排队发送'
+                      : '发送'}
                 </button>
               )}
             </div>
@@ -1573,9 +1732,8 @@ export function NativeChatPane({
             </p>
           )}
         </div>
-        <div className="chat-page__hint chat-page__options">
-          <span>Enter 发送 · Shift+Enter 换行</span>
-          {canWriteMemory && (
+        {canWriteMemory && (
+          <div className="chat-page__hint chat-page__options" style={{ justifyContent: 'flex-end' }}>
             <label>
               <input
                 type="checkbox"
@@ -1585,8 +1743,8 @@ export function NativeChatPane({
               />{' '}
               允许本轮写入团队共享记忆
             </label>
-          )}
-        </div>
+          </div>
+        )}
       </footer>
     </section>
   );

@@ -2,10 +2,10 @@ import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
-  AntigravityAdapter, antigravityAcpTurn, type AgentRunInput, type AntigravityAdapterOptions, type NativeChatMessage, type NativeChatSnapshot,
-  type NativeChatSummary, type NativeChatTurn,
+  AntigravityAdapter, antigravityAcpTurn, formatToolTraceStep, mergeTraceStep, TURN_IDLE_MS, type AgentRunInput, type AntigravityAdapterOptions, type NativeChatMessage, type NativeChatSnapshot,
+  type NativeChatSummary, type NativeChatTraceStep, type NativeChatTurn,
   BoundedLru, fileSignature, iterateJsonlBackwards, iterateJsonlForwards,
 } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
@@ -29,7 +29,7 @@ const BRAIN_CACHE_MAX = 128;
 const BRAIN_TAIL_CHUNK_BYTES = 64 * 1024;
 const BRAIN_FOLDERS = ['antigravity', 'antigravity-cli'] as const;
 
-type BrainFile = { path: string; signature: string; mtimeIso: string };
+type BrainFile = { path: string; signature: string; mtimeIso: string; folder: (typeof BRAIN_FOLDERS)[number] };
 type BrainTailMessage = { message: NativeChatMessage; start: number };
 type BrainRecentEntry = {
   signature: string;
@@ -51,20 +51,134 @@ function brainFilePath(folder: string, id: string, home: string): string {
   return join(home, '.gemini', folder, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+function cleanBrainUserText(raw: string): string {
+  const closed = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(raw)?.[1];
+  let text = (closed ?? raw.replace(/^\s*<USER_REQUEST>\s*/, '')).trim();
+  const handoffMarker = '[当前用户新消息]';
+  const markerIdx = text.lastIndexOf(handoffMarker);
+  if (markerIdx >= 0 && text.startsWith('[接续历史会话 ')) {
+    text = text.slice(markerIdx + handoffMarker.length).trim();
+  } else if (text.startsWith('[接续历史会话 ')) {
+    // transcript.jsonl 可能会截断超长 USER_INPUT，导致末尾 [当前用户新消息] 和 </USER_REQUEST> 被裁掉；
+    // 此时提取原会话标题，避免把 "[接续历史会话 ..." 前缀当成新会话标题展示。
+    const headerMatch = /^\[接续历史会话\s+([^\r\n]+?)(?:，以下是最近对话上下文\]|\])/.exec(text);
+    if (headerMatch?.[1]?.trim()) {
+      text = headerMatch[1].trim();
+    }
+  }
+  text = text.replace(/\n*<project-memory>[\s\S]*?<\/project-memory>\s*/g, '').trim();
+  return text;
+}
+
+function unquoteArg(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed.trim();
+    } catch { /* keep trimmed */ }
+  }
+  return trimmed;
+}
+
+function extractBrainTraceSteps(row: Record<string, unknown>): NativeChatTraceStep[] {
+  if (row['type'] !== 'PLANNER_RESPONSE' || row['source'] !== 'MODEL') return [];
+  const steps: NativeChatTraceStep[] = [];
+  if (typeof row['thinking'] === 'string' && row['thinking'].trim()) {
+    steps.push({
+      kind: 'thinking',
+      label: '思考过程',
+      detail: row['thinking'].trim().slice(0, 1200),
+      status: 'done',
+    });
+  }
+  const toolCalls = Array.isArray(row['tool_calls']) ? row['tool_calls'] : [];
+  for (const tc of toolCalls) {
+    if (!tc || typeof tc !== 'object') continue;
+    const item = tc as { name?: unknown; args?: Record<string, unknown> };
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!name || name === 'update_focus' || name === 'update_steps') continue;
+    const args = item.args && typeof item.args === 'object' ? item.args : {};
+    const pathVal = unquoteArg(args['Path'] ?? args['path']);
+    const fileLabel = pathVal ? basename(pathVal.replace(/\\/g, '/')) : '';
+    let label = `调用 ${name}`;
+    let detail: string | undefined;
+    if (name === 'read_file') {
+      label = fileLabel ? `读取 ${fileLabel}` : '读取文件';
+      const s = unquoteArg(args['StartLine']);
+      const e = unquoteArg(args['EndLine']);
+      detail = pathVal ? `${pathVal}${s ? ` (L${s}${e ? `-L${e}` : ''})` : ''}` : undefined;
+    } else if (name === 'edit_file') {
+      label = fileLabel ? `修改 ${fileLabel}` : '修改文件';
+      detail = pathVal || undefined;
+    } else if (name === 'write_file') {
+      label = fileLabel ? `写入 ${fileLabel}` : '写入文件';
+      detail = pathVal || undefined;
+    } else if (name === 'run_command') {
+      const summaryText = unquoteArg(args['toolSummary']);
+      const cmdText = unquoteArg(args['CommandLine']);
+      label = summaryText ? `执行命令 · ${summaryText}` : cmdText ? `执行命令 · ${cmdText.slice(0, 48)}` : '执行命令';
+      detail = cmdText ? cmdText.slice(0, 320) : undefined;
+    } else if (name === 'search_web') {
+      const q = unquoteArg(args['query']);
+      label = q ? `搜索网页 · ${q.slice(0, 48)}` : '搜索网页';
+    } else if (name === 'call_mcp_tool') {
+      const toolName = unquoteArg(args['ToolName']);
+      label = toolName ? `调用 MCP · ${toolName}` : '调用 MCP 工具';
+    }
+    steps.push({
+      kind: 'tool',
+      label,
+      ...(detail ? { detail } : {}),
+      toolName: name,
+      status: 'done',
+    });
+  }
+  return steps;
+}
+
 function brainRowMessage(id: string, row: Record<string, unknown>, start: number, mtimeIso: string):
   { message: NativeChatMessage; title?: string } | null {
   if (row['type'] === 'USER_INPUT' && row['source'] === 'USER_EXPLICIT' && typeof row['content'] === 'string') {
-    const text = (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row['content'])?.[1] ?? row['content']).trim();
-    if (!text) return null;
+    const text = cleanBrainUserText(row['content']);
+    const media = Array.isArray(row['media']) ? row['media'] : [];
+    const imagePaths = media
+      .filter((item): item is { mime_type?: unknown; uri?: unknown } => Boolean(item && typeof item === 'object'))
+      .filter(
+        (item) =>
+          typeof item.uri === 'string' &&
+          item.uri.trim().length > 0 &&
+          (typeof item.mime_type !== 'string' || item.mime_type.startsWith('image/')),
+      )
+      .map((item) => (item.uri as string).trim());
+    if (!text && !imagePaths.length) return null;
     return {
-      message: { id: `${id}:${start}`, role: 'user', content: text, status: 'done', createdAt: mtimeIso },
-      title: text.split(/\r?\n/, 1)[0]!.slice(0, 80),
+      message: {
+        id: `${id}:${start}`,
+        role: 'user',
+        content: text,
+        status: 'done',
+        createdAt: typeof row['created_at'] === 'string' ? row['created_at'] : mtimeIso,
+        ...(imagePaths.length ? { imagePaths } : {}),
+      },
+      title: (text || '图片消息').split(/\r?\n/, 1)[0]!.slice(0, 80),
     };
   }
   if (row['type'] === 'PLANNER_RESPONSE' && row['status'] === 'DONE' && row['source'] === 'MODEL' && typeof row['content'] === 'string') {
     const text = row['content'].trim();
     if (!text) return null;
-    return { message: { id: `${id}:${start}`, role: 'assistant', content: text, status: 'done', createdAt: mtimeIso } };
+    const ownTrace = extractBrainTraceSteps(row);
+    return {
+      message: {
+        id: `${id}:${start}`,
+        role: 'assistant',
+        content: text,
+        status: 'done',
+        createdAt: typeof row['created_at'] === 'string' ? row['created_at'] : mtimeIso,
+        ...(ownTrace.length ? { trace: ownTrace } : {}),
+      },
+    };
   }
   return null;
 }
@@ -111,17 +225,28 @@ async function resolveBrainFile(id: string, defaultCwd: string, home: string):
     if (!info?.isFile()) continue;
     const summary = await readNativeBrainSummary(id, path, defaultCwd);
     if (summary) {
-      return { file: { path, signature: fileSignature(info), mtimeIso: info.mtime.toISOString() }, summary };
+      return { file: { path, signature: fileSignature(info), mtimeIso: info.mtime.toISOString(), folder }, summary };
     }
   }
   return undefined;
 }
 
-async function scanBrainTail(file: string, id: string, limit: number, endOffset: number | undefined, mtimeIso: string): Promise<BrainScan> {
+async function scanBrainTail(
+  file: string,
+  id: string,
+  limit: number,
+  endOffset: number | undefined,
+  mtimeIso: string,
+  includeLiveTail = false,
+): Promise<BrainScan> {
   const messages: BrainTailMessage[] = [];
   const want = Math.max(1, Math.floor(limit));
   let earliestLineStart: number | undefined;
   let reachedStart = false;
+  const liveTailStepsReverse: NativeChatTraceStep[] = [];
+  let liveTailStart: number | undefined;
+  let seenAnyVisible = false;
+
   for await (const line of iterateJsonlBackwards(file, { endOffset, chunkBytes: BRAIN_TAIL_CHUNK_BYTES })) {
     earliestLineStart = line.start;
     if (line.start === 0) reachedStart = true;
@@ -129,9 +254,55 @@ async function scanBrainTail(file: string, id: string, limit: number, endOffset:
     let row: Record<string, unknown>;
     try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { continue; }
     const parsed = brainRowMessage(id, row, line.start, mtimeIso);
-    if (!parsed) continue;
-    messages.push({ message: parsed.message, start: line.start });
-    if (messages.length >= want) break;
+    if (parsed) {
+      if (!seenAnyVisible && includeLiveTail && liveTailStepsReverse.length > 0) {
+        const liveTrace = liveTailStepsReverse.slice().reverse().slice(-24);
+        messages.push({
+          message: {
+            id: `${id}:live`,
+            role: 'assistant',
+            content: '',
+            status: 'streaming',
+            createdAt: mtimeIso,
+            trace: liveTrace,
+          },
+          start: liveTailStart ?? line.start,
+        });
+      }
+      seenAnyVisible = true;
+      messages.push({ message: parsed.message, start: line.start });
+      if (messages.length >= want) break;
+      continue;
+    }
+    const stepTrace = extractBrainTraceSteps(row);
+    if (!stepTrace.length) continue;
+    if (!seenAnyVisible && includeLiveTail) {
+      liveTailStart = line.start;
+      for (let i = stepTrace.length - 1; i >= 0; i--) {
+        liveTailStepsReverse.push(stepTrace[i]!);
+      }
+    } else if (seenAnyVisible) {
+      const latest = messages[messages.length - 1];
+      if (latest && latest.message.role === 'assistant') {
+        const existing = latest.message.trace ?? [];
+        if (existing.length < 30) {
+          latest.message.trace = [...stepTrace, ...existing].slice(-30);
+        }
+      }
+    }
+  }
+  if (!seenAnyVisible && includeLiveTail && liveTailStepsReverse.length > 0) {
+    messages.push({
+      message: {
+        id: `${id}:live`,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        createdAt: mtimeIso,
+        trace: liveTailStepsReverse.slice().reverse().slice(-24),
+      },
+      start: liveTailStart ?? 0,
+    });
   }
   return {
     messages, exhausted: reachedStart || messages.length < want,
@@ -139,19 +310,51 @@ async function scanBrainTail(file: string, id: string, limit: number, endOffset:
   };
 }
 
-async function ensureBrainTail(file: string, id: string, entry: BrainRecentEntry, want: number, mtimeIso: string): Promise<void> {
+async function ensureBrainTail(
+  file: string,
+  id: string,
+  entry: BrainRecentEntry,
+  want: number,
+  mtimeIso: string,
+  includeLiveTail = false,
+): Promise<void> {
   while (entry.messages.length < want && !entry.exhausted) {
     const need = want - entry.messages.length;
+    const isFirstChunk = entry.messages.length === 0;
     const endOffset = entry.messages.length ? entry.messages[0]!.start : (await stat(file)).size;
-    const scan = await scanBrainTail(file, id, need, endOffset, mtimeIso);
+    const scan = await scanBrainTail(file, id, need, endOffset, mtimeIso, isFirstChunk && includeLiveTail);
     const older = scan.messages.slice().reverse();
     if (older.length) entry.messages = [...older, ...entry.messages];
     if (scan.exhausted || older.length === 0) entry.exhausted = true;
   }
 }
 
+const BRAIN_ACTIVE_WINDOW_MS = 3 * 60_000;
+
+async function isBrainTranscriptActivelyRunning(file: string, mtimeIso: string): Promise<boolean> {
+  const mtimeMs = Date.parse(mtimeIso);
+  if (!Number.isFinite(mtimeMs) || Date.now() - mtimeMs > BRAIN_ACTIVE_WINDOW_MS) return false;
+  try {
+    for await (const line of iterateJsonlBackwards(file, { chunkBytes: 16 * 1024 })) {
+      if (!line.text.trim()) continue;
+      let row: Record<string, unknown>;
+      try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { return false; }
+      const type = row['type'];
+      if (type === 'PLANNER_RESPONSE') {
+        const hasToolCalls = Array.isArray(row['tool_calls']) && row['tool_calls'].length > 0;
+        return row['status'] !== 'DONE' || hasToolCalls;
+      }
+      if (type === 'USER_INPUT' || type === 'GENERIC') return true;
+      return row['status'] !== 'DONE';
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function readNativeBrainTranscript(id: string, defaultCwd: string, home = homedir()):
-  Promise<{ summary: NativeChatSummary; messages: NativeChatMessage[] } | undefined> {
+  Promise<{ summary: NativeChatSummary; messages: NativeChatMessage[]; file: BrainFile } | undefined> {
   if (!UUID_RE.test(id)) return undefined;
   const resolved = await resolveBrainFile(id, defaultCwd, home);
   if (!resolved) return undefined;
@@ -166,7 +369,7 @@ async function readNativeBrainTranscript(id: string, defaultCwd: string, home = 
     }
   } catch { return undefined; }
   if (!messages.length) return undefined;
-  return { summary: resolved.summary, messages };
+  return { summary: resolved.summary, messages, file: resolved.file };
 }
 
 export async function listNativeBrainSummaries(defaultCwd: string, home = homedir()): Promise<NativeChatSummary[]> {
@@ -245,11 +448,14 @@ export class AntigravityChat {
       return { session, messages: JSON.parse(messages) as NativeChatMessage[], busy: pending.has(this.key(id)) };
     }
     if (!UUID_RE.test(id)) throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
-    const busy = pending.has(this.key(id));
+    let busy = pending.has(this.key(id));
     if (typeof latestLimit !== 'number' && !cursor) {
       const nativeChat = await readNativeBrainTranscript(id, this.cwd, this.home);
       if (!nativeChat || !this.acceptCwd(nativeChat.summary.cwd)) {
         throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
+      }
+      if (!busy && nativeChat.file.folder === 'antigravity') {
+        busy = await isBrainTranscriptActivelyRunning(nativeChat.file.path, nativeChat.file.mtimeIso);
       }
       return { session: nativeChat.summary, messages: nativeChat.messages, busy };
     }
@@ -272,12 +478,16 @@ export class AntigravityChat {
         ...(scan.messages.length > limit && page.length ? { historyCursor: `o:${page[0]!.start}` } : {}),
       };
     }
+    if (!busy && resolved.file.folder === 'antigravity') {
+      busy = await isBrainTranscriptActivelyRunning(resolved.file.path, resolved.file.mtimeIso);
+    }
     let entry = brainRecentCache.get(resolved.file.path);
-    if (entry?.signature !== resolved.file.signature) {
-      entry = { signature: resolved.file.signature, messages: [], exhausted: false };
+    const cacheSig = `${resolved.file.signature}:${busy ? '1' : '0'}`;
+    if (entry?.signature !== cacheSig) {
+      entry = { signature: cacheSig, messages: [], exhausted: false };
       brainRecentCache.set(resolved.file.path, entry);
     }
-    await ensureBrainTail(resolved.file.path, id, entry, limit + 1, resolved.file.mtimeIso);
+    await ensureBrainTail(resolved.file.path, id, entry, limit + 1, resolved.file.mtimeIso, busy);
     const total = entry.messages.length;
     const page = entry.messages.slice(Math.max(0, total - limit));
     return {
@@ -329,18 +539,27 @@ export class AntigravityChat {
         if (finished && key) pending.delete(key);
       });
     };
-    const onConversationId = (id: string) => {
-      if (previous || announced || !id || id.length > 160 || pending.has(this.key(id))) return;
-      const title = input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160);
-      const saved = this.db.sqlite.prepare('INSERT OR IGNORE INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?)')
-        .run(id, this.agentId, title, cwd, createdAt, JSON.stringify([
-          { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
-        ]));
-      if (!saved.changes) return;
-      key = this.key(id);
+    const releaseAndSwitchPending = (nextId: string) => {
+      const nextKey = this.key(nextId);
+      if (key && key !== nextKey) pending.delete(key);
+      key = nextKey;
       pending.add(key);
+    };
+    const onConversationId = (id: string) => {
+      if ((!continuedInNewSession && previous) || announced || !id || id.length > 160 || pending.has(this.key(id))) return;
+      const title = (continuedInNewSession ? previous?.session.title : undefined)
+        ?? input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160);
+      const initialMessages: NativeChatMessage[] = [
+        ...(continuedInNewSession ? (previous?.messages ?? []) : []),
+        { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
+      ];
+      const saved = this.db.sqlite.prepare('INSERT OR IGNORE INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?)')
+        .run(id, this.agentId, title, cwd, createdAt, JSON.stringify(initialMessages));
+      if (!saved.changes) return;
+      releaseAndSwitchPending(id);
       input.onSession({ id, title, cwd, updatedAt: createdAt });
       announced = id;
+      sessionEmitted = true;
     };
     const options = {
       ...this.options, onProcess, onConversationId, cwd, conversationId: previous?.session.id, model: input.model ?? this.options.model,
@@ -348,18 +567,32 @@ export class AntigravityChat {
         permission === 'workspace-write' ? { mode: 'accept-edits', sandbox: true, skipPermissions: false } :
           permission === 'danger-full-access' ? { mode: 'default', sandbox: false, skipPermissions: true } : {}),
     } satisfies AntigravityAdapterOptions;
-    const signal = AbortSignal.any([input.signal, AbortSignal.timeout(input.timeoutMs ?? 10 * 60_000)]);
+    const signal = input.timeoutMs && input.timeoutMs > 0
+      ? AbortSignal.any([input.signal, AbortSignal.timeout(input.timeoutMs)])
+      : input.signal;
     const createdAt = new Date().toISOString();
     let response = '';
+    let trace: NativeChatTraceStep[] = [];
     let sessionEmitted = false;
     let acceptedEmitted = false;
+    let continuedInNewSession = false;
     const emitSession = (sessionId: string) => {
-      if (sessionEmitted || announced === sessionId || !sessionId || sessionId.length > 160 || (previous && sessionId !== previous.session.id)) return;
+      if (sessionEmitted || announced === sessionId || !sessionId || sessionId.length > 160 || (!continuedInNewSession && previous && sessionId !== previous.session.id)) return;
       sessionEmitted = true;
+      const title = previous?.session.title ?? input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160);
+      if (continuedInNewSession && previous && sessionId !== previous.session.id) {
+        releaseAndSwitchPending(sessionId);
+        this.db.sqlite.prepare('INSERT OR IGNORE INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?)')
+          .run(sessionId, this.agentId, title, cwd, createdAt, JSON.stringify([
+            ...previous.messages,
+            { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
+          ]));
+        announced = sessionId;
+      }
       input.onSession({
         id: sessionId,
         cwd,
-        title: previous?.session.title ?? input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160),
+        title,
         updatedAt: new Date().toISOString(),
       });
     };
@@ -373,6 +606,11 @@ export class AntigravityChat {
       response += text;
       input.onDelta(text);
     };
+    const onTrace = (step: NativeChatTraceStep, opts?: { append?: boolean }) => {
+      emitAccepted();
+      trace = mergeTraceStep(trace, step, opts);
+      input.onTrace?.(step, opts);
+    };
     try {
       const acpTurn: NativeChatTurn = {
         ...input,
@@ -381,24 +619,50 @@ export class AntigravityChat {
         onSession: (s) => emitSession(s.id),
         onAccepted: () => emitAccepted(),
         onDelta,
+        onTrace,
       };
-      const id = input.memory?.teamMemory || input.images?.length
-        ? await antigravityAcpTurn(options, acpTurn)
-        : await this.sendHeadless(options, input.prompt, signal, {
-            onDelta,
-            onAccepted: emitAccepted,
-            onProgress: input.onProgress,
-            onSessionId: emitSession,
-          });
+      const runWithOptions = (turnOptions: typeof options, turnPrompt: string) =>
+        input.memory?.teamMemory || input.images?.length
+          ? antigravityAcpTurn(turnOptions, { ...acpTurn, sessionId: turnOptions.conversationId, prompt: turnPrompt })
+          : this.sendHeadless(turnOptions, turnPrompt, signal, {
+              onDelta,
+              onTrace,
+              onAccepted: emitAccepted,
+              onProgress: input.onProgress,
+              onSessionId: emitSession,
+            });
+      let id: string | undefined;
+      try {
+        id = await runWithOptions(options, input.prompt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Antigravity 桌面端会话归属 app data dir "antigravity"，CLI 无法直接 resume 时自动携带最近上下文新建续接会话。
+        if (!signal.aborted && previous?.session.id && /belongs to another app|cannot be loaded or resumed here|Session not found/i.test(msg)) {
+          continuedInNewSession = true;
+          response = '';
+          const recentHistory = previous.messages
+            .slice(-8)
+            .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 1200)}`)
+            .join('\n\n');
+          const handoffPrompt = recentHistory
+            ? `[接续历史会话 ${previous.session.title || previous.session.id}，以下是最近对话上下文]\n${recentHistory}\n\n[当前用户新消息]\n${input.prompt}`
+            : input.prompt;
+          id = await runWithOptions({ ...options, conversationId: undefined }, handoffPrompt);
+        } else {
+          throw err;
+        }
+      }
       signal.throwIfAborted();
-      if (!id || id.length > 160 || (previous && id !== previous.session.id) || (announced && id !== announced)) {
+      if (!id || id.length > 160 || (!continuedInNewSession && previous && id !== previous.session.id) || (!continuedInNewSession && announced && id !== announced)) {
         throw new Error('Antigravity 没有返回可续接的会话回执');
       }
       const updatedAt = new Date().toISOString();
       const session = { id, cwd, title: previous?.session.title ?? input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160), updatedAt };
+      const finalizedTrace = trace.map((step) => step.status === 'running' ? { ...step, status: 'done' as const } : step);
       const messages: NativeChatMessage[] = [...(previous?.messages ?? []),
         { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
-        ...(response ? [{ id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt }] : []),
+        ...(response || finalizedTrace.length ? [{ id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt,
+          ...(finalizedTrace.length ? { trace: finalizedTrace } : {}) }] : []),
       ];
       if (previous && this.db.sqlite.prepare('SELECT 1 FROM native_agent_chat WHERE id=? AND agent_id=?').get(id, this.agentId)) {
         this.db.sqlite.prepare('UPDATE native_agent_chat SET messages=?,updated_at=? WHERE id=? AND agent_id=?')
@@ -424,6 +688,7 @@ export class AntigravityChat {
     signal: AbortSignal,
     callbacks: {
       onDelta: (text: string) => void;
+      onTrace?: NativeChatTurn['onTrace'];
       onAccepted?: NativeChatTurn['onAccepted'];
       onProgress?: NativeChatTurn['onProgress'];
       onSessionId?: (id: string) => void;
@@ -431,7 +696,7 @@ export class AntigravityChat {
   ) {
     const runId = randomUUID();
     const adapter = new AntigravityAdapter(options);
-    const toolNames = new Map<string, string>();
+    const toolMeta = new Map<string, { name: string; args?: unknown }>();
     let accepted = false;
     const markAccepted = () => {
       if (accepted) return;
@@ -439,6 +704,7 @@ export class AntigravityChat {
       callbacks.onAccepted?.();
     };
     let error = '';
+    let streamedText = false;
     const turn: AgentRunInput = { runId, prompt, signal, heartbeat: () => {}, emit: event => {
       const convId = adapter.conversationId(runId);
       if (convId) callbacks.onSessionId?.(convId);
@@ -448,16 +714,36 @@ export class AntigravityChat {
       }
       if (event.type === 'tool_call') {
         markAccepted();
-        toolNames.set(event.payload.callId, event.payload.name);
+        toolMeta.set(event.payload.callId, { name: event.payload.name, args: event.payload.arguments });
         callbacks.onProgress?.({ kind: 'tool', detail: `${event.payload.name} (running)` });
+        callbacks.onTrace?.(formatToolTraceStep({
+          id: event.payload.callId,
+          toolName: event.payload.name,
+          args: event.payload.arguments,
+          status: 'running',
+        }));
       }
       if (event.type === 'tool_result') {
-        const name = toolNames.get(event.payload.callId) ?? 'tool';
+        const meta = toolMeta.get(event.payload.callId);
+        const name = meta?.name ?? 'tool';
         callbacks.onProgress?.({ kind: 'tool', detail: `${name} (${event.payload.ok ? 'done' : 'error'})` });
+        callbacks.onTrace?.(formatToolTraceStep({
+          id: event.payload.callId,
+          toolName: name,
+          args: meta?.args,
+          status: event.payload.ok ? 'done' : 'error',
+        }));
       }
       if (event.type === 'text') {
         markAccepted();
+        streamedText ||= Boolean(event.payload.text);
         callbacks.onProgress?.({ kind: 'text' });
+        callbacks.onDelta(event.payload.text);
+      }
+      if (event.type === 'done' && !streamedText && event.payload.status === 'succeeded' &&
+          'text' in event.payload && typeof event.payload.text === 'string' && event.payload.text) {
+        markAccepted();
+        streamedText = true;
         callbacks.onDelta(event.payload.text);
       }
       if (event.type === 'error') error = event.payload.message;

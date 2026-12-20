@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
   grokAcpModels,
   grokAcpTurn,
+  mergeTraceStep,
   type GrokAcpProcessOptions,
   type NativeChatMessage,
   type NativeChatSettings,
   type NativeChatSnapshot,
   type NativeChatSummary,
+  type NativeChatTraceStep,
   type NativeChatTurn,
 } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
@@ -138,6 +140,7 @@ export class GrokChat {
       (input.prompt.trim().split(/\r?\n/, 1)[0]!.slice(0, 160) || 'Grok 会话');
     let sessionId = input.sessionId;
     let response = '';
+    let trace: NativeChatTraceStep[] = [];
     let announced = false;
     let accepted = false;
     const emitAccepted = (): void => {
@@ -184,6 +187,11 @@ export class GrokChat {
           response += text;
           input.onDelta(text);
         },
+        onTrace: (step, opts) => {
+          emitAccepted();
+          trace = mergeTraceStep(trace, step, opts);
+          input.onTrace?.(step, opts);
+        },
         onProgress: input.onProgress,
         onAccepted: emitAccepted,
       });
@@ -194,16 +202,16 @@ export class GrokChat {
       const userMessage: NativeChatMessage = {
         id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt,
       };
-      const messages = previous
-        ? [...previous.messages, userMessage, ...(response ? [{
+      const finalizedTrace = trace.map((step) => step.status === 'running' ? { ...step, status: 'done' as const } : step);
+      const assistantMessage = response || finalizedTrace.length
+        ? [{
             id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt,
-          }] : [])]
-        : [
-            userMessage,
-            ...(response ? [{
-              id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt,
-            }] : []),
-          ];
+            ...(finalizedTrace.length ? { trace: finalizedTrace } : {}),
+          }]
+        : [];
+      const messages = previous
+        ? [...previous.messages, userMessage, ...assistantMessage]
+        : [userMessage, ...assistantMessage];
       const existing = this.db.sqlite.prepare(
         'SELECT 1 FROM native_agent_chat WHERE id=? AND agent_id=?',
       ).get(sessionId, this.agentId);

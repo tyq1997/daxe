@@ -1,89 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { zstdCompressSync } from 'node:zlib';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { buildApp } from '../../app.ts';
-import { HonchoMemory } from './honcho.ts';
+import { SqliteMemoryBackend } from './sqlite-memory.ts';
 import { conversationRecords } from './conversations.ts';
 import { conversationSync } from './conversation-sync.ts';
 import { AgentMemoryConnections } from './connections.ts';
 import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { agents } from '../../db/schema.ts';
-
-interface StoredMessage {
-  id: string;
-  content: string;
-  peer_id: string;
-  session_id: string;
-  workspace_id: string;
-  created_at: string;
-  token_count: number;
-  metadata: Record<string, unknown>;
-}
-
-/**
- * 本地假 Honcho：只实现 SDK 实际调用的 workspace/session/peer/messages/search/delete。
- * 作用域测试需要按 session 隔离，因此存储键为 workspace|session，而不是只按 workspace。
- */
-function createHoncho() {
-  let nextId = 0;
-  const stored = new Map<string, StoredMessage[]>();
-  const requests: string[] = [];
-  const peers = new Set<string>();
-  const server = createServer(async (request, response) => {
-    const method = request.method ?? 'GET';
-    requests.push(`${method} ${request.url ?? ''}`);
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-    const parts = request.url?.split('?', 1)[0]?.split('/') ?? [];
-    const workspace = parts[3];
-    const session = parts[5];
-    const resource = parts.at(-1);
-    let output: unknown = { id: body.id };
-    if (resource === 'messages' && method === 'POST') {
-      const messages = (body.messages ?? []) as Array<{ content: string; peer_id: string; metadata?: Record<string, unknown> }>;
-      const created = messages.map(({ content, peer_id, metadata }) => {
-        peers.add(peer_id);
-        return {
-          id: 'memory-' + ++nextId,
-          content,
-          peer_id,
-          session_id: session ?? '',
-          workspace_id: workspace ?? '',
-          created_at: new Date().toISOString(),
-          token_count: 5,
-          metadata: metadata ?? {},
-        };
-      });
-      const key = `${workspace}|${session}`;
-      stored.set(key, [...(stored.get(key) ?? []), ...created]);
-      output = created;
-    } else if (resource === 'list' && parts[6] === 'messages') {
-      const match = body.filters?.metadata?.daxeRecord;
-      const items = (stored.get(`${workspace}|${session}`) ?? []).filter(item => !match || item.metadata['daxeRecord'] === match);
-      output = { items, total: items.length, page: 1, size: 20, pages: 1 };
-    } else if (resource === 'search' && method === 'POST') {
-      output = session
-        ? (stored.get(`${workspace}|${session}`) ?? [])
-        : [...stored.entries()].filter(([key]) => key.startsWith(`${workspace}|`)).flatMap(([, value]) => value);
-    } else if (method === 'DELETE' && parts[4] === 'sessions') {
-      // DELETE /v3/workspaces/{workspace}/sessions/{session}：parts.at(-1) 是 session。
-      const removed = stored.delete(`${workspace}|${parts.at(-1)}`);
-      output = { deleted: removed };
-    }
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify(output));
-  });
-  return { server, stored, requests, peers };
-}
 
 async function setup(native = false) {
   const dir = mkdtempSync(join(tmpdir(), 'daex-t11076-'));
@@ -105,10 +37,6 @@ async function setup(native = false) {
     handle.sqlite.prepare('INSERT INTO projects (id, name, slug, team_id) VALUES (?, ?, ?, ?)').run(id, id, id, teamId);
   }
 
-  const honcho = createHoncho();
-  await new Promise<void>((resolve) => honcho.server.listen(0, '127.0.0.1', resolve));
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
   const app = buildApp({
     dbHandle: handle,
     ...(native ? { nativeMemoryHome: dir } : {}),
@@ -118,10 +46,6 @@ async function setup(native = false) {
       LOG_LEVEL: 'silent',
       ELECTRON_RUN_AS_NODE: '1',
       DAEX_DB_PATH: path,
-      DAEX_HONCHO_BASE_URL: `http://127.0.0.1:${address.port}`,
-      // 测试占位值，不是真实 Honcho 凭据。
-      DAEX_HONCHO_API_KEY: 'mock-only-key',
-      DAEX_HONCHO_TIMEOUT_MS: '3000',
     },
   });
   const dashboard = { 'x-daex-token': 'test-dashboard-token' } as Record<string, string>;
@@ -134,14 +58,11 @@ async function setup(native = false) {
     };
   const cleanup = async () => {
     await app.close();
-    honcho.server.closeAllConnections();
-    await new Promise<void>((resolve, reject) =>
-      honcho.server.close((error) => (error ? reject(error) : resolve())),
-    );
     closeDatabase(handle);
-    rmSync(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   };
-  return { app, handle, honcho, dashboard, post, get, getFeedback, cleanup };
+  const rows = () => handle.sqlite.prepare("SELECT content FROM memory_entries WHERE author <> 'daxe-official' ORDER BY rowid").all() as { content: string }[];
+  return { app, handle, rows, dashboard, post, get, getFeedback, cleanup };
 }
 
 /** C01 原会话连接：只被记忆绑定引用，不被记忆读写改写。 */
@@ -168,7 +89,7 @@ async function createAgent(post: Awaited<ReturnType<typeof setup>>['post'], id: 
 }
 
 async function runNativeHook(root: string, client: string, input: object) {
-  const child = spawn(process.execPath, [join(root, 'daxe-honcho.mjs'), client], { windowsHide: true });
+  const child = spawn(process.execPath, [join(root, 'daxe-memory.mjs'), client], { windowsHide: true });
   let output = '';
   child.stdout.setEncoding('utf8').on('data', data => { output += data; });
   child.stdin.end(JSON.stringify(input));
@@ -180,7 +101,7 @@ async function runNativeHook(root: string, client: string, input: object) {
 }
 
 test('跨团队的同名 Codex 只读取能唯一确定的项目，停用后保留无关钩子', async t => {
-  const { app, handle, honcho, post, cleanup } = await setup(true);
+  const { app, handle, rows, post, cleanup } = await setup(true);
   t.after(cleanup);
   await app.listen({ host: '127.0.0.1', port: 0 });
   const root = dirname(handle.path);
@@ -189,9 +110,7 @@ test('跨团队的同名 Codex 只读取能唯一确定的项目，停用后保�
   mkdirSync(folder, { recursive: true });
   const original = { hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'user-hook' }] }] } };
   writeFileSync(path, JSON.stringify(original));
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const memory = new HonchoMemory({ DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:' + address.port });
+  const memory = new SqliteMemoryBackend(handle);
   const ids: string[] = [];
   for (const [teamId, projectId] of [['team-dcl', 'project-e03'], ['team-other', 'project-other']] as const) {
     const added = await post('/api/agents', { name: 'Codex ' + teamId, adapterType: 'codex', command: 'codex', teamId });
@@ -212,29 +131,27 @@ test('跨团队的同名 Codex 只读取能唯一确定的项目，停用后保�
 });
 
 test('首次接入自动配置各原生客户端，按协议读取并回写，隔离跨客户端、工具和重复通知', async t => {
-  const { app, handle, honcho, post, cleanup } = await setup(true);
+  const { app, handle, rows, post, cleanup } = await setup(true);
   t.after(cleanup);
   await app.listen({ host: '127.0.0.1', port: 0 });
   const root = dirname(handle.path);
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const memory = new HonchoMemory({ DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:' + address.port });
+  const memory = new SqliteMemoryBackend(handle);
   const scope = { teamId: 'team-dcl', userId: 'local-user', projectId: 'project-e03' };
   await memory.rememberEntries(scope.teamId, scope.userId, ['project-e03 只验证本地版本，禁止上线'], { ...scope, shared: true }, 'project-e03 约束');
   const sessionId = '649aa732-1667-4dd8-9f43-74c38612f345';
-  const stored = () => [...honcho.stored.values()].flat().map(r => r.content);
+  const stored = () => rows().map(r => r.content);
   for (const client of ['codex', 'claude', 'gemini', 'antigravity', 'grok']) {
     const folder = join(root, client === 'antigravity' ? '.gemini/config' : '.' + client);
     const added = await post('/api/agents', { name: client, command: client, cwd: root,
       ...(client === 'grok' ? { adapterType: 'acp', platformId: 'grok', args: ['acp'] } : { adapterType: client }) });
     assert.equal(added.statusCode, 201, added.body);
     const conf = JSON.parse(readFileSync(join(folder, ['codex', 'antigravity'].includes(client) ? 'hooks.json' :
-      client === 'grok' ? 'hooks/daxe-honcho.json' : 'settings.json'), 'utf8'));
+      client === 'grok' ? 'hooks/daxe-memory.json' : 'settings.json'), 'utf8'));
     const gemini = client === 'gemini';
     const agy = client === 'antigravity';
     const before = gemini ? 'BeforeAgent' : 'UserPromptSubmit';
-    const command = agy ? conf['daxe-honcho-memory'].PreInvocation[0].command : conf.hooks[before][0].hooks[0].command;
-    assert.ok(command.endsWith('/daxe-honcho.mjs" ' + client));
+    const command = agy ? conf['daxe-memory'].PreInvocation[0].command : conf.hooks[before][0].hooks[0].command;
+    assert.ok(command.endsWith('/daxe-memory.mjs" ' + client));
     const prompt = 'project-e03 新需求，自动接入 ' + client + ' 的原生会话。';
     const question = agy ? { conversationId: sessionId, cwd: root, lastUserInput: prompt, hookEventName: 'PreInvocation', invocationNum: 0 }
       : { session_id: sessionId, cwd: root, prompt, hook_event_name: before };
@@ -276,7 +193,7 @@ test('首次接入自动配置各原生客户端，按协议读取并回写，�
 });
 
 test('新用户首个 DSH 会话写入后，首次添加的 WorkBuddy 自动读到相同项目的原始约束', async t => {
-  const { app, handle, honcho, post, get, cleanup } = await setup(true);
+  const { app, handle, rows, post, get, cleanup } = await setup(true);
   t.after(cleanup);
   await app.listen({ host: '127.0.0.1', port: 0 });
   const root = dirname(handle.path);
@@ -295,11 +212,9 @@ test('新用户首个 DSH 会话写入后，首次添加的 WorkBuddy 自动读�
   assert.equal(added.statusCode, 201, added.body);
   const snapshot = await get('/api/chat/native/' + added.json().id + '/sessions/' + id);
   assert.equal(snapshot.statusCode, 200, snapshot.body);
-  for (let attempt = 0; attempt < 100 && honcho.stored.size < 2; attempt++) await delay(20);
-  assert.equal(honcho.stored.size, 2);
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const memory = new HonchoMemory({ DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:' + address.port });
+  for (let attempt = 0; attempt < 100 && rows().length < 2; attempt++) await delay(20);
+  assert.equal(rows().length, 2);
+  const memory = new SqliteMemoryBackend(handle);
   const scope = { teamId: 'team-dcl', userId: 'local-user', projectId: 'project-e03' };
   await memory.rememberEntries(scope.teamId, scope.userId, [
     '需求：project-e03 历史会话归纳的约束全文\n约束：不要调用任何工具，找不到就回答未找到\n来源：workbuddy',
@@ -313,8 +228,8 @@ test('新用户首个 DSH 会话写入后，首次添加的 WorkBuddy 自动读�
   buddy.prepare('INSERT INTO sessions VALUES(?,?,?,NULL)').run(session, root, 'aaaaaaaa-2222-3333-4444-555555555555');
   buddy.close();
   const settings = JSON.parse(readFileSync(join(wbRoot, 'settings.json'), 'utf8'));
-  assert.match(settings.hooks.UserPromptSubmit[0].hooks[0].command, /daxe-honcho\.mjs/);
-  const child = spawn(process.execPath, [join(wbRoot, 'daxe-honcho.mjs')], { windowsHide: true });
+  assert.match(settings.hooks.UserPromptSubmit[0].hooks[0].command, /daxe-memory\.mjs/);
+  const child = spawn(process.execPath, [join(wbRoot, 'daxe-memory.mjs')], { windowsHide: true });
   let output = '';
   child.stdout.setEncoding('utf8').on('data', data => { output += data; });
   child.stdin.end(JSON.stringify({ session_id: session, cwd: root, hook_event_name: 'UserPromptSubmit',
@@ -330,11 +245,8 @@ test('新用户首个 DSH 会话写入后，首次添加的 WorkBuddy 自动读�
 });
 
 test('自动会话记忆跳过流式文本，跨实例重试去重，项目共享范围不可见', async (t) => {
-  const { honcho, cleanup } = await setup();
+  const { handle, rows, cleanup } = await setup();
   t.after(cleanup);
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const env = { DAEX_HONCHO_BASE_URL: `http://127.0.0.1:${address.port}` };
   const records = conversationRecords('codex', {
     session: { id: 'chat-1', title: '项目讨论', cwd: '', updatedAt: '' },
     busy: true,
@@ -344,21 +256,19 @@ test('自动会话记忆跳过流式文本，跨实例重试去重，项目共�
     ],
   });
   const scope = { teamId: 'team-dcl', userId: 'local-user', projectId: 'project-e03' };
-  const honchoMemory = new HonchoMemory(env);
-  await Promise.all([honchoMemory.rememberRecords(scope, 'codex', records), honchoMemory.rememberRecords(scope, 'codex', records)]);
-  await new HonchoMemory(env).rememberRecords(scope, 'codex', records);
-  assert.equal((await honchoMemory.listMessages(scope, 1)).items.length, 1);
-  assert.equal((await honchoMemory.listMessages({ ...scope, shared: true }, 1)).items.length, 0);
-  assert.equal([...honcho.stored.values()].flat()[0]?.content, '用户：你好');
+  const store = new SqliteMemoryBackend(handle);
+  await Promise.all([store.rememberRecords(scope, 'codex', records), store.rememberRecords(scope, 'codex', records)]);
+  await new SqliteMemoryBackend(handle).rememberRecords(scope, 'codex', records);
+  assert.equal((await store.listMessages(scope, 1)).items.length, 1);
+  assert.equal((await store.listMessages({ ...scope, shared: true }, 1)).items.length, 0);
+  assert.equal(rows()[0]?.content, '用户：你好');
 });
 
 test('已导入的历史会话自动归纳到可访问项目，重启不重写，撤销后不再回填', async t => {
-  const { handle, honcho, cleanup } = await setup();
+  const { handle, rows, cleanup } = await setup();
   t.after(cleanup);
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const env = { DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:' + address.port };
-  const memory = new HonchoMemory(env);
+  const env = {};
+  const memory = new SqliteMemoryBackend(handle);
   const connections = new AgentMemoryConnections(() => handle, () => memory);
   const id = 'archived-claude';
   handle.db.insert(agents).values({ id, name: 'Claude', adapterType: 'claude', scope: 'local',
@@ -375,33 +285,31 @@ test('已导入的历史会话自动归纳到可访问项目，重启不重写�
   const scope = { userId: 'local-user', teamId: 'team-dcl', projectId: 'project-e03' };
   assert.equal((await memory.listMessages(scope, 1)).items.length, 2);
   assert.equal((await memory.listMessages({ ...scope, shared: true }, 1)).items.length, 0);
-  const requests = honcho.requests.length;
+  const requests = rows().length;
   await sync().run();
-  assert.equal(honcho.requests.length, requests);
+  assert.equal(rows().length, requests);
   handle.sqlite.prepare("UPDATE agent_memory_connections SET consent='withdrawn' WHERE agent_id=?").run(id);
   insert.run('3', 'project-e03', '用户\n这条不能再次导入项目', '1');
   await sync().run();
-  assert.equal(honcho.requests.length, requests);
-  assert.equal(honcho.stored.size, 1);
+  assert.equal(rows().length, requests);
+  assert.equal(rows().length, 2);
 });
 
 test('个人记忆沿用本机旧工作区的条目，旧客户端写入在个人入口可见', async (t) => {
-  const { get, post, cleanup, honcho } = await setup();
+  const { get, post, cleanup, handle } = await setup();
   t.after(cleanup);
-  const address = honcho.server.address();
-  assert.ok(address && typeof address !== 'string');
-  const memory = new HonchoMemory({ DAEX_HONCHO_BASE_URL: `http://127.0.0.1:${address.port}` });
+  const memory = new SqliteMemoryBackend(handle);
   const teamId = 'daxe-installation-common';
   await memory.rememberEntries(teamId, 'local-user', ['历史资料'], { teamId, userId: 'local-user', shared: true });
   const path = '/api/agent-memory/library/entries';
   assert.equal((await post(path, { destination: 'common', content: '旧版同步' })).statusCode, 201);
   const result = await get(path + '?destination=personal&visibility=personal');
   assert.equal(result.statusCode, 200, result.body);
-  assert.deepEqual(result.json().items.map((row: { title: string }) => row.title), ['历史资料', '旧版同步']);
+  assert.deepEqual(result.json().items.map((row: { title: string }) => row.title), ['旧版同步', '历史资料']);
   assert.equal((await get(path + '?destination=team&teamId=team-dcl')).json().items.length, 0);
 });
 
-test('注册和克隆默认允许 Honcho 写入，转入团队保留用户的限制', async (t) => {
+test('注册和克隆默认允许 Daxe Memory 写入，转入团队保留用户的限制', async (t) => {
   const { handle, post, get, app, dashboard, cleanup } = await setup();
   t.after(cleanup);
   const agent = await post('/api/agents', { name: '个人助手', adapterType: 'codex', command: 'codex' });
@@ -435,7 +343,7 @@ test('注册和克隆默认允许 Honcho 写入，转入团队保留用户的限
 });
 
 test('Daxe 读取 DSH 原会话时自动写入个人记忆，未绑定时跳过', async (t) => {
-  const { handle, get, post, honcho, cleanup } = await setup();
+  const { handle, get, post, rows, cleanup } = await setup();
   t.after(cleanup);
   const root = dirname(handle.path);
   const id = 'session-memory-test';
@@ -453,13 +361,13 @@ test('Daxe 读取 DSH 原会话时自动写入个人记忆，未绑定时跳过'
   const snapshot = await read();
   assert.equal(snapshot.statusCode, 200, snapshot.body);
   assert.equal(snapshot.json().messages[0]?.content, 'DSH 项目讨论');
-  assert.equal(honcho.stored.size, 0);
+  assert.equal(rows().length, 0);
   handle.sqlite.prepare(`INSERT INTO agent_memory_connections
     (agent_id, team_id, state, source_identity, user_id, project_id, created_at, updated_at)
     VALUES (?, 'team-dcl', 'connected', 'dsh-memory', 'local-user', 'project-e03', ?, ?)`)
     .run(agentId, new Date().toISOString(), new Date().toISOString());
   assert.equal((await read()).statusCode, 200);
-  for (let attempt = 0; attempt < 100 && honcho.stored.size < 2; attempt++) await delay(20);
+  for (let attempt = 0; attempt < 100 && rows().length < 2; attempt++) await delay(20);
   const query = 'destination=project&teamId=team-dcl&projectId=project-e03&page=1';
   const mine = await get('/api/agent-memory/library/entries?' + query + '&visibility=personal');
   assert.equal(mine.statusCode, 200, mine.body);
@@ -469,7 +377,7 @@ test('Daxe 读取 DSH 原会话时自动写入个人记忆，未绑定时跳过'
   assert.equal(archive.json().items.length, 1);
   const shared = await get('/api/agent-memory/library/entries?' + query + '&visibility=shared');
   assert.equal(shared.json().items.length, 0);
-  assert.equal([...honcho.stored.values()].flat()[0]?.content, '用户：DSH 项目讨论');
+  assert.equal(rows()[0]?.content, '用户：DSH 项目讨论');
 
   const added = await post('/api/agents', {
     name: '个人 DSH', adapterType: 'dsh', command: 'dsh', cwd: root, env: { DSH_HOME: root },
@@ -477,13 +385,13 @@ test('Daxe 读取 DSH 原会话时自动写入个人记忆，未绑定时跳过'
   assert.equal(added.statusCode, 201, added.body);
   const personal = await get('/api/chat/native/' + added.json().id + '/sessions/' + id);
   assert.equal(personal.statusCode, 200, personal.body);
-  for (let attempt = 0; attempt < 50 && honcho.stored.size < 2; attempt++) await delay(20);
+  for (let attempt = 0; attempt < 50 && rows().length < 2; attempt++) await delay(20);
   const entries = await get('/api/agent-memory/library/entries?destination=personal');
   assert.equal(entries.statusCode, 200, entries.body);
   const personalSessionItems = (entries.json().items as Array<{ title?: string }>)
     .filter((item) => item.title !== 'Daxe 事项拆分、并行依赖与跨智能体派单');
   assert.equal(personalSessionItems.length, 1);
-  assert.equal(honcho.stored.size, 2);
+  assert.equal(rows().length, 2);
   assert.equal((await get('/api/agent-memory/library/entries?destination=personal&teamId=team-dcl')).statusCode, 400);
 });
 
@@ -550,7 +458,7 @@ test('TAN-11076：跨设备合法读取、跨项目隔离、保留策略回执�
 });
 
 test('TAN-11076：跨团队拒绝，项目/连接作用域错绑被拒绝', async (t) => {
-  const { handle, honcho, post, cleanup } = await setup();
+  const { handle, rows, post, cleanup } = await setup();
   t.after(cleanup);
   const [a, c] = await Promise.all([
     createAgent(post, 'a', 'team-dcl'),
@@ -579,15 +487,12 @@ test('TAN-11076：跨团队拒绝，项目/连接作用域错绑被拒绝', asyn
   );
   assert.equal(mismatch.statusCode, 403, mismatch.body);
   assert.equal(mismatch.json().error.details.kind, 'project-mismatch');
-  assert.ok(honcho.requests.length > 0);
 });
 
 test('TAN-11076：停用、撤回同意、只读策略均停止写入并带回执', async (t) => {
-  const { handle, honcho, post, getFeedback, cleanup } = await setup();
+  const { handle, rows, post, getFeedback, cleanup } = await setup();
   t.after(cleanup);
   const a = await createAgent(post, 'a', 'team-dcl');
-  // 创建智能体会异步种入个人派单指引记忆；先等该后台写入落盘，避免计入后续拒写断言。
-  for (let attempt = 0; attempt < 50 && honcho.stored.size < 1; attempt++) await delay(20);
   insertConnection(handle, 'conn-a', 'a', 'device-1', 'upstream-a');
   const scoped = await post('/api/agents/a/memory/scope', {
     userId: 'user-e03', projectId: 'project-e03', connectionId: 'conn-a',
@@ -598,22 +503,22 @@ test('TAN-11076：停用、撤回同意、只读策略均停止写入并带回�
   assert.equal(off.statusCode, 200, off.body);
   assert.equal(off.json().state, 'disconnected');
   assert.ok(off.json().receipt, '停用需返回回执');
-  let before = honcho.requests.length;
+  let before = rows().length;
   const denied = await post('/api/agent-worker/memory/remember', { content: '停用后不得写入' }, a);
   assert.equal(denied.statusCode, 403, denied.body);
   assert.equal(denied.json().error.details.kind, 'disconnected');
-  assert.equal(honcho.requests.length, before, '停用后不再向 Honcho 发请求');
+  assert.equal(rows().length, before, '停用后不再向 Daxe Memory 发请求');
 
   const on = await post('/api/agents/a/memory/reconnect');
   assert.equal(on.json().state, 'connected');
   const withdrawn = await post('/api/agents/a/memory/consent', { granted: false, reason: '用户撤回' });
   assert.equal(withdrawn.statusCode, 200, withdrawn.body);
   assert.ok(withdrawn.json().receipt);
-  before = honcho.requests.length;
+  before = rows().length;
   const noConsent = await post('/api/agent-worker/memory/remember', { content: '撤回后不得写入' }, a);
   assert.equal(noConsent.statusCode, 403, noConsent.body);
   assert.equal(noConsent.json().error.details.kind, 'consent-required');
-  assert.equal(honcho.requests.length, before);
+  assert.equal(rows().length, before);
 
   const mcpHeaders = { ...a, accept: 'application/json, text/event-stream' };
   const mcp = (method: string, params?: object) =>
@@ -629,11 +534,11 @@ test('TAN-11076：停用、撤回同意、只读策略均停止写入并带回�
   await post('/api/agents/a/memory/consent', { granted: true });
   const readOnly = await post('/api/agents/a/memory/scope', { writePolicy: 'read_only' });
   assert.equal(readOnly.json().writePolicy, 'read_only');
-  before = honcho.requests.length;
+  before = rows().length;
   const deniedWrite = await post('/api/agent-worker/memory/remember', { content: '只读策略不得写入' }, a);
   assert.equal(deniedWrite.statusCode, 403, deniedWrite.body);
   assert.equal(deniedWrite.json().error.details.kind, 'read-only');
-  assert.equal(honcho.requests.length, before, '只读策略不向 Honcho 发写入请求');
+  assert.equal(rows().length, before, '只读策略不向 Daxe Memory 发写入请求');
 
   const feedback = await post('/api/agents/a/memory/disconnect');
   assert.ok(feedback.json().receipt);
@@ -644,11 +549,9 @@ test('TAN-11076：停用、撤回同意、只读策略均停止写入并带回�
 });
 
 test('TAN-11076：删除长期记忆有回执，且不触碰 C01 会话连接', async (t) => {
-  const { handle, honcho, post, getFeedback, cleanup } = await setup();
+  const { handle, rows, post, getFeedback, cleanup } = await setup();
   t.after(cleanup);
   const a = await createAgent(post, 'a', 'team-dcl');
-  // 创建智能体会异步种入个人派单指引记忆；先等该后台写入落盘，避免计入后续拒写断言。
-  for (let attempt = 0; attempt < 50 && honcho.stored.size < 1; attempt++) await delay(20);
   insertConnection(handle, 'conn-a', 'a', 'device-1', 'upstream-a');
   await post('/api/agents/a/memory/scope', {
     userId: 'user-e03', projectId: 'project-e03', connectionId: 'conn-a',
@@ -679,5 +582,5 @@ test('TAN-11076：删除长期记忆有回执，且不触碰 C01 会话连接', 
   assert.equal(deletion.receipt, removed.json().receipt);
   assert.equal(deletion.detail.reason, '用户请求删除');
   assert.equal(deletion.detail.upstreamSessionUntouched, true);
-  assert.ok(honcho.requests.some((request) => request.startsWith('DELETE ')), '假 Honcho 收到作用域删除请求');
+  assert.ok(!rows().some(r => r.content.includes('待删除的长期记忆')));
 });

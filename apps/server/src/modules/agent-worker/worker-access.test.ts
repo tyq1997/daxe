@@ -34,7 +34,6 @@ test('TAN-11074 双设备 Worker 注册、授权、撤销与历史可读', async
       LOG_LEVEL: 'silent',
       ELECTRON_RUN_AS_NODE: '1',
       DAEX_DB_PATH: path,
-      DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:1',
     },
   });
   t.after(async () => {
@@ -110,11 +109,11 @@ test('TAN-11074 双设备 Worker 注册、授权、撤销与历史可读', async
 
   const accountA = placeholder('acct-a');
   const accountB = placeholder('acct-b');
-  const regA = await register('worker-a', deviceA, accountA, ['/work/a'], ['dispatcher', 'mcp', 'honcho']);
+  const regA = await register('worker-a', deviceA, accountA, ['/work/a'], ['dispatcher', 'mcp', 'memory']);
   assert.equal(regA.statusCode, 201, regA.body);
   assert.equal(regA.json().deviceId, deviceA.id);
   assert.equal(regA.json().presence, 'online');
-  const regB = await register('worker-b', deviceB, accountB, ['/work/b'], ['dispatcher', 'mcp', 'honcho']);
+  const regB = await register('worker-b', deviceB, accountB, ['/work/b'], ['dispatcher', 'mcp', 'memory']);
   assert.equal(regB.statusCode, 201, regB.body);
   assert.equal(regB.json().deviceId, deviceB.id);
 

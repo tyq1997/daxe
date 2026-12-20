@@ -5,7 +5,7 @@ import type { MemoryAccess } from './connections.ts';
 import { fingerprint, importedSnapshot, projectCatalog, type Catalog } from './conversation-projects.ts';
 import { saveConversation } from './conversations.ts';
 import type { MemoryBackend } from './backend.ts';
-import { personalMemoryWorkspace } from './honcho.ts';
+import { personalMemoryWorkspace } from './backend.ts';
 
 type Access = (agentId: string, teamId: string, sessionId: string) => MemoryAccess | undefined;
 type Source = { source_key: string; revision: string; platform: string; title: string };

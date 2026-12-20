@@ -365,7 +365,7 @@ export const DSH_UNSUPPORTED: readonly string[] = [
   '没有 --resume：续接会话用 --session-id <id>，未知 id 会失败而不是新建会话',
   '没有 dsh models --json：模型由 profile 的 provider 配置决定，Daxe 不提供虚构模型列表',
   '没有 --output-schema / --output-last-message：结构化结果只有 --json 事件流与 final.text',
-  'DSH 没有原生 Honcho 插件：同一团队记忆只能通过 Daxe MCP 的 search_team_memory / save_team_memory 访问',
+  '团队记忆由 Daxe 管理，需授权原生记忆钩子或使用 MCP 工具 search_team_memory / save_team_memory',
   '周期同步、目标分析、事项增删改查、跨平台派单与回写属于 Daxe 调度/MCP 工具能力，DSH 本身不提供这些命令',
   'headless 没有实时审批响应通道：--approval-policy 只能预设策略，不能在同一进程里交互式批准/拒绝',
   '本机 profile 目录只有 headless 与 web；ACP / SDK profile 未安装，相关能力未验证',

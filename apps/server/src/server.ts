@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { buildApp } from './app.ts';
 import { loadConfig } from './config.ts';
 import { applyInheritedDshEnv } from './modules/agents/dsh-credential-env.ts';
@@ -9,24 +10,9 @@ const inheritedKeys = applyInheritedDshEnv(process.env);
 const env = { ...process.env };
 // This credential is consumed only by the MCP listener for this launch.
 delete process.env['DAEX_DESKTOP_CODEX_MCP_TOKEN'];
-const app = buildApp({ config, env, nativeCatalogPrewarm: true });
+const app = buildApp({ config, env, nativeCatalogPrewarm: true, nativeMemoryHome: homedir() });
 if (inheritedKeys.length) {
   app.log.info({ keys: inheritedKeys }, 'inherited model credentials from DSH');
-}
-
-// The packaged desktop parent can finish starting Honcho after the API is up.
-if (process.send && config.authEnabled && env['DAEX_ENABLE_LOCAL_MCP'] === '1') {
-  process.on('message', (message: unknown) => {
-    if (!message || typeof message !== 'object') return;
-    const update = message as { type?: string; env?: NodeJS.ProcessEnv };
-    if (update.type !== 'local-honcho-ready' || update.env?.['DAEX_HONCHO_BASE_URL'] !== 'http://127.0.0.1:38742') return;
-    const key = update.env['DAEX_HONCHO_API_KEY'];
-    if (typeof key !== 'string' || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(key)) return;
-    env['DAEX_HONCHO_BASE_URL'] = update.env['DAEX_HONCHO_BASE_URL'];
-    env['DAEX_HONCHO_API_KEY'] = key;
-    env['DAEX_HONCHO_WORKSPACE_PREFIX'] = update.env['DAEX_HONCHO_WORKSPACE_PREFIX'];
-    env['DAEX_HONCHO_TIMEOUT_MS'] = update.env['DAEX_HONCHO_TIMEOUT_MS'];
-  });
 }
 
 let closing = false;

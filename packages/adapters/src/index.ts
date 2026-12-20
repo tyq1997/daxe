@@ -1,6 +1,7 @@
 /** Daex agent adapters public surface. */
 export * from './types.ts';
 export * from './supervisor.ts';
+export * from './trace-steps.ts';
 /** TAN-11193：ACP 有效进展探针，轮巡适配器与回归测试共用同一口径。 */
 export { acpActivity, acpProgressKind, TURN_IDLE_MS } from './turn-progress.ts';
 /** TAN-11065：OpenClaw Gateway 会话/事件/scope 桥接（可注入 transport）。 */

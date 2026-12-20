@@ -830,10 +830,18 @@ function NativeWorkspace({
       const targetStorage = `daxe.native-chat.${targetAgentId}.`;
       if (targetPane && !targetPane.sessionId) {
         const oldDraftKey = `${targetStorage}draft.new:${targetPane.paneId}`;
+        const newDraftKey = `${targetStorage}draft.thread:${session.id}`;
         const oldDraft = readChatDraft(oldDraftKey);
         if (oldDraft) {
-          writeChatDraft(`${targetStorage}draft.thread:${session.id}`, oldDraft);
+          writeChatDraft(newDraftKey, oldDraft);
           writeChatDraft(oldDraftKey, '');
+        }
+        for (const suffix of ['.model', '.effort', '.effortModel', '.permission']) {
+          const saved = readChatDraft(oldDraftKey + suffix);
+          if (saved) {
+            writeChatDraft(newDraftKey + suffix, saved);
+            writeChatDraft(oldDraftKey + suffix, '');
+          }
         }
       }
       setPreparedSettings({ agentId: targetAgentId, sessionId: session.id, value: options });
@@ -1262,9 +1270,6 @@ function NativeWorkspace({
                         >
                           {formatSessionAge(session.updatedAt, now)}
                         </time>
-                        <span className="chat-page__session-short-id" title={`会话 ID: ${session.id}`}>
-                          #{session.id.slice(0, 6)}
-                        </span>
                         {session.workBuddySource && (
                           <span>{session.workBuddySource === 'desktop' ? '桌面任务' : 'CLI 会话'}</span>
                         )}

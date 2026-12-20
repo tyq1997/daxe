@@ -1,3 +1,4 @@
+import { SqliteMemoryBackend } from '../agent-memory/sqlite-memory.ts';
 /**
  * TAN-11033：扣子平台可选配置、档案与真实验证的接口级测试。
  *
@@ -123,7 +124,7 @@ test('可选配置落库并在重启后保持：botId/apiBase/mode/轮询/三项
       apiBase: 'https://api.coze.com/',
       mode: 'async',
       pollIntervalMs: 2_000,
-      enable: { mcp: true, honcho: true, scheduler: true },
+      enable: { mcp: true, memory: true, scheduler: true },
     },
   });
 
@@ -135,7 +136,7 @@ test('可选配置落库并在重启后保持：botId/apiBase/mode/轮询/三项
     mode: 'async',
     pollIntervalMs: 2_000,
     userId: 'daxe',
-    enable: { mcp: true, honcho: true, scheduler: true },
+    enable: { mcp: true, memory: true, scheduler: true },
   });
 
   const reopened = new AgentService(handle).get(agent.id);
@@ -146,7 +147,7 @@ test('可选配置落库并在重启后保持：botId/apiBase/mode/轮询/三项
   );
 });
 
-test('档案：缺令牌/密钥/Honcho/调度时逐项 blocked，并列出平台未支持项', (t) => {
+test('档案：缺令牌/密钥/Daxe Memory/调度时逐项 blocked，并列出平台未支持项', (t) => {
   const handle = tempDb(t);
   insertTeam(handle);
   const service = new AgentService(handle);
@@ -155,7 +156,7 @@ test('档案：缺令牌/密钥/Honcho/调度时逐项 blocked，并列出平台
     platformId: 'coze',
     teamId: 'team-coze',
     // 三项开关都打开：档案必须逐项说明缺什么，而不是笼统「不可用」。
-    adapterConfig: { botId: 'bot-1', enable: { mcp: true, honcho: true, scheduler: true } },
+    adapterConfig: { botId: 'bot-1', enable: { mcp: true, memory: true, scheduler: true } },
   });
 
   const profile = service.cozeProfile(agent.id, 'http://127.0.0.1:5181');
@@ -168,7 +169,7 @@ test('档案：缺令牌/密钥/Honcho/调度时逐项 blocked，并列出平台
   assert.equal(byKey['asyncExecution']?.state, 'blocked');
   assert.equal(byKey['mcp']?.state, 'blocked');
   assert.match(byKey['mcp']?.next ?? '', /worker-key/);
-  assert.equal(byKey['honcho']?.state, 'blocked');
+  assert.equal(byKey['memory']?.state, 'blocked');
   assert.equal(byKey['scheduler']?.state, 'blocked');
   assert.ok(profile.blocked.length >= 3, '阻塞项要能直接指导下一步');
   assert.ok(profile.unsupported.some((item) => item.includes('MCP 插件')));
@@ -183,7 +184,7 @@ test('档案：缺令牌/密钥/Honcho/调度时逐项 blocked，并列出平台
   assert.equal(plugin?.available, false, '没有 Worker 密钥时 MCP 通道不可用');
 });
 
-test('档案：令牌/Worker 密钥/Honcho/调度配置齐备时转为 configured', (t) => {
+test('档案：令牌/Worker 密钥/Daxe Memory/调度配置齐备时转为 configured', (t) => {
   const handle = tempDb(t);
   insertTeam(handle);
   const now = new Date().toISOString();
@@ -193,7 +194,7 @@ test('档案：令牌/Worker 密钥/Honcho/调度配置齐备时转为 configure
     )
     .run('sched-1', 'team', 'team-coze', 'agent-coze', '每日同步', 600, now, now);
   insertCozeKey(handle);
-  const service = new AgentService(handle);
+  const service = new AgentService(handle, { memory: () => new SqliteMemoryBackend(handle) });
   const agent = service.create({
     id: 'agent-coze',
     name: 'Coze 调度助手',
@@ -202,32 +203,25 @@ test('档案：令牌/Worker 密钥/Honcho/调度配置齐备时转为 configure
     adapterConfig: {
       botId: 'bot-1',
       mode: 'async',
-      enable: { mcp: true, honcho: true, scheduler: true },
+      enable: { mcp: true, memory: true, scheduler: true },
     },
   });
   handle.sqlite
     .prepare('INSERT INTO agent_worker_keys (agent_id, token_hash) VALUES (?, ?)')
     .run(agent.id, 'hash');
 
-  const previousKey = process.env['DAEX_HONCHO_API_KEY'];
-  process.env['DAEX_HONCHO_API_KEY'] = 'test-honcho-key';
-  try {
-    const profile = service.cozeProfile(agent.id, 'https://daxe.example');
-    const byKey = Object.fromEntries(profile.capabilities.map((item) => [item.key, item]));
-    assert.equal(profile.credentials.configured, true);
-    assert.deepEqual(profile.credentials.labels, ['default']);
-    assert.equal(byKey['remoteTools']?.state, 'configured');
-    assert.equal(byKey['asyncExecution']?.state, 'configured');
-    assert.equal(byKey['mcp']?.state, 'configured');
-    assert.equal(byKey['honcho']?.state, 'configured');
-    assert.equal(byKey['scheduler']?.state, 'configured');
-    assert.match(byKey['scheduler']?.detail ?? '', /每 600 秒/);
-    assert.equal(profile.mcp.options[0]?.available, true);
-    assert.deepEqual(profile.team.schedule?.frequencySeconds, 600);
-  } finally {
-    if (previousKey === undefined) delete process.env['DAEX_HONCHO_API_KEY'];
-    else process.env['DAEX_HONCHO_API_KEY'] = previousKey;
-  }
+  const profile = service.cozeProfile(agent.id, 'https://daxe.example');
+  const byKey = Object.fromEntries(profile.capabilities.map((item) => [item.key, item]));
+  assert.equal(profile.credentials.configured, true);
+  assert.deepEqual(profile.credentials.labels, ['default']);
+  assert.equal(byKey['remoteTools']?.state, 'configured');
+  assert.equal(byKey['asyncExecution']?.state, 'configured');
+  assert.equal(byKey['mcp']?.state, 'configured');
+  assert.equal(byKey['memory']?.state, 'configured');
+  assert.equal(byKey['scheduler']?.state, 'configured');
+  assert.match(byKey['scheduler']?.detail ?? '', /每 600 秒/);
+  assert.equal(profile.mcp.options[0]?.available, true);
+  assert.deepEqual(profile.team.schedule?.frequencySeconds, 600);
 });
 
 test('coze-verify：没有令牌时不发请求，并把 unauthenticated 写回 health', async (t) => {

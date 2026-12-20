@@ -1,4 +1,4 @@
-import type { ChatAttachment, ChatMessage } from './chatStore.ts';
+import type { ChatAttachment, ChatMessage, ChatTraceStep } from './chatStore.ts';
 
 export function formatSessionAge(timestamp: string, now: number): string {
   const elapsed = (now - Date.parse(timestamp)) / 1000;
@@ -205,7 +205,48 @@ export class NativeStateRegistry {
   appendDelta(scopeKey: string, slot: string, delta: string): void {
     const record = this.bucket(scopeKey).runningTurns.get(slot);
     if (!record) return;
+    if (record.answer.trace?.some((step) => step.kind === 'thinking' && step.status === 'running')) {
+      record.answer.trace = record.answer.trace.map((step) =>
+        step.kind === 'thinking' && step.status === 'running' ? { ...step, status: 'done' } : step,
+      );
+    }
     record.answer.content += delta;
+    this.notifySlot(scopeKey, slot);
+  }
+
+  applyTrace(scopeKey: string, slot: string, incoming: ChatTraceStep, append = false): void {
+    const record = this.bucket(scopeKey).runningTurns.get(slot);
+    if (!record) return;
+    const prev = record.answer.trace ? record.answer.trace.map((step) => ({ ...step })) : [];
+    if (incoming.kind === 'tool') {
+      for (const step of prev) {
+        if (step.kind === 'thinking' && step.status === 'running') step.status = 'done';
+      }
+    }
+    const idx = incoming.id ? prev.findIndex((step) => step.id === incoming.id) : -1;
+    if (idx >= 0) {
+      const current = prev[idx]!;
+      const mergedDetail = append
+        ? `${current.detail ?? ''}${incoming.detail ?? ''}`.slice(0, 2400)
+        : incoming.detail !== undefined
+          ? incoming.detail.slice(0, 2400)
+          : current.detail;
+      prev[idx] = {
+        ...current,
+        kind: incoming.kind,
+        label: incoming.label || current.label,
+        ...(mergedDetail ? { detail: mergedDetail } : {}),
+        ...(incoming.toolName || current.toolName ? { toolName: incoming.toolName || current.toolName } : {}),
+        status: incoming.status ?? current.status,
+      };
+    } else {
+      prev.push({
+        ...incoming,
+        ...(incoming.detail ? { detail: incoming.detail.slice(0, 2400) } : {}),
+      });
+      if (prev.length > 80) prev.splice(0, prev.length - 80);
+    }
+    record.answer.trace = prev;
     this.notifySlot(scopeKey, slot);
   }
 
@@ -226,6 +267,12 @@ export class NativeStateRegistry {
     const record = b.runningTurns.get(slot);
     if (record) {
       record.answer.status = status;
+      if (record.answer.trace?.length) {
+        const finalStepStatus = status === 'error' ? 'error' : 'done';
+        record.answer.trace = record.answer.trace.map((step) =>
+          step.status === 'running' ? { ...step, status: finalStepStatus } : step,
+        );
+      }
       if (options?.error) record.answer.error = options.error;
       b.runningTurns.delete(slot);
     }

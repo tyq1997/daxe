@@ -4,7 +4,7 @@
  * 只把「真实存在」的东西告诉前端：
  * - 启动参数由 `@daex/core` 的 buildCodexExecArgs 生成（与适配器同一份契约）；
  * - MCP 配置是 Codex 原生的 TOML（`$CODEX_HOME/config.toml`），不是 mcpServers JSON；
- * - 团队 / Honcho / 调度能力来自 agents 表与 Honcho 配置的真实状态；
+ * - 团队 / Daxe Memory / 调度能力来自 agents 表与 Daxe Memory 配置的真实状态；
  * - 没有证据的能力一律进 `unsupported`，不编造。
  */
 import {
@@ -92,7 +92,7 @@ export interface CodexAgentProfile {
   mcp: { options: CodexMcpOption[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     /** 是否满足「切换为调度 Agent」的前置条件（schedule 要求 agent 属于团队）。 */
     canBeDispatcher: boolean;
     dispatcherReason: string;
@@ -105,7 +105,7 @@ export interface CodexProfileContext {
   agent: AgentView;
   /** 对外可达的 Daxe 根地址（本机回环或远程 HTTPS）。 */
   origin: string;
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
 }
 
@@ -233,7 +233,7 @@ export function buildCodexProfile(context: CodexProfileContext): CodexAgentProfi
     },
     team: {
       teamId: agent.teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeDispatcher,
       dispatcherReason,
     },

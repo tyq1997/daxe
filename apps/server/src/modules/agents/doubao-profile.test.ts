@@ -45,7 +45,7 @@ test('TAN-11034：本机只有回环入口时，只给桌面连接器，方舟�
     agent: agent(),
     localOrigin: 'http://127.0.0.1:5181',
     publicOrigin: null,
-    honchoConfigured: false,
+    memoryConfigured: false,
     workerKeyPresent: false,
     arkKeyConfigured: false,
   });
@@ -65,7 +65,7 @@ test('TAN-11034：本机只有回环入口时，只给桌面连接器，方舟�
 
   const byKey = Object.fromEntries(profile.capabilities.map((item) => [item.key, item]));
   assert.equal(byKey['dispatcher']?.status, 'blocked');
-  assert.equal(byKey['honcho']?.status, 'blocked');
+  assert.equal(byKey['memory']?.status, 'blocked');
   assert.equal(byKey['issue-crud']?.status, 'blocked');
   assert.equal(byKey['result-writeback']?.status, 'blocked');
 
@@ -81,7 +81,7 @@ test('TAN-11034：团队 + Worker + 公网 HTTPS + 方舟凭据时给出两套�
     agent: agent({ teamId: 'team-a', modelRef: 'doubao-seed-2-1-pro-260628', autoProcessMode: 'assigned' }),
     localOrigin: 'http://127.0.0.1:5181',
     publicOrigin: 'https://daxe.example',
-    honchoConfigured: true,
+    memoryConfigured: true,
     workerKeyPresent: true,
     arkKeyConfigured: true,
   });
@@ -105,7 +105,7 @@ test('TAN-11034：团队 + Worker + 公网 HTTPS + 方舟凭据时给出两套�
   assert.match(profile.team.dispatcherReason, /自动处理模式/);
   const byKey = Object.fromEntries(profile.capabilities.map((item) => [item.key, item]));
   assert.equal(byKey['mcp-tools']?.status, 'configured');
-  assert.equal(byKey['honcho']?.status, 'configured');
+  assert.equal(byKey['memory']?.status, 'configured');
   assert.equal(byKey['result-writeback']?.status, 'configured');
 });
 
@@ -114,7 +114,7 @@ test('TAN-11034：只读 Worker 密钥不能回写结果', () => {
     agent: agent({ teamId: 'team-a' }),
     localOrigin: 'http://127.0.0.1:5181',
     publicOrigin: null,
-    honchoConfigured: true,
+    memoryConfigured: true,
     workerKeyPresent: true,
     workerScopes: ['read'],
     arkKeyConfigured: false,

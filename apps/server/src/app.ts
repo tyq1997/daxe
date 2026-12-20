@@ -147,9 +147,8 @@ import {
   createOpenClawWebSocketTransport,
   type OpenClawGatewayTransport,
 } from '@daex/adapters';
-import { personalMemoryWorkspace, type MemoryRecord } from './modules/agent-memory/honcho.ts';
+import { personalMemoryWorkspace, type MemoryRecord } from './modules/agent-memory/backend.ts';
 import { MemoryEngine } from './modules/agent-memory/memory-engine.ts';
-import type { HonchoMigrationSourceFactory } from './modules/agent-memory/migrate.ts';
 import { saveConversation } from './modules/agent-memory/conversations.ts';
 import { reviewCodexHook } from './modules/agent-memory/codex-hook.ts';
 import { nativeBridge } from './modules/agent-memory/native-bridge.ts';
@@ -236,7 +235,7 @@ import { registerGatewayRoutes } from './routes/v1.ts';
 
 export interface BuildAppOptions {
   localMemorySources?: typeof discoverLocalMemory;
-  /** 隔离桌面接入测试，避免写入开发机上的原生客户端配置。 */
+  /** 桌面启动入口显式传入用户目录，测试可传临时目录。省略时不管理原生记忆钩子。 */
   nativeMemoryHome?: string;
   /** 测试可注入覆盖项（与 env 合并）。 */
   config?: Partial<AppConfig>;
@@ -292,10 +291,8 @@ export interface BuildAppOptions {
     now?: () => number;
     yieldFn?: () => Promise<void>;
   };
-  /** TAN-11226：记忆引擎注入（迁移源/fetch/时钟），缺省走真实 Honcho SDK 与系统 fetch。 */
   memoryEngine?: {
     fetchImpl?: typeof fetch;
-    honchoSource?: HonchoMigrationSourceFactory;
     now?: () => Date;
   };
   /** AND-15/16 云端会话：测试可注入时钟、事件广播与订阅限流参数。 */
@@ -416,7 +413,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ...(options.loggerStream ? { stream: options.loggerStream } : {}),
     },
   });
-  // TAN-11223：Honcho 同步、原生会话归档等低优先级任务共用单并发队列，
+  // TAN-11223：Daxe Memory 同步、原生会话归档等低优先级任务共用单并发队列，
   // 避免聊天流式输出或频繁切页时同时拉起多路同步争抢 SQLite 写锁。
   const backgroundTasks = new BackgroundQueue();
 
@@ -1270,8 +1267,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       mcpAuthHandle = undefined;
     }
   });
-  // TAN-11026：统一 Honcho 团队记忆连接。主密钥只在 HonchoMemory 内，
-  // 平台仅持有各自的 Daxe MCP/Worker 凭据；连接状态按 Agent 落库。
   const memoryConnections = new AgentMemoryConnections(() => getRunHandle(), () => agentMemory);
   const seedDelegationMemory = (userId: string) => {
     const teamId = personalMemoryWorkspace(userId);
@@ -1612,7 +1607,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       (tool !== 'search_team_memory' || teamMemory) && (tool !== 'save_team_memory' || write));
 
   if (env['ELECTRON_RUN_AS_NODE'] === '1') {
-    const bridge = env['NODE_ENV'] === 'test' && !options.nativeMemoryHome ? undefined : nativeBridge({
+    // Only the desktop entry point or an explicitly isolated fixture may manage client hooks.
+    const bridge = options.nativeMemoryHome ? nativeBridge({
       db: () => getRunHandle(), memory: () => agentMemory, access: conversationScope, context: projectContext,
       personal: async (userId, query) => {
         const teamId = personalMemoryWorkspace(userId);
@@ -1621,7 +1617,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       },
       log: message => app.log.info(message),
       background: (key, task) => backgroundTasks.enqueue(key, task, { minIntervalMs: 5_000, coalesceLatest: true }),
-    }, env, options.nativeMemoryHome);
+    }, env, options.nativeMemoryHome) : undefined;
     app.route<{ Params: { id: string }; Body: { confirm?: boolean; fingerprint?: string } }>({
       method: ['GET', 'POST'], url: '/api/agents/:id/memory/codex-hook',
       handler: async (request, reply) => {
@@ -1660,7 +1656,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     const start = () => {
-      synchronization = backgroundTasks.enqueue('honcho:conversation-sync', () => sync.run(), { minIntervalMs: 5_000 })
+      synchronization = backgroundTasks.enqueue('memory:conversation-sync', () => sync.run(), { minIntervalMs: 5_000 })
         .catch(() => app.log.debug('会话记忆同步暂不可用'))
         .finally(() => {
           if (!stopped) timer = setTimeout(start, sync.hasBacklog() ? 12_000 : 60_000).unref();
@@ -1982,7 +1978,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const access = memoryConnections.assertAllowed({ id: agent.id, teamId });
         teamMemory = true;
         writeMemory = access.writePolicy === 'read_write' && can(resolveRole(getRunHandle(), teamId, userId), 'issue.write');
-      } catch { /* Team MCP remains usable when Honcho is unavailable. */ }
+      } catch { /* Team MCP remains usable when Daxe Memory is unavailable. */ }
     }
     return {
       kind: 'agent', id: agent.id, displayName: '本机 Codex', authMethod: 'worker_key',
@@ -2339,7 +2335,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       catch { return; }
       // TAN-11223：原生会话回写按会话去重、节流，并入单并发后台队列，不阻塞聊天流。
       void backgroundTasks.enqueue(
-        `honcho:archive:${agent.id}:${snapshot.session.id}`,
+        `memory:archive:${agent.id}:${snapshot.session.id}`,
         () => archiveNativeConversation(agent, snapshot, userId),
         // 归档快照是整份覆盖写：同一会话只保留最新快照，执行中收到的新快照补跑一次。
         { minIntervalMs: 10_000, coalesceLatest: true },
@@ -2647,7 +2643,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     return agentService;
   };
-  // Honcho 可能晚于 API 进程就绪。后台仅枚举本机注册，不阻塞启动和状态请求。
+  // 后台仅枚举本机注册，不阻塞启动和状态请求。
   if (env['ELECTRON_RUN_AS_NODE'] === '1' && env['NODE_ENV'] !== 'test') {
     const refresh = async () => {
       try {
@@ -3334,16 +3330,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     return runHandle;
   };
-  // TAN-11226：默认内置 SQLite 混合引擎；外置/云端 Honcho 与旧本机 Honcho 作可选后端。
   const agentMemory = new MemoryEngine({
     db: getRunHandle,
     env,
     vault: getSecretVault,
-    hasLocalImports: teamId => Boolean(getRunHandle().sqlite.prepare(
-      'SELECT 1 FROM agent_memory_local_sources WHERE scope_id = ? AND uploaded > 0 LIMIT 1',
-    ).get(teamId)),
     ...(options.memoryEngine?.fetchImpl ? { fetchImpl: options.memoryEngine.fetchImpl } : {}),
-    ...(options.memoryEngine?.honchoSource ? { honchoSource: options.memoryEngine.honchoSource } : {}),
     ...(options.memoryEngine?.now ? { now: options.memoryEngine.now } : {}),
   });
   app.addHook('onClose', async () => {

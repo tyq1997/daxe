@@ -89,6 +89,7 @@ test('migratePostgres：真实迁移目录，新库初始化包含标签组后�
     '0003_issue_templates.sql',
     '0004_forum.sql',
     '0005_forum_audit_actor.sql',
+    '0006_memory_board.sql',
   ]);
   assert.deepEqual(result.skipped, []);
   const initSql = readFileSync(join(dir, '0001_init.sql'), 'utf8');
@@ -109,6 +110,7 @@ test('migratePostgres：已记录 0001 的旧库只补后续迁移', async () =>
     '0003_issue_templates.sql',
     '0004_forum.sql',
     '0005_forum_audit_actor.sql',
+    '0006_memory_board.sql',
   ]);
   const again = await migratePostgres({ url: 'postgres://fake', dir, client });
   assert.deepEqual(again.applied, []);

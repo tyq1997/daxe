@@ -69,7 +69,7 @@ for (const existingDatabase of [false, true]) {
       'update_issue', 'set_issue_state', 'list_projects', 'get_project', 'create_project',
       'update_project', 'list_milestones', 'create_milestone', 'update_milestone',
       'list_labels', 'set_issue_labels', 'list_comments', 'add_comment',
-      'list_kb_collections', 'search_kb', 'get_kb_document', 'get_honcho_status',
+      'list_kb_collections', 'search_kb', 'get_kb_document', 'get_memory_status',
       'search_team_memory', 'save_team_memory', 'claim_issue', 'renew_issue_lease',
       'release_issue_lease', 'report_issue_result',
       // TAN-11028：调度计划与移除/恢复/永久删除

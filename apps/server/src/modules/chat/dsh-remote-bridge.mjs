@@ -226,14 +226,238 @@ export function registerTurnDecisions(ctx) {
   return active;
 }
 
-export async function collectModels(ctx) {
+const DSH_PROVIDER_GROUPS = {
+  'deepseek-account': 'DeepSeek 账号',
+  'deepseek-official': 'DeepSeek 官方 API',
+  'volcengine-ark': '火山方舟',
+};
+
+const DSH_KNOWN_MODEL_LABELS = {
+  'deepseek-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-1-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-1-flash-261017': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-pro': 'DeepSeek-V4-Pro',
+  'deepseek-v4-flash': 'deepseek-v4-flash',
+  'deepseek-chat': 'DeepSeek-Chat',
+  'deepseek-reasoner': 'DeepSeek-Reasoner',
+};
+
+const REASONING_EFFORT_LABELS = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '很高（Extra High）',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+function formatDshEffortLabel(id, rawLabel) {
+  const cleanId = String(id || '').trim();
+  const cleanLabel = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  const localized = REASONING_EFFORT_LABELS[cleanId.toLowerCase()];
+  if (localized && (!cleanLabel || cleanLabel.toLowerCase() === cleanId.toLowerCase())) return localized;
+  return cleanLabel || cleanId;
+}
+
+function formatDshModelDisplay(id, rawLabel, rawGroup) {
+  const cleanId = String(id || '').trim();
+  const cleanLabel = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  const cleanGroup = typeof rawGroup === 'string' ? rawGroup.trim() : '';
+  let tuple = null;
+  if (cleanId.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(cleanId);
+      if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string' && parsed[0].trim() && parsed[1].trim()) {
+        tuple = { provider: parsed[0].trim(), model: parsed[1].trim() };
+      }
+    } catch { /* ignore */ }
+  }
+  if (tuple) {
+    const group = DSH_PROVIDER_GROUPS[tuple.provider] || cleanGroup || tuple.provider;
+    const hasCustomLabel = Boolean(cleanLabel && cleanLabel !== cleanId && cleanLabel !== tuple.model);
+    const label = hasCustomLabel ? cleanLabel : (DSH_KNOWN_MODEL_LABELS[tuple.model] || tuple.model);
+    return { label, group };
+  }
+  const known = DSH_KNOWN_MODEL_LABELS[cleanId];
+  const mappedGroup = cleanGroup ? (DSH_PROVIDER_GROUPS[cleanGroup] || cleanGroup) : undefined;
+  return {
+    label: (known && (!cleanLabel || cleanLabel === cleanId)) ? known : (cleanLabel || cleanId),
+    ...(mappedGroup ? { group: mappedGroup } : {}),
+  };
+}
+
+function acpSelectConfig(options, category) {
+  const config = (Array.isArray(options) ? options : []).find(item =>
+    item && typeof item === 'object' && !Array.isArray(item) && item.type === 'select' && (
+      item.category === category ||
+      (!item.category && (category !== 'thought_level'
+        ? item.id === category
+        : ['effort', 'reasoning_effort', 'thought_level'].includes(String(item.id))))
+    ));
+  const id = typeof config?.id === 'string' && config.id.trim() ? config.id.trim() : undefined;
+  if (!id) return undefined;
+  const choices = new Map();
+  for (const item of (Array.isArray(config.options) ? config.options : [])) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const nested = Array.isArray(item.options) ? item.options : null;
+    const group = nested ? ((typeof item.name === 'string' && item.name.trim()) || (typeof item.group === 'string' && item.group.trim()) || undefined) : undefined;
+    for (const choice of nested ?? [item]) {
+      if (!choice || typeof choice !== 'object' || Array.isArray(choice)) continue;
+      const value = typeof choice.value === 'string' && choice.value.trim() ? choice.value.trim() : '';
+      if (!value) continue;
+      const label = (typeof choice.name === 'string' && choice.name.trim()) || value;
+      const description = typeof choice.description === 'string' && choice.description.trim() ? choice.description.trim() : undefined;
+      choices.set(value, { id: value, label, ...(description ? { description } : {}), ...(group ? { group } : {}) });
+    }
+  }
+  const current = typeof config.currentValue === 'string' && config.currentValue.trim() ? config.currentValue.trim() : undefined;
+  return { id, current, choices: [...choices.values()] };
+}
+
+let acpCatalogCache = { at: 0, value: null };
+
+async function probeDshAcpModels(options = {}) {
+  const now = Date.now();
+  if (!options.force && acpCatalogCache.value && now - acpCatalogCache.at < 5 * 60_000) {
+    return acpCatalogCache.value;
+  }
+  const binary = options.binary || process.env.DSH_BIN || 'dsh';
+  const cwd = options.cwd || process.cwd();
+  const timeoutMs = options.timeoutMs || 20000;
+  return new Promise((resolve) => {
+    let settled = false;
+    let sessionId;
+    let child;
+    let nextId = 1;
+    let buffer = '';
+    const pending = new Map();
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const { reject } of pending.values()) reject(Error('closed'));
+      pending.clear();
+      try { child?.stdin?.end(); } catch { /* ignore */ }
+      try { if (child && child.exitCode === null) child.kill(); } catch { /* ignore */ }
+      if (value?.models?.length) acpCatalogCache = { at: Date.now(), value };
+      resolve(value || { models: [] });
+    };
+    const timer = setTimeout(() => finish({ models: [] }), timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn(binary, ['--profile', 'acp'], {
+        cwd,
+        env: process.env,
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        shell: process.platform === 'win32' && !/[\\/]/.test(binary),
+      });
+    } catch {
+      finish({ models: [] });
+      return;
+    }
+    const sendReq = (method, params) => new Promise((res, rej) => {
+      const id = nextId++;
+      pending.set(id, { resolve: res, reject: rej });
+      try {
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      } catch (err) {
+        pending.delete(id);
+        rej(err);
+      }
+    });
+    child.on('error', () => finish({ models: [] }));
+    child.on('close', () => finish({ models: [] }));
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg?.id !== undefined && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(Error(msg.error.message || 'acp error'));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+    void (async () => {
+      try {
+        const init = await sendReq('initialize', {
+          protocolVersion: 1, clientInfo: { name: 'daxe-remote-bridge', version: '1' }, clientCapabilities: {},
+        });
+        if (!init?.agentCapabilities?.sessionCapabilities?.resume) return finish({ models: [] });
+        const created = await sendReq('session/new', { cwd, mcpServers: [] });
+        sessionId = created?.sessionId;
+        const config = created?.configOptions;
+        const modelSel = acpSelectConfig(config, 'model');
+        const effortSel = acpSelectConfig(config, 'thought_level');
+        const models = (modelSel?.choices ?? []).map((choice) => {
+          const display = formatDshModelDisplay(choice.id, choice.label, choice.group);
+          const efforts = choice.id === modelSel?.current && effortSel?.choices.length
+            ? effortSel.choices.map((e) => ({
+                id: e.id,
+                label: formatDshEffortLabel(e.id, e.label),
+                ...(e.description ? { description: e.description } : {}),
+              }))
+            : [];
+          return {
+            id: choice.id,
+            label: display.label,
+            ...(choice.description ? { description: choice.description } : {}),
+            ...(display.group ? { group: display.group } : {}),
+            ...(efforts.length ? { efforts } : {}),
+            ...(choice.id === modelSel?.current && effortSel?.current ? { defaultEffort: effortSel.current } : {}),
+          };
+        });
+        if (sessionId && modelSel && models.length > 1) {
+          for (const entry of models) {
+            if (entry.id === modelSel.current) continue;
+            try {
+              const updated = await sendReq('session/set_config_option', {
+                sessionId, configId: modelSel.id, value: entry.id,
+              });
+              const nextEffort = acpSelectConfig(updated?.configOptions, 'thought_level');
+              if (nextEffort?.choices.length) {
+                entry.efforts = nextEffort.choices.map((e) => ({
+                  id: e.id,
+                  label: formatDshEffortLabel(e.id, e.label),
+                  ...(e.description ? { description: e.description } : {}),
+                }));
+                if (nextEffort.current) entry.defaultEffort = nextEffort.current;
+              }
+            } catch { /* optional per-model effort */ }
+          }
+        }
+        if (sessionId) await sendReq('session/close', { sessionId }).catch(() => {});
+        finish({
+          models: models.slice(0, 120),
+          ...(modelSel?.current ? { currentModel: modelSel.current } : {}),
+        });
+      } catch {
+        finish({ models: [] });
+      }
+    })();
+  });
+}
+
+export async function collectModels(ctx, options = {}) {
   const seen = new Map();
   let currentModel;
   const add = (entry, group) => {
     if (!entry) return;
     if (typeof entry === 'string') {
       const id = entry.trim();
-      if (id && !seen.has(id)) seen.set(id, { id, label: id, ...(group ? { group } : {}) });
+      if (id && !seen.has(id)) {
+        const display = formatDshModelDisplay(id, undefined, group);
+        seen.set(id, { id, label: display.label, ...(display.group ? { group: display.group } : {}) });
+      }
       return;
     }
     if (typeof entry !== 'object') return;
@@ -241,17 +465,23 @@ export async function collectModels(ctx) {
       : typeof entry.value === 'string' ? entry.value.trim()
       : typeof entry.model === 'string' ? entry.model.trim() : '';
     if (!id) return;
-    const label = (typeof entry.label === 'string' && entry.label.trim())
-      || (typeof entry.name === 'string' && entry.name.trim()) || id;
-    const g = (typeof entry.group === 'string' && entry.group.trim())
+    const rawLabel = (typeof entry.label === 'string' && entry.label.trim())
+      || (typeof entry.name === 'string' && entry.name.trim()) || '';
+    const rawGroup = (typeof entry.group === 'string' && entry.group.trim())
       || (typeof entry.provider === 'string' && entry.provider.trim()) || group;
+    const display = formatDshModelDisplay(id, rawLabel, rawGroup);
     const efforts = Array.isArray(entry.efforts)
       ? entry.efforts.filter(e => e && typeof e.id === 'string' && e.id.trim())
-          .map(e => ({ id: e.id.trim(), label: (typeof e.label === 'string' && e.label.trim()) || e.id.trim() }))
+          .map(e => ({
+            id: e.id.trim(),
+            label: formatDshEffortLabel(e.id, e.label),
+            ...(typeof e.description === 'string' && e.description.trim() ? { description: e.description.trim() } : {}),
+          }))
       : undefined;
     seen.set(id, {
-      id, label,
-      ...(g ? { group: g } : {}),
+      id, label: display.label,
+      ...(typeof entry.description === 'string' && entry.description.trim() ? { description: entry.description.trim() } : {}),
+      ...(display.group ? { group: display.group } : {}),
       ...(efforts?.length ? { efforts } : {}),
       ...(typeof entry.defaultEffort === 'string' && entry.defaultEffort.trim() ? { defaultEffort: entry.defaultEffort.trim() } : {}),
     });
@@ -298,6 +528,15 @@ export async function collectModels(ctx) {
       else if (typeof svc.list === 'function') inspect(await svc.list());
       else if (typeof svc.getModels === 'function') inspect(await svc.getModels());
       else inspect(svc);
+    } catch { /* optional */ }
+  }
+  if (!seen.size && options.probeAcp !== false) {
+    try {
+      const acp = await probeDshAcpModels(options);
+      if (Array.isArray(acp?.models)) acp.models.forEach(item => add(item));
+      if (!currentModel && typeof acp?.currentModel === 'string' && acp.currentModel.trim()) {
+        currentModel = acp.currentModel.trim();
+      }
     } catch { /* optional */ }
   }
   return { models: [...seen.values()].slice(0, 120), ...(currentModel ? { currentModel } : {}) };

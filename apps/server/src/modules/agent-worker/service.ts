@@ -13,7 +13,7 @@ import { canonicalizeFsPath } from '@daex/core';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
 
-export const WORKER_CAPABILITIES = ['mcp', 'dispatcher', 'executor', 'honcho'] as const;
+export const WORKER_CAPABILITIES = ['mcp', 'dispatcher', 'executor', 'memory'] as const;
 export type WorkerCapability = (typeof WORKER_CAPABILITIES)[number];
 
 export const WORKER_REGISTRATION_EVENT_KINDS = [

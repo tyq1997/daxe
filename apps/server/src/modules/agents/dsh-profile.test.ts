@@ -80,11 +80,11 @@ test('TAN-11036/11064：DSH 档案给出真实启动参数、原生 MCP patch �
     assert.ok(profile.facts.some((fact) => fact.key === 'model.call' && fact.verified));
     assert.ok(profile.facts.some((fact) => fact.key === 'approval.headless' && fact.verified));
 
-    // 绑定团队后调度前置条件满足；不写死 Honcho 已验证。
+    // 绑定团队后调度前置条件满足；不写死 Daxe Memory 已验证。
     service.setTeamSharing(agent.id, 'team-1');
     const bound = service.dshProfile(agent.id, 'http://127.0.0.1:5181');
     assert.equal(bound.team.canBeDispatcher, true);
-    assert.equal(bound.team.honchoConfigured, false);
+    assert.equal(bound.team.memoryConfigured, false);
   } finally {
     closeDatabase(handle);
   }

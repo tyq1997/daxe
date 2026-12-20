@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 
-/** TAN-11224：统一记忆后端接口，Honcho 与内置 SQLite/FTS5 后端共用。 */
-export type MemoryBackendEngine = 'honcho' | 'sqlite-fts5';
+export type MemoryBackendEngine = 'sqlite-fts5';
 
 export const COMMON_MEMORY_WORKSPACE = 'daxe-installation-common';
 
@@ -9,7 +8,7 @@ export function memoryDigest(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 24);
 }
 
-// 本机个人账号沿用原安装的记忆分区，已有导入索引和 Honcho 消息无需复制。
+// 本机个人账号沿用原安装的记忆分区，已有导入索引和消息无需复制。
 export const personalMemoryWorkspace = (ownerId: string) =>
   ownerId === 'local-user' ? COMMON_MEMORY_WORKSPACE : 'daxe-personal-' + memoryDigest(ownerId);
 
@@ -78,10 +77,7 @@ export interface MemoryBackendCheck {
   message?: string;
 }
 
-/**
- * 与 HonchoMemory 现有公开读写方法逐项对齐的长期记忆后端。
- * 现有调用方继续使用 HonchoMemory；新后端可无侵入替换。
- */
+/** Daxe 内置记忆引擎及其读写接口。 */
 export interface MemoryBackend {
   readonly injectContext?: boolean;
   status(teamId: string): MemoryBackendStatus;
@@ -117,7 +113,6 @@ export interface MemoryBackend {
 }
 
 /**
- * 与 HonchoMemory 的 sessionId 完全一致，便于同一份数据在切换后端时
  * 保持作用域键不变；无作用域时是团队级 legacy session。
  */
 export function memorySessionId(scope?: MemoryScopeKey): string {

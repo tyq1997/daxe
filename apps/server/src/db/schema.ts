@@ -934,7 +934,7 @@ export const modelConnections = sqliteTable(
 export type ModelConnectionRow = typeof modelConnections.$inferSelect;
 
 /**
- * TAN-11026/11076：Agent 与统一 Honcho 团队记忆的绑定。
+ * TAN-11026/11076：Agent 与统一 团队记忆的绑定。
  * TAN-11076 增加用户/项目/连接作用域、同意与保留策略；connection_id 只记录来源，
  * 不改写 C01 的 agent_connections 或上游会话 ID。
  */
@@ -1021,7 +1021,7 @@ export const agentConnections = sqliteTable(
     /** 三类能力分开存，不合并成一个“已连接”布尔值。 */
     modelState: text('model_state').notNull().default('unverified'),
     mcpState: text('mcp_state').notNull().default('unverified'),
-    honchoState: text('honcho_state').notNull().default('unverified'),
+    memoryState: text('memory_state').notNull().default('unverified'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     version: version(),

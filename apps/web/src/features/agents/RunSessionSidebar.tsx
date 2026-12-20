@@ -24,7 +24,7 @@ interface SessionView {
   lastJobId: string | null;
   probeStatus: string;
   probeDetail: string | null;
-  capabilities: { model: string; mcp: string; honcho: string };
+  capabilities: { model: string; mcp: string; memory: string };
   originalRun: {
     id: string;
     issueId: string | null;
@@ -373,7 +373,7 @@ export function RunSessionSidebar({ client, connectionId, onClose }: RunSessionS
               </div>
               <div>
                 <dt>能力</dt>
-                <dd>模型 {session.capabilities.model} · MCP {session.capabilities.mcp} · 记忆 {session.capabilities.honcho}</dd>
+                <dd>模型 {session.capabilities.model} · MCP {session.capabilities.mcp} · 记忆 {session.capabilities.memory}</dd>
               </div>
             </dl>
           </section>

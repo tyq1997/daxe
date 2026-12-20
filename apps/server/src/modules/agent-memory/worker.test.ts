@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -19,40 +18,15 @@ test('外部 Agent 通过 MCP 写共享记忆、通过标签领取同一团队�
   handle.sqlite.prepare(
     "INSERT INTO memberships (team_id, user_id, role, created_at, updated_at) VALUES ('team-dcl', 'local-user', 'owner', datetime('now'), datetime('now'))",
   ).run();
-  const stored = new Map<string, unknown[]>();
-  const honcho = createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-    const parts = request.url?.split(/[/?]/) ?? [];
-    const resource = parts.at(-1);
-    let output: unknown = { id: body.id };
-    if (resource === 'messages') {
-      output = body.messages.map(({ content, peer_id }: { content: string; peer_id: string }) => ({
-        id: 'memory-1', session_id: parts[5], workspace_id: parts[3], content, peer_id,
-        created_at: new Date().toISOString(), token_count: 5, metadata: {},
-      }));
-      stored.set(parts[3]!, output as unknown[]);
-    } else if (resource === 'search') {
-      output = stored.get(parts[3]!) ?? [];
-    }
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify(output));
-  });
-  await new Promise<void>((resolve) => honcho.listen(0, '127.0.0.1', resolve));
-  const address = honcho.address();
-  assert.ok(address && typeof address !== 'string');
   const app = buildApp({
     dbHandle: handle,
     env: {
       NODE_ENV: 'test', AUTH_TOKEN: 'test-dashboard-token', LOG_LEVEL: 'silent',
       ELECTRON_RUN_AS_NODE: '1', DAEX_DB_PATH: path,
-      DAEX_HONCHO_BASE_URL: `http://127.0.0.1:${address.port}`,
     },
   });
   t.after(async () => {
     await app.close();
-    await new Promise<void>((resolve, reject) => honcho.close((error) => error ? reject(error) : resolve()));
     closeDatabase(handle);
     rmSync(dir, { recursive: true, force: true });
   });

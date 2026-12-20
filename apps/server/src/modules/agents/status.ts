@@ -9,7 +9,6 @@ import { and, desc, eq, inArray, isNull, or, ne } from 'drizzle-orm';
 import type { DbHandle } from '../../db/client.ts';
 import { agents, runs } from '../../db/schema.ts';
 import type { MemoryBackend } from '../agent-memory/backend.ts';
-import { HonchoMemory } from '../agent-memory/honcho.ts';
 import type { AgentCapabilityChecks } from './capability-checks.ts';
 import { getActiveMcpPatrol } from '../agent-connections/mcp-patrol.ts';
 import { dshProbeEnv, resolveLocalDsh } from './dsh-runtime.ts';
@@ -383,7 +382,7 @@ export function deriveAgentHealthMatrix(
               label: '记忆同步正常',
               status: 'fail',
               summary: '同步异常',
-              detail: facts.memoryDetail ?? '未绑定团队记忆或 Honcho 通道未就绪',
+              detail: facts.memoryDetail ?? '未绑定团队记忆或 Daxe Memory 通道未就绪',
               lastCheckedAt: facts.memoryCheckedAt ?? null,
               fixAction: { label: '一键配置', action: 'configure_memory' },
             }
@@ -628,7 +627,6 @@ export function deriveAgentStatus(
 
 export interface AgentStatusServiceOptions extends AgentStatusThresholds {
   capabilities?: AgentCapabilityChecks;
-  /** TAN-11226：当前有效记忆后端；缺省保持旧 env Honcho 判定。 */
   memory?: () => MemoryBackend;
   now?: () => Date;
   checkLocalCli?: boolean;
@@ -866,11 +864,11 @@ export class AgentStatusService {
     const sql = this.handle.sqlite;
     const conn = sql.prepare(`
       SELECT probe_status AS probeStatus, probe_detail AS probeDetail, probed_at AS probedAt,
-             mcp_state AS mcp, honcho_state AS honcho, state, cwd
+             mcp_state AS mcp, memory_state AS memory, state, cwd
         FROM agent_connections WHERE agent_id = ? AND device_id = ?
        ORDER BY updated_at DESC LIMIT 1`).get(row.id, row.deviceId ?? '') as {
         probeStatus: string; probeDetail: string | null; probedAt: string | null;
-        mcp: string; honcho: string; state: string; cwd: string;
+        mcp: string; memory: string; state: string; cwd: string;
       } | undefined;
     const evidence = sql.prepare(`
       SELECT (SELECT replied_at FROM agent_native_replies r JOIN agents a
@@ -1045,13 +1043,12 @@ export class AgentStatusService {
       if (binding.state !== 'connected' || binding.consent !== 'granted') {
         memoryDetail = binding.state !== 'connected' ? '共享记忆已停用' : '共享记忆授权已撤回';
       } else if (!binding.configured) {
-        memoryDetail = '未开启 Honcho 服务，服务就绪后将自动连接';
+        memoryDetail = '共享记忆暂不可用，就绪后将自动连接';
       } else {
         try {
           bindings.assertAllowed({ id: row.id, teamId: binding.teamId });
           const age = now - Date.parse(check?.at ?? '');
           if (builtinMemory && !(check && age >= 0 && age < 600_000 && check.status !== 'ok')) {
-            // 内置 SQLite 引擎在本进程内可立即验证，无需等 Honcho 连通探测。
             memoryStatus = 'ok';
             memoryDetail = builtinMemoryOnline;
             memoryCheckedAt = new Date(now).toISOString();
@@ -1059,9 +1056,9 @@ export class AgentStatusService {
             memoryStatus = check.status === 'ok' ? 'ok' : 'fail';
             memoryDetail = {
               ok: scope + '记忆查询验证通过' + (binding.writePolicy === 'read_only' ? '（只读）' : ''),
-              timeout: '连接 Honcho 超时，将自动重试',
-              permission: 'Honcho 拒绝访问，请检查授权',
-              error: '连接 Honcho 失败，将自动重试',
+              timeout: '连接 Daxe Memory 超时，将自动重试',
+              permission: 'Daxe Memory 拒绝访问，请检查授权',
+              error: '连接 Daxe Memory 失败，将自动重试',
             }[check.status];
           } else {
             memoryStatus = 'warn';
@@ -1075,22 +1072,21 @@ export class AgentStatusService {
     } else if (!row.teamId) {
       memoryStatus = 'unknown';
       memoryDetail = '未绑定团队记忆';
-    } else if (conn?.honcho === 'ready' && fresh(conn.probedAt)) {
+    } else if (conn?.memory === 'ready' && fresh(conn.probedAt)) {
       memoryStatus = 'ok';
       memoryDetail = '团队记忆在线';
-    } else if (conn && ['unavailable', 'error', 'failed'].includes(conn.honcho)) {
+    } else if (conn && ['unavailable', 'error', 'failed'].includes(conn.memory)) {
       memoryStatus = 'fail';
       memoryDetail = '记忆同步连接异常';
     } else if (builtinMemory) {
       memoryStatus = 'ok';
       memoryDetail = builtinMemoryOnline;
-    } else if (binding?.configured ?? this.options.memory?.().status(row.teamId).configured ??
-        new HonchoMemory(process.env).status(row.teamId).configured) {
+    } else if (binding?.configured ?? memoryBackend?.configured) {
       memoryStatus = 'warn';
-      memoryDetail = 'Honcho 已配置，待实测连通';
+      memoryDetail = '共享记忆待验证';
     } else {
       memoryStatus = 'unknown';
-      memoryDetail = '未开启 Honcho 记忆同步';
+      memoryDetail = '未开启 共享记忆同步';
     }
 
     const checkedAt = conn?.probedAt ?? row.lastHeartbeatAt ?? row.updatedAt ?? null;

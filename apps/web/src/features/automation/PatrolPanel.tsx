@@ -7,6 +7,8 @@ import { createVisibilityPoller } from '../../lib/visibility-poll.ts';
 import { loadIssueAgents, type AgentOption, statusLabel } from '../issues/assignee-model.ts';
 import { ApiIssueSource } from '../issues/data.ts';
 import type { IssueRow } from '../issues/types.ts';
+import { listAccountProfiles } from '../accounts/api.ts';
+import type { AccountProfile } from '../accounts/model.ts';
 import { notifyPatrolStateChange, patrolPath, watchPatrolStateChange, type PatrolExecutor, type PatrolExecutorProfile, type PatrolModel, type PatrolRunner, type PatrolSettings, type PatrolSnapshot } from './patrol-api.ts';
 
 const defaultRunner = (agentId = ''): PatrolRunner => ({ agentId, permission: 'danger-full-access' });
@@ -243,6 +245,7 @@ export function PatrolPanel({ teamId, onCreated }: { teamId: string; onCreated?:
   const [draft, setDraft] = useState<PatrolSettings>();
   const [patrolName, setPatrolName] = useState('');
   const [agents, setAgents] = useState<AgentOption[]>([]);
+  const [accountProfiles, setAccountProfiles] = useState<AccountProfile[]>([]);
   const [teamIssues, setTeamIssues] = useState<IssueRow[]>([]);
   const [milestonesByProject, setMilestonesByProject] = useState<
     Record<string, Array<{ id: string; name: string; state?: string; issueCounts?: { total: number; done: number } }>>
@@ -289,6 +292,9 @@ export function PatrolPanel({ teamId, onCreated }: { teamId: string; onCreated?:
     void loadIssueAgents(api, controller.signal, teamId).then((items) => {
       if (!controller.signal.aborted) { setAgents(items); setRosterLoaded(true); }
     }).catch((cause) => { if (!controller.signal.aborted) setError(errorText(cause)); });
+    void listAccountProfiles(api, { teamId }).then((items) => {
+      if (!controller.signal.aborted) setAccountProfiles(items.filter((p) => p.enabled));
+    }).catch(() => undefined);
     void new ApiIssueSource(api, teamId).load(controller.signal).then((rows) => {
       if (!controller.signal.aborted) setTeamIssues(rows);
     }).catch(() => undefined);
@@ -495,6 +501,45 @@ export function PatrolPanel({ teamId, onCreated }: { teamId: string; onCreated?:
           </div>
         </div> : <RunnerSettings role="执行" value={draft.executor} agentCell={executorPicker}
           targetIds={targets} agents={agents} loadCatalog={loadCatalog} onChange={(executor) => setDraft({ ...draft, executor })} />}
+        {(() => {
+          const relevantProfiles = targets.length
+            ? accountProfiles.filter((p) => targets.includes(p.agentId))
+            : accountProfiles;
+          if (!relevantProfiles.length) return null;
+          const allIds = relevantProfiles.map((p) => p.id);
+          const selectedIds = draft.executor.accountProfileIds ?? allIds;
+          const toggleProfile = (profileId: string) => {
+            const next = selectedIds.includes(profileId)
+              ? selectedIds.filter((id) => id !== profileId)
+              : [...selectedIds, profileId];
+            setDraft({
+              ...draft,
+              executor: {
+                ...draft.executor,
+                accountProfileIds: next.length === allIds.length ? null : next,
+              },
+            });
+          };
+          return (
+            <div className="patrol__executor-picker" style={{ marginTop: 8 }}>
+              <span>
+                参与轮巡的账号（默认全选 · 额度耗尽自动切换下一个同厂商账号 · 已选 {selectedIds.length}/{allIds.length}）
+              </span>
+              <div className="patrol__executor-chips" role="group" aria-label="参与轮巡的账号">
+                {relevantProfiles.map((profile) => {
+                  const checked = selectedIds.includes(profile.id);
+                  const ag = agents.find((a) => a.id === profile.agentId)?.name;
+                  return (
+                    <label key={profile.id} className={checked ? 'patrol__chip is-selected' : 'patrol__chip'}>
+                      <input type="checkbox" checked={checked} onChange={() => toggleProfile(profile.id)} />
+                      <span>{profile.label}{ag ? ` (${ag})` : ''}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
         <label className="patrol__instructions">
           <span>指令备注</span>
           <textarea

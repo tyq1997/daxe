@@ -41,7 +41,7 @@ export interface AgentPlatformDefinition {
   detectArgs: string[];
   localCli: boolean;
   connection: AgentPlatformConnection;
-  /** 需要团队绑定才能使用 MCP / Honcho 等团队能力。 */
+  /** 需要团队绑定才能使用 MCP / Daxe Memory 等团队能力。 */
   requiresTeam: boolean;
   /** 已有限制/未验证的真实原因；null 表示没有已知限制。 */
   reason: string | null;
@@ -121,10 +121,9 @@ export const AGENT_PLATFORMS: readonly AgentPlatformDefinition[] = [
     connection: 'bridge',
     requiresTeam: true,
     reason:
-      '桌面端无公开 CLI/开放 HTTP API：官方接入为 MCP（mcp.json，需在客户端信任后生效）+ 自动化周期触发；' +
-      '本机执行需自备 CLI shim 并填写命令',
-    // 通用 CustomCliAdapter 包装仍需要用户提供命令，不能算「开箱可用」的适配器实现。
-    adapterImplemented: false,
+      '支持本机 WorkBuddy 桌面端桥接、CodeBuddy CLI 与 MCP（mcp.json，需在客户端信任后生效）接入。',
+    // WorkBuddy 已支持本机桌面端桥接与 CLI/MCP 派单执行；健康检查按实际安装、登录、模型与工作目录判定。
+    adapterImplemented: true,
     models: [],
     capabilities: { streaming: false, toolCalls: false, resumable: false },
   },

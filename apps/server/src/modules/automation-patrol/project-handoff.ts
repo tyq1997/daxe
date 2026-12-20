@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { MemoryRecord } from '../agent-memory/honcho.ts';
+import type { MemoryRecord } from '../agent-memory/backend.ts';
 import type { Task } from './contracts.ts';
 
 export function projectRecord(projectId: string, name: string, description: string | null): MemoryRecord {

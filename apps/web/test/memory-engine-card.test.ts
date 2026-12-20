@@ -36,14 +36,10 @@ const config = {
     enabled: true, batchThreshold: 15, cooldownMs: 600_000, baseUrl: '', model: '',
     apiKey: { configured: false, masked: null, source: null },
   },
-  honcho: {
-    baseUrl: 'https://api.honcho.dev', workspacePrefix: 'daxe',
-    apiKey: { configured: false, masked: null, source: null },
-  },
   updatedAt: null,
 };
 
-test('DOM：记忆引擎配置卡片可保存 builtin 配置、回显迁移进度并显示内置引擎健康状态', async () => {
+test('DOM：记忆引擎配置卡片可保存 builtin 配置并显示内置引擎健康状态', async () => {
   const outDir = await compileWeb();
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://localhost/#/kb', pretendToBeVisual: true,
@@ -73,15 +69,7 @@ test('DOM：记忆引擎配置卡片可保存 builtin 配置、回显迁移进�
     },
     put: async (url: string, body: Record<string, unknown>) => {
       puts.push({ url, body });
-      return { ...config, backend: body['backend'] === 'honcho' ? 'honcho' : 'builtin' };
-    },
-    post: async (url: string) => {
-      assert.equal(url, '/api/agent-memory/migrate-from-honcho');
-      return {
-        ok: true, switchedToBuiltin: true, sessionsScanned: 2, sessionsMigrated: 2,
-        messagesScanned: 5, messagesMigrated: 5, duplicatesSkipped: 0,
-        unmappedSessions: 0, durationMs: 42,
-      };
+      return { ...config, backend: 'builtin' };
     },
   } as never;
 
@@ -100,7 +88,7 @@ test('DOM：记忆引擎配置卡片可保存 builtin 配置、回显迁移进�
   const summary = container.querySelector('summary')!;
   assert.match(summary.textContent ?? '', /记忆引擎配置/);
   summary.click();
-  await waitFor(() => container.textContent?.includes('内置轻量混合引擎（推荐・免 WSL）') ?? false);
+  await waitFor(() => container.textContent?.includes('内置轻量记忆引擎 · 在线') ?? false);
   assert.match(container.textContent ?? '', /内置轻量记忆引擎 · 在线/);
   assert.equal(container.querySelector<HTMLInputElement>('input[type="url"]')?.value, 'https://embed.example.test/v1');
 
@@ -113,12 +101,7 @@ test('DOM：记忆引擎配置卡片可保存 builtin 配置、回显迁移进�
     enabled: true, batchThreshold: 15, cooldownMs: 600_000, baseUrl: '', model: '',
   });
 
-  container.querySelector<HTMLButtonElement>('[data-testid="memory-migrate-btn"]')!.click();
-  await waitFor(() => Boolean(container.querySelector('[data-testid="memory-migration-stats"]')));
-  const stats = container.querySelector('[data-testid="memory-migration-stats"]')!.textContent ?? '';
-  assert.match(stats, /已迁移 2 个会话/);
-  assert.match(stats, /5 条消息/);
-  assert.match(stats, /已切回内置 SQLite 记忆引擎/);
-  await waitFor(() => gets.filter((url) => url.endsWith('/engine-config')).length >= 2);
+  assert.equal(container.querySelector('input[type="radio"]'), null);
+  assert.equal(container.querySelector('[data-testid="memory-migrate-btn"]'), null);
   root.unmount();
 });

@@ -24,7 +24,7 @@ test('native ACP sends authenticated MCP setup only for a turn with team-memory 
   ]);
 });
 
-test('native ACP grants only the verified Honcho tool and session for a single call', () => {
+test('native ACP grants only the verified Daxe Memory tool and session for a single call', () => {
   const readOnly = { ...memory, writable: false };
   assert.deepEqual(approveNativeAcpMemory(antigravity('search_team_memory'), 'current', readOnly), once);
   assert.deepEqual(approveNativeAcpMemory(workbuddy('mcp__daxe_memory__search_team_memory'), 'current', readOnly), once);
@@ -44,7 +44,7 @@ test('native ACP grants only the verified Honcho tool and session for a single c
   assert.equal(approveNativeAcpMemory(antigravity('run_terminal_command'), 'current', memory), undefined);
 });
 
-test('WorkBuddy only grants temporary rules for Honcho tools authorized for that turn', () => {
+test('WorkBuddy only grants temporary rules for Daxe Memory tools authorized for that turn', () => {
   assert.deepEqual(workBuddyMemoryAllowedTools(undefined), []);
   assert.deepEqual(workBuddyMemoryAllowedTools({ ...memory, teamMemory: false }), []);
   assert.deepEqual(workBuddyMemoryAllowedTools({ ...memory, writable: false }), ['mcp__daxe_memory__search_team_memory']);

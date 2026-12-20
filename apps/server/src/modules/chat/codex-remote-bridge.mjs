@@ -1053,14 +1053,61 @@ function loginStatusVerdict(result) {
   return !result?.error && result?.status === 0;
 }
 
+const CODEX_REASONING_LABELS = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '很高（Extra High）',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+function formatCodexEffortLabel(id, rawLabel) {
+  const cleanId = String(id || '').trim();
+  const cleanLabel = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  const localized = CODEX_REASONING_LABELS[cleanId.toLowerCase()];
+  if (localized && (!cleanLabel || cleanLabel.toLowerCase() === cleanId.toLowerCase())) return localized;
+  return cleanLabel || cleanId;
+}
+
+function extractCodexEfforts(entry) {
+  const rawList = Array.isArray(entry.efforts) ? entry.efforts
+    : Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts
+      : Array.isArray(entry.supported_reasoning_levels) ? entry.supported_reasoning_levels
+        : [];
+  const seen = new Map();
+  for (const item of rawList) {
+    let id = '';
+    let label = '';
+    let description;
+    if (typeof item === 'string') {
+      id = item.trim();
+      label = formatCodexEffortLabel(id);
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const candidate = item.id ?? item.reasoningEffort ?? item.effort ?? item.level;
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      id = candidate.trim();
+      label = formatCodexEffortLabel(id, typeof item.label === 'string' ? item.label : undefined);
+      if (typeof item.description === 'string' && item.description.trim()) description = item.description.trim().slice(0, 240);
+    }
+    if (!id || seen.has(id)) continue;
+    seen.set(id, { id, label, ...(description ? { description } : {}) });
+    if (seen.size >= 12) break;
+  }
+  return [...seen.values()];
+}
+
 function addModel(seen, entry, group) {
   if (!entry) return;
   if (typeof entry === 'string') {
     const id = entry.trim();
-    if (id && !seen.has(id)) seen.set(id, { id, label: id, group: group || 'OpenAI' });
+    if (id && !seen.has(id)) seen.set(id, { id, label: id, ...(group ? { group } : {}) });
     return;
   }
   if (typeof entry !== 'object' || Array.isArray(entry)) return;
+  if (entry.hidden === true || entry.visibility === 'hide') return;
   const idCandidate = entry.id ?? entry.slug ?? entry.model ?? entry.model_id ?? entry.value;
   if (typeof idCandidate !== 'string' || !idCandidate.trim()) return;
   const id = idCandidate.trim().slice(0, 200);
@@ -1068,8 +1115,19 @@ function addModel(seen, entry, group) {
   const label = [entry.label, entry.displayName, entry.display_name, entry.name]
     .find(value => typeof value === 'string' && value.trim())?.trim() || id;
   const modelGroup = [entry.group, entry.provider].find(value => typeof value === 'string' && value.trim())?.trim()
-    || group || 'OpenAI';
-  seen.set(id, { id, label: label.slice(0, 200), group: modelGroup.slice(0, 120) });
+    || group;
+  const efforts = extractCodexEfforts(entry);
+  const rawDefaultEffort = [entry.defaultEffort, entry.defaultReasoningEffort, entry.default_reasoning_level]
+    .find(value => typeof value === 'string' && value.trim())?.trim();
+  const defaultEffort = rawDefaultEffort && (!efforts.length || efforts.some(e => e.id === rawDefaultEffort))
+    ? rawDefaultEffort : undefined;
+  seen.set(id, {
+    id,
+    label: label.slice(0, 200),
+    ...(modelGroup ? { group: modelGroup.slice(0, 120) } : {}),
+    ...(efforts.length ? { efforts } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+  });
 }
 
 function collectModelsFromJson(seen, raw, group) {

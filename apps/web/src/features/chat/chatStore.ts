@@ -16,6 +16,15 @@ export interface ToolPayload {
   error?: string;
 }
 
+export interface ChatTraceStep {
+  id?: string;
+  kind: 'thinking' | 'tool';
+  label: string;
+  detail?: string;
+  toolName?: string;
+  status?: 'running' | 'done' | 'error';
+}
+
 export interface ChatMessage {
   id: string;
   role: MessageRole;
@@ -26,6 +35,7 @@ export interface ChatMessage {
   error?: string;
   attachments?: ChatAttachment[];
   missingImages?: number;
+  trace?: ChatTraceStep[];
 }
 
 export interface ChatAttachment {

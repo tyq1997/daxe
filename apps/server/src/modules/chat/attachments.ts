@@ -7,7 +7,7 @@ import type { NativeChatImage } from '@daex/adapters';
 import { appError } from '../../http/errors.ts';
 import { classifyKind, extractText } from '../kb/extract.ts';
 
-const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_BYTES = 50 * 1024 * 1024;
 const IMAGE_TYPES = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.webp', 'image/webp'], ['.gif', 'image/gif']]);
 const TYPE_BY_MAGIC = (bytes: Buffer): string | undefined => {
   if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
@@ -51,7 +51,7 @@ export class ChatAttachments {
       const ext = extname(name).toLowerCase();
       const bytes = Buffer.from(base64, 'base64');
       if (!bytes.length || bytes.length > MAX_BYTES || bytes.toString('base64') !== base64) {
-        throw appError('VALIDATION_ERROR', '单个附件必须为有效文件，且不超过 5 MB');
+        throw appError('VALIDATION_ERROR', '单个附件必须为有效文件，且不超过 50 MB');
       }
       const image = IMAGE_TYPES.get(ext);
       if (image && image !== TYPE_BY_MAGIC(bytes)) {
@@ -156,7 +156,15 @@ export class ChatAttachments {
       const tempDir = await realpath(tmpdir());
       const fromClipboard = relative(tempDir, dirname(resolved)) === '' &&
         /^codex-clipboard-[a-f0-9-]{36}\.(?:png|jpe?g|webp|gif)$/i.test(imageName);
-      if (!fromCodex && !fromClipboard) throw new Error('目录未授权');
+      const antigravityRoots = await Promise.all(
+        ['antigravity', 'antigravity-cli'].map((folder) =>
+          realpath(join(homedir(), '.gemini', folder, 'brain')).catch(() => ''),
+        ),
+      );
+      const fromAntigravity = antigravityRoots.some(
+        (root) => !!root && !/^(?:\.\.(?:[\\/]|$)|[A-Za-z]:)/.test(relative(root, resolved)),
+      );
+      if (!fromCodex && !fromClipboard && !fromAntigravity) throw new Error('目录未授权');
       const file = await stat(resolved);
       if (!file.isFile() || file.size > MAX_BYTES) throw new Error('图片超过上限');
       // 历史列表只需前 12 字节识别图片格式。真正加载图片时仍核验路径、大小和完整内容。

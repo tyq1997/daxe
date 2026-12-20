@@ -270,9 +270,9 @@ test('C10 路由：工具 scope 与角色/授权取交集，角色降级后工�
     headers: ctx.headers(),
   });
   assert.equal(before.statusCode, 200);
-  const adminTools = before.json() as { mcp: string[]; honcho: { read: boolean; write: boolean } };
+  const adminTools = before.json() as { mcp: string[]; memory: { read: boolean; write: boolean } };
   assert.ok(adminTools.mcp.includes('save_team_memory'));
-  assert.deepEqual(adminTools.honcho, { read: true, write: true });
+  assert.deepEqual(adminTools.memory, { read: true, write: true });
 
   const handle = openDatabase(ctx.dbPath);
   handle.sqlite
@@ -285,10 +285,10 @@ test('C10 路由：工具 scope 与角色/授权取交集，角色降级后工�
     headers: ctx.headers(),
   });
   assert.equal(after.statusCode, 200, after.body);
-  const viewerTools = after.json() as { mcp: string[]; honcho: { read: boolean; write: boolean } };
+  const viewerTools = after.json() as { mcp: string[]; memory: { read: boolean; write: boolean } };
   assert.ok(viewerTools.mcp.includes('search_team_memory'));
   assert.ok(!viewerTools.mcp.includes('save_team_memory'));
-  assert.deepEqual(viewerTools.honcho, { read: true, write: false });
+  assert.deepEqual(viewerTools.memory, { read: true, write: false });
 });
 
 test('C10 路由：授权时声明的 scope 超出角色上限直接被拒绝', async (t) => {

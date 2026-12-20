@@ -94,7 +94,7 @@ function guidance(dim: AgentHealthDimensionData) {
     case 'mcpHealthy':
       if (dim.status === 'unknown' && dim.evidenceSource === 'server_handshake') return '服务已连通，客户端首次成功调用 Daxe 工具后会自动验证。';
       return /过期|撤销/.test(dim.detail ?? '') ? '请重新授权 MCP 连接。' : dim.detail || '正在等待 MCP 自动巡检。';
-    case 'memorySync': return dim.detail || '请在共享记忆中确认 Honcho 服务已启动。';
+    case 'memorySync': return dim.detail || '请检查团队绑定和共享记忆授权。';
   }
 }
 

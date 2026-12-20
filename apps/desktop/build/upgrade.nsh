@@ -11,10 +11,6 @@ Var DaxeDesktopChoice
     GetFullPathName $1 "$INSTDIR"
     ${If} $0 == $1
       StrCpy $DaxeInPlace "1"
-      ${If} ${Silent}
-      ${AndIf} ${FileExists} "$INSTDIR\daxe-local-memory.disabled"
-        StrCpy $DaxeMemoryChoice "0"
-      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend

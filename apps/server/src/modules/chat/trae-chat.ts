@@ -7,11 +7,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  mergeTraceStep,
   traeAcpSession,
   type NativeChatMessage,
   type NativeChatSettings,
   type NativeChatSnapshot,
   type NativeChatSummary,
+  type NativeChatTraceStep,
   type NativeChatTurn,
 } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
@@ -140,6 +142,7 @@ export class TraeChat {
     const firstLine = input.prompt.trim().split(/\r?\n/, 1)[0]?.slice(0, 160) || 'Trae 会话';
     const title = previous?.session.title ?? firstLine;
     let response = '';
+    let trace: NativeChatTraceStep[] = [];
     let sessionId = previous?.session.id;
     let accepted = false;
 
@@ -179,6 +182,11 @@ export class TraeChat {
         onSession: (session) => announce(session?.id ?? ''),
         onAccepted: emitAccepted,
         onDelta,
+        onTrace: (step, opts) => {
+          emitAccepted();
+          trace = mergeTraceStep(trace, step, opts);
+          input.onTrace?.(step, opts);
+        },
         onProgress: input.onProgress,
       };
       const result = await traeAcpSession({
@@ -197,11 +205,13 @@ export class TraeChat {
       syncTraeModelCatalog(this.db, this.agentId, result.settings);
 
       const updatedAt = new Date().toISOString();
+      const finalizedTrace = trace.map((step) => step.status === 'running' ? { ...step, status: 'done' as const } : step);
       const messages: NativeChatMessage[] = [
         ...(previous?.messages ?? []),
         { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
-        ...(response
-          ? [{ id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt }]
+        ...(response || finalizedTrace.length
+          ? [{ id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt,
+              ...(finalizedTrace.length ? { trace: finalizedTrace } : {}) }]
           : []),
       ];
       const existing = this.db.sqlite

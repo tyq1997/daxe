@@ -19,12 +19,14 @@ import { buildSpawnSpec } from './gemini.ts';
 import {
   allowAcpToolOnce,
   approveNativeAcpMemory,
+  extractAcpContentText,
   hasNativeAcpMemory,
   nativeAcpMemoryServers,
   nativeAcpPrompt,
   withNativeAcp,
 } from './native-acp.ts';
 import { acpActivity, TURN_IDLE_MS } from './turn-progress.ts';
+import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -284,7 +286,7 @@ export async function traeAcpSession(options: TraeAcpOptions): Promise<TraeAcpSe
   const { cwd, turn } = options;
   const sessionId = options.sessionId;
   const signal = turn?.signal ?? options.signal;
-  const idleMs = turn?.timeoutMs ?? TURN_IDLE_MS;
+  const idleMs = turn?.timeoutMs;
   const permission = options.permission ?? turn?.permission;
   const env = { ...process.env, ...options.env };
   const configured = options.command?.trim() || 'traecli';
@@ -294,6 +296,7 @@ export async function traeAcpSession(options: TraeAcpOptions): Promise<TraeAcpSe
   }
   const launch = buildSpawnSpec(binary, traeAcpArgs(options.args, permission));
   const activity = acpActivity(idleMs);
+  const traceEmitter = createAcpTraceEmitter(turn?.onTrace);
   const toolNames = new Map<string, string>();
   let watchdog: ReturnType<typeof setInterval> | undefined;
   let target = sessionId;
@@ -334,10 +337,11 @@ export async function traeAcpSession(options: TraeAcpOptions): Promise<TraeAcpSe
       if (!prompting) return;
       const update = message.params?.['update'] as TraeUpdate | undefined;
       const progress = activity.observe(update);
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' &&
-          typeof update.content.text === 'string') {
+      traceEmitter.observe(update as AcpSessionUpdatePayload | undefined);
+      const chunkText = extractAcpContentText(update?.content);
+      if (update?.sessionUpdate === 'agent_message_chunk' && chunkText) {
         turn?.onProgress?.({ kind: 'text' });
-        turn?.onDelta(update.content.text);
+        turn?.onDelta(chunkText);
       } else if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text' &&
           typeof update.content.text === 'string') {
         turn?.onProgress?.({ kind: 'status', detail: `thinking:${update.content.text}` });
@@ -442,18 +446,21 @@ export async function traeAcpSession(options: TraeAcpOptions): Promise<TraeAcpSe
       prompting = true;
       turn.signal.throwIfAborted();
       turn.onAccepted?.();
-      const minutes = Math.max(1, Math.round(idleMs / 60_000));
-      watchdog = setInterval(() => {
-        if (activity.stale()) {
-          channel.close(new Error(`Trae 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
-        }
-      }, 15_000);
-      watchdog.unref?.();
+      if (idleMs && idleMs > 0) {
+        const minutes = Math.max(1, Math.round(idleMs / 60_000));
+        watchdog = setInterval(() => {
+          if (activity.stale()) {
+            channel.close(new Error(`Trae 连续 ${minutes} 分钟未收到有效输出或工具进展，请核实原会话`));
+          }
+        }, 15_000);
+        watchdog.unref?.();
+      }
       try {
         const reply = (await channel.request('session/prompt', {
           sessionId: target,
           prompt: nativeAcpPrompt(turn.prompt, turn.images),
-        }, idleMs)).result as { sessionId?: string; stopReason?: string } | undefined;
+        }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string } | undefined;
+        traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== target) throw new Error('Trae 返回了其他会话的结果');
         if (permissionRequested) throw new Error('Trae 需要在客户端确认此授权，请确认后重试。');
         if (reply?.stopReason !== 'end_turn') {

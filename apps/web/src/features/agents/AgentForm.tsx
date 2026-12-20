@@ -927,7 +927,7 @@ export function AgentForm({
     key: Exclude<
       keyof AgentFormValues,
       | 'autoProcessMode'
-      | 'cozeEnableMcp' | 'cozeEnableHoncho' | 'cozeEnableScheduler'
+      | 'cozeEnableMcp' | 'cozeEnableMemory' | 'cozeEnableScheduler'
       | 'agySandbox' | 'agySkipPermissions'
     >,
 
@@ -1615,7 +1615,7 @@ export function AgentForm({
       })}
       {creating && platformChoice && !needsTeam && teams.length > 0 && teamField(true)}
       {creating && platformChoice && <small className="muted">
-        接入后自动绑定 Honcho 并允许写入，可在智能体设置中停用。
+        接入后自动绑定 Daxe Memory 并允许写入，可在智能体设置中停用。
         {(isDsh || isAntigravity || ['codex', 'claude', 'gemini'].includes(values.adapterType) ||
           (workbuddy && values.workBuddyScope !== 'remote')) && <>
           {' '}Daxe 运行时，本机客户端自动读取匹配的项目记忆。会话存入个人记忆，项目摘要归入「我的项目记录」。
@@ -1704,11 +1704,11 @@ export function AgentForm({
           </select>
           {errors['teamId'] && <small role="alert">{errors['teamId']}</small>}
           {mode === 'edit' && <small className="muted">{isDsh
-            ? '调度与同一团队 Honcho 记忆按团队授权；绑定团队后才可配置为调度 Agent。'
+            ? '调度与同一团队 共享记忆按团队授权；绑定团队后才可配置为调度 Agent。'
             : isAntigravity
-              ? '反重力本机执行也按团队授权：绑定团队后可用 Worker MCP、同团队 Honcho 记忆与调度派单；能力状态以服务端实测为准。'
+              ? '反重力本机执行也按团队授权：绑定团队后可用 Worker MCP、同团队 共享记忆与调度派单；能力状态以服务端实测为准。'
               : '保存到团队后可用 Worker MCP / HTTP 桥接；能力状态以服务端实测为准。'}</small>}
-          {mode === 'edit' && !isDsh && <small className="muted">保存时自动绑定该团队的统一 Honcho 记忆；主密钥由 Daxe 服务端持有，不下发到平台。</small>}
+          {mode === 'edit' && !isDsh && <small className="muted">保存时自动绑定该团队的统一 共享记忆；主密钥由 Daxe 服务端持有，不下发到平台。</small>}
         </label>
       )}
       {values.platformId === 'doubao' && (
@@ -1818,10 +1818,10 @@ export function AgentForm({
           <label>
             <input
               type="checkbox"
-              checked={values.cozeEnableHoncho}
-              onChange={(event) => setValues((previous) => ({ ...previous, cozeEnableHoncho: event.target.checked }))}
+              checked={values.cozeEnableMemory}
+              onChange={(event) => setValues((previous) => ({ ...previous, cozeEnableMemory: event.target.checked }))}
             />
-            同团队 Honcho 读写（经 MCP 的 memory 工具）
+            通过 MCP 读写团队共享记忆
           </label>
           <label>
             <input
@@ -2063,7 +2063,7 @@ export function AgentForm({
               {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
             </select>
             {mode === 'edit' && <small className="muted">
-              绑定团队后可用于团队记忆（Honcho）与「切换为调度 Agent」的周期同步；调度要求 Agent 属于该团队。
+              绑定团队后可用于团队记忆（Daxe Memory）与「切换为调度 Agent」的周期同步；调度要求 Agent 属于该团队。
             </small>}
           </label>}
 
@@ -2253,7 +2253,7 @@ export function AgentForm({
               <ul>
                 {capabilities.items.map((item) => (
                   <li key={item.key} data-testid={`capability-${item.key}`} data-state={item.state}>
-                    <strong>{({ mcp: 'MCP', honcho: 'Honcho', dispatcher: '调度者', executor: '执行者' })[item.key]}</strong>
+                    <strong>{({ mcp: 'MCP', memory: 'Daxe Memory', dispatcher: '调度者', executor: '执行者' })[item.key]}</strong>
                     {' · '}{({ ready: '已验证', configured: '已配置（未验证）', partial: '部分可用', unavailable: '不可用', unknown: '未知' })[item.state] ?? item.state}
                     {' · '}{item.detail}
                   </li>
@@ -2313,7 +2313,7 @@ export function AgentForm({
 
       {mode === 'edit' && agentId && (
         <fieldset className="agent-field" data-testid="agent-memory-connection">
-          <legend>{values.teamId ? '团队记忆' : '个人记忆'} · Honcho</legend>
+          <legend>{values.teamId ? '团队记忆' : '个人记忆'} · Daxe Memory</legend>
           {memory ? (
             <>
               <p className="muted">
@@ -2321,7 +2321,7 @@ export function AgentForm({
                   : memory.writePolicy === 'read_only' ? '已绑定 · 只读' : '已绑定 · 已允许写入'}
                 {' · 工作区 '}
                 <code>{memory.workspace}</code>
-                {memory.configured ? '' : ' · Honcho 未配置'}
+                {memory.configured ? '' : ' · 共享记忆暂不可用'}
               </p>
               <p className="muted">
                 独立来源身份 <code>{memory.sourceIdentity}</code>
@@ -2347,7 +2347,7 @@ export function AgentForm({
               )}
             </>
           ) : (
-            <p className="muted">尚未绑定 Honcho 记忆。</p>
+            <p className="muted">尚未绑定 共享记忆。</p>
           )}
           <div className="agent-capability-actions">
             {!memory && (

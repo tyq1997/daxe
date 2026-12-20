@@ -20,7 +20,7 @@ const CapacityPatch = z.object({
 }).strict();
 const Feedback = z.object({
   text: z.string().trim().max(8000),
-  attachments: z.array(Upload).max(4).default([]),
+  attachments: z.array(Upload).max(20).default([]),
   archiveConfirmed: z.boolean().optional(),
 }).strict().refine(({ text, attachments }) => text.length > 0 || attachments.length > 0);
 const BlockerAction = z.object({
@@ -445,7 +445,7 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
     const { patrolId, id } = scope(request, true);
     return reply.status(202).send(taskSummary(deps.service().cancelExecution(patrolId, id!)));
   });
-  app.post(path + '/blockers/:id', { bodyLimit: 29 * 1024 * 1024 }, async (request, reply) => {
+  app.post(path + '/blockers/:id', { bodyLimit: 120 * 1024 * 1024 }, async (request, reply) => {
     const { patrolId, id } = scope(request, true);
     const service = deps.service();
     const config = service.config(patrolId);

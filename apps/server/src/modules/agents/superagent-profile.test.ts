@@ -26,7 +26,7 @@ test('档案只暴露真实接口：异步 intake + ticket 轮询，不声称结
   const profile = buildSuperAgentProfile({
     agent,
     origin: 'http://127.0.0.1:5181',
-    honchoConfigured: true,
+    memoryConfigured: true,
     workerKeyPresent: true,
     probe: { reachable: true, status: 'ready', detail: 'ready', version: null },
   });
@@ -55,7 +55,7 @@ test('setup 未完成时不把 Agent 标成可调度，并保留阻塞证据', (
   const profile = buildSuperAgentProfile({
     agent,
     origin: 'http://127.0.0.1:5181',
-    honchoConfigured: false,
+    memoryConfigured: false,
     workerKeyPresent: false,
     probe: {
       reachable: true,
@@ -74,7 +74,7 @@ test('setup 未完成时不把 Agent 标成可调度，并保留阻塞证据', (
     profile.capabilities.find((item) => item.key === 'issue-crud')?.state,
     'unavailable',
   );
-  assert.equal(profile.team.honchoConfigured, false);
+  assert.equal(profile.team.memoryConfigured, false);
 });
 
 test('未知参数与非回环地址直接判为不支持，不生成可用的 MCP 配置', () => {
@@ -85,7 +85,7 @@ test('未知参数与非回环地址直接判为不支持，不生成可用的 M
   const profile = buildSuperAgentProfile({
     agent: broken,
     origin: 'http://127.0.0.1:5181',
-    honchoConfigured: false,
+    memoryConfigured: false,
     workerKeyPresent: true,
   });
   assert.equal(profile.supported, false);

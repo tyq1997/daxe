@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { NativeChatSnapshot } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
-import { personalMemoryWorkspace, type MemoryRecord, type MemoryScopeKey } from './honcho.ts';
+import { personalMemoryWorkspace, type MemoryRecord, type MemoryScopeKey } from './backend.ts';
 
 export type Project = { id: string; name: string; teamId: string };
 export type Catalog = { projects: Project[]; issues: Map<string, string>; bound?: string | null };

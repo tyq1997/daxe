@@ -13,7 +13,6 @@ import {
   type AutoUpdaterLike,
   type UpdaterLogger,
 } from './updater.ts';
-import { selectWslDistro } from './local-honcho.ts';
 
 class FakeAutoUpdater extends EventEmitter implements AutoUpdaterLike {
   autoDownload = true;
@@ -92,12 +91,6 @@ test('打包态完整状态流转：检查 -> 发现新版本 -> 增量下载 ->
   assert.equal(fake.installed, true);
 });
 
-test('selectWslDistro 跳过 docker-desktop 并优先匹配 Ubuntu 发行版', () => {
-  assert.equal(selectWslDistro(['docker-desktop', 'ubuntu-tun']), 'ubuntu-tun');
-  assert.equal(selectWslDistro(['docker-desktop', 'ubuntu-tun', 'Ubuntu-24.04']), 'Ubuntu-24.04');
-  assert.equal(selectWslDistro(['docker-desktop', 'ubuntu-tun', 'Ubuntu-24.04'], 'ubuntu-tun'), 'ubuntu-tun');
-  assert.equal(selectWslDistro(['docker-desktop', 'docker-desktop-data']), undefined);
-});
 
 test('resolveUpdaterCacheDir 读取 app-update.yml 并仅在 Windows 返回缓存路径', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'daex-updater-res-'));

@@ -36,7 +36,7 @@ export interface LocalMcpOptions {
   commonMemory?: boolean;
   /** 两个工具集共用同一数据库句柄与业务 service。 */
   db?: () => DbHandle;
-  /** TAN-11000：知识库、Honcho 与认领工具复用同一业务 service。 */
+  /** TAN-11000：知识库、Daxe Memory 与认领工具复用同一业务 service。 */
   dispatcher?: () => DispatcherService;
   delegation?: () => McpDelegation;
   patrol?: BusinessToolDeps['patrol'];
@@ -386,7 +386,7 @@ export function registerLocalMcpRoutes(app: FastifyInstance, options: LocalMcpOp
       });
     }
 
-    // TAN-11000：知识库、Honcho 团队记忆与 Agent 认领工具。
+    // TAN-11000：知识库、团队记忆与 Agent 认领工具。
     if (options.db && options.dispatcher && options.memory) {
       registerKnowledgeTools(server, {
         commonMemory: options.commonMemory,

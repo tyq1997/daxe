@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
-  CodexChat, DshAdapter, DshChatHistory, createDshChatSession, dshChatSettings, dshModelCatalog, sendDshChatTurn, mergeDshEnv, resolveExecutable, resolveGrokExecutable,
+  CodexChat, DshAdapter, DshChatHistory, createDshChatSession, dshChatSettings, dshModelCatalog, formatToolTraceStep, sendDshChatTurn, mergeDshEnv, resolveExecutable, resolveGrokExecutable,
   resolveTraeExecutable,
   WorkBuddyGatewayError, WorkBuddyHttpAdapter,
   type NativeChatMessage, type NativeChatSettings, type NativeChatSnapshot, type NativeChatSummary, type NativeChatTurn,
@@ -68,7 +68,7 @@ export interface ChatProvider {
 
 export function safeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
-    if (/^(AUTH_TOKEN$|DAEX_(?:AUTH|HONCHO|WORKBUDDY_GATEWAY|DESKTOP_CODEX_MCP_TOKEN|LINEAR_API_KEY)|CODEBUDDY_GATEWAY_PASSWORD$|SMTP_)/i.test(key)) {
+    if (/^(AUTH_TOKEN$|DAEX_(?:AUTH|MEMORY|EMBEDDING|.*_API_KEY$|WORKBUDDY_GATEWAY|DESKTOP_CODEX_MCP_TOKEN|LINEAR_API_KEY)|CODEBUDDY_GATEWAY_PASSWORD$|SMTP_)/i.test(key)) {
       env[key] = undefined;
     }
   }
@@ -158,7 +158,10 @@ class DshChat implements ChatProvider {
   }
 
   async settings(id?: string, selectedModel?: string): Promise<NativeChatSettings> {
-    if (!id) throw appError('VALIDATION_ERROR', '请先选择已建立的 DSH 会话');
+    if (!id) {
+      if (!selectedModel && this.modelCatalog) return this.modelCatalog();
+      throw appError('VALIDATION_ERROR', '请先选择已建立的 DSH 会话');
+    }
     const { session } = await this.readPersisted(id);
     if (await this.desktop.find(session)) {
       if (selectedModel) throw appError('CONFLICT', '请在 DSH 桌面端更改原会话模型');
@@ -275,6 +278,15 @@ class DshChat implements ChatProvider {
     const launch = this.controls(cwd);
     const env = { ...launch.env };
     if (input.memory) env['DAEX_NATIVE_MCP_TOKEN'] = input.memory.token;
+    let thoughtIdx = 0;
+    let activeThoughtId: string | null = null;
+    const closeThought = () => {
+      if (!activeThoughtId) return;
+      input.onTrace?.({ id: activeThoughtId, kind: 'thinking', label: '思考', status: 'done' });
+      activeThoughtId = null;
+      thoughtIdx += 1;
+    };
+    const toolMeta = new Map<string, { name: string; args?: unknown }>();
     const dsh = new DshAdapter({
       cwd,
       bin: launch.binary,
@@ -285,6 +297,11 @@ class DshChat implements ChatProvider {
       patchFiles: options.patchFiles,
       addDirs: options.addDirs,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      onThinking: (text) => {
+        input.onAccepted?.();
+        activeThoughtId ??= `thought-${thoughtIdx}`;
+        input.onTrace?.({ id: activeThoughtId, kind: 'thinking', label: '思考', detail: text, status: 'running' }, { append: true });
+      },
     });
     let streamedText = false;
     let error = '';
@@ -297,18 +314,39 @@ class DshChat implements ChatProvider {
           input.onProgress?.({ kind: 'status', detail: 'running' });
         }
         if (event.type === 'tool_call' && typeof event.payload['name'] === 'string') {
+          closeThought();
+          const callId = typeof event.payload['callId'] === 'string' ? event.payload['callId'] : `tool-${toolMeta.size + 1}`;
+          toolMeta.set(callId, { name: event.payload['name'], args: event.payload['arguments'] });
           input.onProgress?.({ kind: 'tool', detail: event.payload['name'] });
+          input.onTrace?.(formatToolTraceStep({
+            id: callId,
+            toolName: event.payload['name'],
+            args: event.payload['arguments'],
+            status: 'running',
+          }));
         }
         if (event.type === 'tool_result') {
+          const callId = typeof event.payload['callId'] === 'string' ? event.payload['callId'] : '';
+          const meta = callId ? toolMeta.get(callId) : undefined;
           input.onProgress?.({ kind: 'tool', detail: 'tool_result' });
+          if (callId && meta) {
+            input.onTrace?.(formatToolTraceStep({
+              id: callId,
+              toolName: meta.name,
+              args: meta.args,
+              status: event.payload['ok'] === false ? 'error' : 'done',
+            }));
+          }
         }
         if (event.type === 'text' && typeof event.payload['text'] === 'string') {
+          closeThought();
           streamedText ||= Boolean(event.payload['text']);
           input.onProgress?.({ kind: 'text' });
           input.onDelta(event.payload['text']);
         }
         if (event.type === 'error' && typeof event.payload['message'] === 'string') error = event.payload['message'];
         if (event.type === 'done') {
+          closeThought();
           const { payload } = event;
           terminalStatus = payload.status;
           if ('errorMessage' in payload && typeof payload.errorMessage === 'string') error ||= payload.errorMessage;

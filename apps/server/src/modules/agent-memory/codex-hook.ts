@@ -5,7 +5,7 @@ import { CodexChat } from '@daex/adapters';
 import { nativeCommand } from './native-install.ts';
 
 export async function reviewCodexHook(root: string, agentId: string, confirmation?: string, stillAllowed = () => true) {
-  const script = join(root, 'daxe-honcho.mjs');
+  const script = join(root, 'daxe-memory.mjs');
   const source = join(root, 'hooks.json');
   const command = nativeCommand('codex', script);
   const bundled = readFileSync(new URL('./native-hook.mjs', import.meta.url));

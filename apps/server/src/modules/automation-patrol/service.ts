@@ -21,7 +21,7 @@ import { hasBlockedOutput } from './blocked-output.ts';
 import { createNotification } from '../notifications/store.ts';
 import { mergeRepairAttempts } from './merge-repair.ts';
 import { findDuplicateTask } from './duplicate-implementation.ts';
-import type { MemoryRecord } from '../agent-memory/honcho.ts';
+import type { MemoryRecord } from '../agent-memory/backend.ts';
 import { deliveryRecord, projectRecord } from './project-handoff.ts';
 import { ManualArchiveRequired, PatrolExecution } from './execution.ts';
 import { executionChoices, selectedAgentExecution, selectedExecution, type AgentExecutionChoice, type Choice } from './executor-selection.ts';
@@ -2939,7 +2939,7 @@ export class PatrolService {
 
   private saveHandoff(teamId: string, ownerId: string, projectId: string, records: MemoryRecord[]) {
     if (records.length) void this.deps.writeProjectMemory?.(this.teamOf(teamId), ownerId, projectId, records).catch(() => {
-      if (!this.controller.signal.aborted) this.record(teamId, '项目记忆同步待重试', 'Honcho 暂不可用，下次轮巡会重新同步。');
+      if (!this.controller.signal.aborted) this.record(teamId, '项目记忆同步待重试', 'Daxe Memory 暂不可用，下次轮巡会重新同步。');
     });
   }
 
@@ -4510,7 +4510,34 @@ export class PatrolService {
           let activeHandoff = preparedHandoff;
           // TAN-11216：账号接力状态（任务级计数持久化；本轮流中继上下文保存在闭包）。
           const relayScope = `account-relay:patrol:${this.teamOf(teamId)}:${issue.id}`;
-          const relayPolicy = this.accountRelay.policyFor(teamId, issue.projectId);
+          const configuredPolicy = this.accountRelay.policyFor(this.teamOf(teamId), issue.projectId);
+          const allTeamProfiles = this.accountRelay.profiles(this.teamOf(teamId)).filter((p) => p.enabled);
+          const patrolSelectedIds = settings.executor.accountProfileIds;
+          const allowedSet = patrolSelectedIds ? new Set(patrolSelectedIds) : null;
+          const agentProfiles = allTeamProfiles.filter(
+            (p) => p.agentId === attemptRunner.agentId && (!allowedSet || allowedSet.has(p.id)),
+          );
+          const relayPolicy = (() => {
+            if (configuredPolicy?.enabled) {
+              if (!allowedSet) return configuredPolicy;
+              const filtered = (configuredPolicy.candidates ?? []).filter((id) => allowedSet.has(id));
+              return { ...configuredPolicy, candidates: filtered.length ? filtered : [...allowedSet] };
+            }
+            if (agentProfiles.length > 0) {
+              return {
+                id: `patrol-auto:${teamId}`,
+                teamId: this.teamOf(teamId),
+                projectId: issue.projectId,
+                orderingStrategy: 'same-tool-first' as const,
+                candidates: agentProfiles.map((p) => p.id),
+                maxConcurrentPerVendor: 1,
+                allowedErrorCodes: ['quota-exhausted', 'rate-limited'],
+                maxRelaysPerTask: Math.max(3, agentProfiles.length),
+                enabled: true,
+              };
+            }
+            return configuredPolicy;
+          })();
           let attemptProfileId: string | undefined = attemptRunner.accountProfileId ?? task.accountProfileId;
           let relayCount = task.accountRelayCount ?? 0;
           let activeRelayMode: AccountRelayMode | undefined;

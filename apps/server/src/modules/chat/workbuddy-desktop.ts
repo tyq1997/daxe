@@ -4,7 +4,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
-import { workBuddyAcpSession, workBuddyCliAuth, type NativeChatMessage, type NativeChatSummary, type NativeChatTurn } from '@daex/adapters';
+import { formatToolTraceStep, workBuddyAcpSession, workBuddyCliAuth, type NativeChatMessage, type NativeChatSummary, type NativeChatTraceStep, type NativeChatTurn } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
 import { officialWorkBuddyCli } from './workbuddy-cli-login.ts';
 
@@ -120,35 +120,77 @@ export class WorkBuddyDesktopChat {
     return row;
   }
 
-  private async messages(row: Row): Promise<NativeChatMessage[]> {
+  private async messages(row: Row, busy = false): Promise<NativeChatMessage[]> {
     const file = transcript(this.root, row);
     if (!existsSync(file)) return [];
     const stream = createReadStream(file, { encoding: 'utf8' });
     const messages: NativeChatMessage[] = [];
+    let pendingTrace: NativeChatTraceStep[] = [];
+    let pendingTraceTime = new Date(row.updated).toISOString();
     try {
       for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
         let event;
         try { event = JSON.parse(line); } catch { continue; }
         if (event?.type !== 'message' || !['user', 'assistant'].includes(event.role) || event.sessionId !== row.id ||
             typeof event.cwd !== 'string' || win32.normalize(event.cwd).toLowerCase() !== win32.normalize(row.cwd).toLowerCase()) continue;
+        const ownTrace: NativeChatTraceStep[] = [];
+        if (event.role === 'assistant' && Array.isArray(event.content)) {
+          for (const part of event.content as Array<Record<string, unknown> | null>) {
+            if (!part || typeof part !== 'object') continue;
+            if (part['type'] === 'thinking' || part['type'] === 'reasoning') {
+              const t = typeof part['thinking'] === 'string' ? part['thinking'] : typeof part['text'] === 'string' ? part['text'] : '';
+              if (t.trim()) ownTrace.push({ kind: 'thinking', label: '思考', detail: t.trim().slice(0, 1200), status: 'done' });
+            } else if (part['type'] === 'tool_use' || part['type'] === 'tool_call') {
+              const name = typeof part['name'] === 'string' ? part['name'] : typeof part['tool'] === 'string' ? part['tool'] : '';
+              if (name) {
+                ownTrace.push(formatToolTraceStep({
+                  id: typeof part['id'] === 'string' ? part['id'] : undefined,
+                  toolName: name,
+                  args: part['input'] ?? part['arguments'],
+                  status: 'done',
+                }));
+              }
+            }
+          }
+        }
         const text: string = typeof event.content === 'string' ? event.content : Array.isArray(event.content)
           ? event.content.filter((part: { type?: string; text?: string } | null) => part && ['text', 'input_text', 'output_text'].includes(part.type ?? '') && typeof part.text === 'string')
             .map((part: { text: string }) => part.text).join('\n') : '';
         const wrapped = event.role === 'user' && /<user_query>([\s\S]*)<\/user_query>\s*$/.exec(text);
         const rawText = wrapped ? wrapped[1]!.trim() : text;
-        if (!rawText || (event.role === 'user' && !wrapped && text.includes('<system-reminder>'))) continue;
+        if (!rawText) {
+          if (event.role === 'assistant' && ownTrace.length > 0) {
+            pendingTrace.push(...ownTrace);
+            pendingTraceTime = new Date(event.timestamp || row.updated).toISOString();
+          }
+          continue;
+        }
+        if (event.role === 'user' && !wrapped && text.includes('<system-reminder>')) continue;
         const content = event.role === 'user' ? rawText.replace(/(?:\r?\n)+\[Daxe-[a-f0-9-]{36}\]\s*$/, '') : rawText;
+        const trace = event.role === 'assistant' ? [...pendingTrace, ...ownTrace] : [];
+        pendingTrace = [];
         messages.push({ id: String(event.id || row.id + '-' + messages.length), role: event.role, content,
-          status: 'done', createdAt: new Date(event.timestamp || row.updated).toISOString() });
+          status: 'done', createdAt: new Date(event.timestamp || row.updated).toISOString(),
+          ...(trace.length ? { trace } : {}) });
       }
     } finally { stream.destroy(); }
+    if (busy && pendingTrace.length > 0) {
+      messages.push({
+        id: `${row.id}-live-trace`,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        createdAt: pendingTraceTime,
+        trace: pendingTrace,
+      });
+    }
     return messages;
   }
 
   async read(id: string) {
     const row = this.row(id);
     const session = this.summary(row);
-    const messages = await this.messages(row);
+    const messages = await this.messages(row, Boolean(session.busy));
     return { session, messages, busy: Boolean(session.busy) };
   }
 

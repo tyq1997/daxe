@@ -25,7 +25,6 @@ import {
   type RuntimeAccess,
 } from '@daex/core';
 import type { MemoryBackend } from '../agent-memory/backend.ts';
-import { HonchoMemory } from '../agent-memory/honcho.ts';
 import type { AgentCapabilityChecks } from './capability-checks.ts';
 import type { WorkBuddyLogin } from '../chat/workbuddy-cli-login.ts';
 import {
@@ -65,7 +64,7 @@ export const ACTIVE_RUN_STATUSES = ['queued', 'running', 'awaiting_approval'] as
 
 export interface AgentServiceDeps {
   capabilities?: AgentCapabilityChecks;
-  /** TAN-11226：记忆后端状态（default builtin SQLite / 可选 Honcho）。 */
+  /** TAN-11226：内置记忆引擎状态。 */
   memory?: () => MemoryBackend;
   workBuddyLogin?: Pick<WorkBuddyLogin, 'status'>;
   /** 测试注入；默认用 @daex/adapters 的 detectCli（异步、5s 超时）。 */
@@ -127,7 +126,7 @@ export class AgentService {
   private memoryConfigured(teamId: string): boolean {
     const memory = this.deps.memory?.();
     if (memory) return memory.status(teamId).configured;
-    return new HonchoMemory(process.env).status(teamId).configured;
+    return false;
   }
 
   /**
@@ -188,7 +187,7 @@ export class AgentService {
     if (!teamId) {
       throw new AgentRegistryError(
         'VALIDATION_ERROR',
-        '扣子 Agent 必须绑定团队：MCP 工具、Honcho 记忆与调度派单都按团队隔离',
+        '扣子 Agent 必须绑定团队：MCP 工具、共享记忆与调度派单都按团队隔离',
       );
     }
     if (cozeNeedsTeam(config.enable) && !teamId) {
@@ -587,7 +586,7 @@ export class AgentService {
       throw new AgentRegistryError('VALIDATION_ERROR', '请选择至少一个标签');
     }
     // TAN-11031/11032/11038：本机 CLI 与桥接平台都允许绑定团队，但团队必须真实存在，
-    // 否则团队 MCP / Honcho / 调度都会指向空目标。
+    // 否则团队 MCP / Daxe Memory / 调度都会指向空目标。
     if (
       input.teamId &&
       !this.handle.sqlite.prepare('SELECT id FROM teams WHERE id = ?').get(input.teamId)
@@ -759,7 +758,7 @@ export class AgentService {
 
   /**
    * TAN-11024：四项能力状态。每项都来自本地真实事实：
-   * worker key 表、Honcho 配置、dispatcher 自动处理模式、适配器/探测健康度。
+   * worker key 表、Daxe Memory 配置、dispatcher 自动处理模式、适配器/探测健康度。
    */
   capabilities(id: string): AgentCapabilitiesView {
     const row = this.requireRow(id);
@@ -803,30 +802,29 @@ export class AgentService {
           },
     );
 
-    const honchoConfigured = row.teamId
+    const memoryConfigured = row.teamId
       ? this.memoryConfigured(row.teamId)
       : false;
-    // Honcho 只有配置校验（API Key/Base URL），没有实连证据时不能声称就绪。
     items.push(
       !row.teamId
         ? {
-            key: 'honcho',
+            key: 'memory',
             state: 'unavailable',
             ready: false,
             detail: '未绑定团队，团队记忆不可用',
           }
-        : honchoConfigured
+        : memoryConfigured
           ? {
-              key: 'honcho',
+              key: 'memory',
               state: 'configured',
               ready: false,
-              detail: 'Honcho 凭据与地址已配置，尚未通过团队记忆搜索验证连通',
+              detail: '内置引擎可用，尚未验证团队记忆搜索',
             }
           : {
-              key: 'honcho',
+              key: 'memory',
               state: 'unavailable',
               ready: false,
-              detail: 'Honcho 未配置（DAEX_HONCHO_API_KEY / BASE_URL）',
+              detail: '团队记忆暂不可用',
             },
     );
 
@@ -922,7 +920,7 @@ export class AgentService {
 
   /**
    * TAN-11194：执行 6 维分层健康体检（不凭单一 CLI 登录标绿）。
-   * 依次探测 CLI 安装/登录态，并复用 MCP/Honcho/会话连接证据返回最新 6 维矩阵。
+   * 依次探测 CLI 安装/登录态，并复用 MCP/Daxe Memory/会话连接证据返回最新 6 维矩阵。
    */
   async healthCheck(id: string, _options?: { fix?: HealthDimensionKey }): Promise<AgentHealthMatrix> {
     const row = this.requireRow(id);
@@ -938,56 +936,56 @@ export class AgentService {
 
   /**
    * TAN-11031：Codex 平台档案。
-   * 只汇总本机/本库的真实状态：注册表 args、安装版本、团队、Honcho 配置、Worker 密钥。
+   * 只汇总本机/本库的真实状态：注册表 args、安装版本、团队、Daxe Memory 配置、Worker 密钥。
    */
   codexProfile(id: string, origin: string): CodexAgentProfile {
     const row = this.requireRow(id);
     const view = toAgentView(row);
-    const honchoConfigured = view.teamId
+    const memoryConfigured = view.teamId
       ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
     );
-    return buildCodexProfile({ agent: view, origin, honchoConfigured, workerKeyPresent });
+    return buildCodexProfile({ agent: view, origin, memoryConfigured, workerKeyPresent });
   }
 
   /**
    * TAN-11036：DSH 平台档案。只读真实配置，不写探测结果：
-   * 启动参数来自 core 契约，MCP patch 由原生插件字段生成，团队/Honcho/调度来自本地事实。
+   * 启动参数来自 core 契约，MCP patch 由原生插件字段生成，团队/Daxe Memory/调度来自本地事实。
    */
   dshProfile(id: string, origin: string): DshAgentProfile {
     const row = this.requireRow(id);
     const view = toAgentView(row);
-    const honchoConfigured = view.teamId
+    const memoryConfigured = view.teamId
       ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
     );
-    return buildDshProfile({ agent: view, origin, honchoConfigured, workerKeyPresent });
+    return buildDshProfile({ agent: view, origin, memoryConfigured, workerKeyPresent });
   }
 
   /**
    * TAN-11035：反重力平台档案。
-   * 汇总注册表 args、平台版本、MCP 配置文件、团队/Honcho/Worker 密钥等真实状态。
+   * 汇总注册表 args、平台版本、MCP 配置文件、团队/Daxe Memory/Worker 密钥等真实状态。
    */
   antigravityProfile(id: string, origin: string): AntigravityAgentProfile {
     const row = this.requireRow(id);
     const view = toAgentView(row);
-    const honchoConfigured = view.teamId
+    const memoryConfigured = view.teamId
       ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
       this.handle.sqlite.prepare('SELECT 1 FROM agent_worker_keys WHERE agent_id = ?').get(id),
     );
-    return buildAntigravityProfile({ agent: view, origin, honchoConfigured, workerKeyPresent });
+    return buildAntigravityProfile({ agent: view, origin, memoryConfigured, workerKeyPresent });
   }
 
   /**
    * TAN-11033：扣子平台档案。
    *
-   * 只汇总本库真实状态：adapter_config、密钥保险库 label、Worker 密钥、Honcho 配置、
+   * 只汇总本库真实状态：adapter_config、密钥保险库 label、Worker 密钥、Daxe Memory 配置、
    * 团队调度配置。没有证据的能力一律 blocked/unsupported，由前端原样展示。
    */
   cozeProfile(id: string, origin: string): CozeAgentProfile {
@@ -1026,7 +1024,7 @@ export class AgentService {
       // schedule_configs 尚未迁移时按「未配置调度」处理。
       schedule = null;
     }
-    const honchoConfigured = view.teamId
+    const memoryConfigured = view.teamId
       ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
@@ -1036,7 +1034,7 @@ export class AgentService {
       agent: view,
       origin,
       cozeToken: { configured: keyRows.length > 0, labels: keyRows.map((item) => item.label) },
-      honchoConfigured,
+      memoryConfigured,
       workerKeyPresent,
       schedule,
     });
@@ -1120,7 +1118,7 @@ export class AgentService {
   async superagentProfile(id: string, origin: string): Promise<SuperAgentAgentProfile> {
     const row = this.requireRow(id);
     const view = toAgentView(row);
-    const honchoConfigured = view.teamId
+    const memoryConfigured = view.teamId
       ? this.memoryConfigured(view.teamId)
       : false;
     const workerKeyPresent = Boolean(
@@ -1133,7 +1131,7 @@ export class AgentService {
     return buildSuperAgentProfile({
       agent: view,
       origin,
-      honchoConfigured,
+      memoryConfigured,
       workerKeyPresent,
       probe,
     });

@@ -160,10 +160,11 @@ export function Sidebar(state: SidebarState): string {
   return `
   <aside id="sidebar" class="sidebar ${collapsed ? 'is-collapsed' : ''}" aria-label="主导航">
     <div class="sidebar-head">
-      <a class="shell-brand" href="#/" aria-label="Daxe 工作区首页">
+      <a class="shell-brand" href="#/" aria-label="Daxe 工作区首页" title="Daxe 工作区">
         <img src="./assets/brand/daxe.svg" width="30" height="30" alt="" />
         <span>Daxe <span class="shell-brand__scope">工作区</span></span>
       </a>
+      <button id="sidebar-collapse-btn" class="icon-btn sidebar-collapse-btn" type="button" title="折叠 / 展开左侧导航" aria-label="折叠或展开左侧导航">${icon('panel')}</button>
       <button id="sidebar-close" class="sidebar-close" type="button" aria-label="关闭导航">${icon('close')}</button>
     </div>
     <div class="shell-nav-scroll">
@@ -181,7 +182,7 @@ export function Sidebar(state: SidebarState): string {
         ${navItem('automation', '自动化', null, '#/automation')}
         ${navItem('agents', '智能体', null, '#/agents')}
         ${navItem('kb', '记忆库', null, '#/kb')}
-        ${navItem('usage', '账户用量', null, '#/account-usage')}
+        ${navItem('usage', '账号管理', null, '#/account-usage')}
       </nav>
 
       <div class="sidebar-section-label">工作台</div>
@@ -236,7 +237,6 @@ export function Shell(state: SidebarState, theme: ThemeState): string {
     ${Sidebar(state)}
     <div class="workspace">
       ${Topbar()}
-      <div id="local-memory-banner-root"></div>
       <main class="content" id="content">${Content()}</main>
     </div>
     <div id="run-rail-root" hidden></div>

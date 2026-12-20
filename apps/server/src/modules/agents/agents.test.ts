@@ -1,3 +1,4 @@
+import { SqliteMemoryBackend } from '../agent-memory/sqlite-memory.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -891,7 +892,7 @@ test('TAN-11024：八平台持久化、切换清字段、能力状态来自真�
     assert.match(body.restriction, /豆包/);
     assert.deepEqual(
       body.items.map((item) => item.key),
-      ['mcp', 'honcho', 'dispatcher', 'executor'],
+      ['mcp', 'memory', 'dispatcher', 'executor'],
     );
     const mcp = body.items.find((item) => item.key === 'mcp')!;
     assert.equal(mcp.state, 'unavailable');
@@ -1061,7 +1062,7 @@ test('TAN-11037：OpenClaud 可选配置仅该平台接受，档案只给真实�
   }
 });
 
-test('TAN-11024 返修：仅有配置不显示已验证（Worker 密钥 / Honcho / 自动处理）', async (t) => {
+test('TAN-11024 返修：仅有配置不显示已验证（Worker 密钥 / Daxe Memory / 自动处理）', async (t) => {
   const path = tempDb(t);
   const handle = openDatabase(path);
   const now = new Date().toISOString();
@@ -1070,7 +1071,7 @@ test('TAN-11024 返修：仅有配置不显示已验证（Worker 密钥 / Honcho
       'INSERT INTO teams (id, name, key, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, 1)',
     )
     .run('team-cap', '能力团队', 'CAP', now, now);
-  const service = new AgentService(handle);
+  const service = new AgentService(handle, { memory: () => new SqliteMemoryBackend(handle) });
   // TAN-11033：显式选扣子平台后 botId 为必填（配置不完整不再允许落库）。
   const agent = service.create({
     name: '配置未验证的桥接 Agent',
@@ -1082,8 +1083,6 @@ test('TAN-11024 返修：仅有配置不显示已验证（Worker 密钥 / Honcho
   handle.sqlite
     .prepare('INSERT INTO agent_worker_keys (agent_id, token_hash) VALUES (?, ?)')
     .run(agent.id, 'hash-only-no-heartbeat');
-  const previousKey = process.env['DAEX_HONCHO_API_KEY'];
-  process.env['DAEX_HONCHO_API_KEY'] = 'test-honcho-key';
   try {
     const caps = service.capabilities(agent.id);
     const byKey = Object.fromEntries(caps.items.map((item) => [item.key, item])) as Record<
@@ -1092,13 +1091,11 @@ test('TAN-11024 返修：仅有配置不显示已验证（Worker 密钥 / Honcho
     >;
     assert.equal(byKey['mcp']?.state, 'configured');
     assert.equal(byKey['mcp']?.ready, false);
-    assert.equal(byKey['honcho']?.state, 'configured');
-    assert.equal(byKey['honcho']?.ready, false);
+    assert.equal(byKey['memory']?.state, 'configured');
+    assert.equal(byKey['memory']?.ready, false);
     assert.equal(byKey['dispatcher']?.state, 'configured');
     assert.equal(byKey['dispatcher']?.ready, false);
   } finally {
-    if (previousKey === undefined) delete process.env['DAEX_HONCHO_API_KEY'];
-    else process.env['DAEX_HONCHO_API_KEY'] = previousKey;
     closeDatabase(handle);
   }
 });

@@ -1,3 +1,4 @@
+import { rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,7 @@ import { migrateDatabase } from '../../db/migrate.ts';
 import { AgentService } from '../agents/service.ts';
 import { CreateAgentSchema } from '../agents/schemas.ts';
 import { AgentMemoryConnections } from './connections.ts';
-import { HonchoMemory } from './honcho.ts';
+import { SqliteMemoryBackend } from './sqlite-memory.ts';
 import { nativeBridge } from './native-bridge.ts';
 import { installClientMcpRouting, installNativeHook } from './native-install.ts';
 import {
@@ -34,7 +35,7 @@ test('Codex 本机首次接入须确认精确命令，信任保留且不影响�
     env: { NODE_ENV: 'test', ELECTRON_RUN_AS_NODE: '1', AUTH_TOKEN: token, LOG_LEVEL: 'silent',
       DAEX_DB_PATH: join(home, 'new.db'), DAEX_BOOTSTRAP_DEFAULT_TEAM: '0' },
   });
-  t.after(async () => { await app.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }); });
+  t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }); });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const headers = { 'x-daex-token': token };
   const res = await app.inject({ method: 'POST', url: '/api/agents', headers,
@@ -63,10 +64,26 @@ test('Codex 本机首次接入须确认精确命令，信任保留且不影响�
   assert.equal((await read()).json().trusted, true);
   assert.match(readFileSync(config, 'utf8'), /untouched/);
   assert.equal(readFileSync(config, 'utf8').match(/trusted_hash/g)?.length, 2);
-  writeFileSync(join(root, 'daxe-honcho.mjs'), 'changed');
+  writeFileSync(join(root, 'daxe-memory.mjs'), 'changed');
   assert.ok((await accept(fingerprint)).statusCode >= 400);
   await app.inject({ method: 'POST', url: '/api/agents/' + res.json().id + '/memory/consent', headers, payload: { granted: false } });
   assert.equal((await read()).statusCode, 403);
+});
+
+test('临时桌面服务未指定客户端根目录时，即使是开发模式也不接管记忆钩子', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'daxe-no-client-home-'));
+  const root = join(home, '.dsh');
+  const token = 'test-desktop-native-memory';
+  const app = buildApp({
+    env: { NODE_ENV: 'development', ELECTRON_RUN_AS_NODE: '1', AUTH_TOKEN: token, LOG_LEVEL: 'silent',
+      DAEX_DB_PATH: join(home, 'new.db'), DAEX_BOOTSTRAP_DEFAULT_TEAM: '0', DSH_HOME: root },
+  });
+  t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }); });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const res = await app.inject({ method: 'POST', url: '/api/agents', headers: { 'x-daex-token': token },
+    payload: { name: 'dsh', adapterType: 'dsh', command: 'dsh' } });
+  assert.equal(res.statusCode, 201, res.body);
+  for (const file of ['daxe-memory.mjs', 'daxe-memory.json']) assert.equal(existsSync(join(root, file)), false);
 });
 
 test('桌面首次接入走真实添加接口，返回前落下配置，撤回授权不必重启', async t => {
@@ -81,7 +98,7 @@ test('桌面首次接入走真实添加接口，返回前落下配置，撤回�
   await app.listen({ host: '127.0.0.1', port: 0 });
   const headers = { 'x-daex-token': token };
   for (const client of ['workbuddy', 'dsh']) {
-    const endpoint = join(home, '.' + client, 'daxe-honcho.json');
+    const endpoint = join(home, '.' + client, 'daxe-memory.json');
     assert.equal(existsSync(endpoint), false);
     const res = await app.inject({ method: 'POST', url: '/api/agents', headers,
       payload: { name: client, adapterType: client, command: client } });
@@ -99,7 +116,7 @@ test('新用户首次添加本机智能体即安装，按账号和目录判断�
   const db = openDatabase(join(home, 'test.db'));
   migrateDatabase(db);
   const registry = new AgentService(db);
-  const connections = new AgentMemoryConnections(() => db, () => new HonchoMemory({}));
+  const connections = new AgentMemoryConnections(() => db, () => new SqliteMemoryBackend(db));
   const bridge = nativeBridge({
     db: () => db, access: (id, teamId) => connections.assertAllowed({ id, teamId }, { write: true }),
     context: async () => ['fixture'], personal: async () => ['owner-note'], log: () => {},
@@ -109,14 +126,14 @@ test('新用户首次添加本机智能体即安装，按账号和目录判断�
   const sessionId = 'abcd1234-2222-3333-4444-555555555555';
   for (const client of ['dsh', 'workbuddy'] as const) {
     const root = join(home, '.' + client);
-    const endpoint = join(root, 'daxe-honcho.json');
+    const endpoint = join(root, 'daxe-memory.json');
     assert.equal(existsSync(endpoint), false);
     const created = registry.create(CreateAgentSchema.parse({ name: client, adapterType: client, command: client }));
     bridge.reconcile();
     const { port, token } = JSON.parse(readFileSync(endpoint, 'utf8'));
     const config = join(root, client === 'dsh' ? 'profiles/desktop/cordis.patch.yml' : 'settings.json');
     const contents = readFileSync(config, 'utf8');
-    assert.match(contents, /daxe-honcho\.mjs/);
+    assert.match(contents, /daxe-memory\.mjs/);
     assert.ok(!contents.includes(token));
     bridge.reconcile('local-user', true);
     assert.equal(readFileSync(config, 'utf8'), contents);
@@ -138,7 +155,7 @@ test('新用户首次添加本机智能体即安装，按账号和目录判断�
     assert.equal((await query(token)).status, 403);
     bridge.reconcile();
     assert.equal(existsSync(endpoint), false);
-    assert.doesNotMatch(readFileSync(config, 'utf8'), /daxe-honcho\.mjs/);
+    assert.doesNotMatch(readFileSync(config, 'utf8'), /daxe-memory\.mjs/);
   }
 });
 
@@ -223,4 +240,44 @@ test('MCP 指引倒金字塔置顶，且意图提示精准覆盖跨会话/派单
   assert.match(buildDaxeIntentHint('查一下知识库和团队记忆'), /search_kb/);
   assert.match(buildDaxeIntentHint('帮我拆分并新建事项'), /create_issue/);
   assert.equal(buildDaxeIntentHint('今天天气怎么样'), '');
+});
+
+test('更新七个平台的受管钩子，只保留一份记忆入口和用户插件', t => {
+  const home = mkdtempSync(join(tmpdir(), 'daxe-hook-upgrade-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const clients = { dsh: 'profiles/desktop/cordis.patch.yml', workbuddy: 'settings.json', claude: 'settings.json',
+    codex: 'hooks.json', antigravity: 'hooks.json', gemini: 'settings.json', grok: 'hooks/daxe-memory.json' } as const;
+  for (const client of Object.keys(clients) as Array<keyof typeof clients>) {
+    const root = join(home, client);
+    const config = join(root, clients[client]);
+    const oldConfig = config.replace('daxe-memory.json', 'daxe-honcho.json');
+    const oldScript = join(root, 'daxe-honcho.mjs');
+    const oldEndpoint = join(root, 'daxe-honcho.json');
+    const descriptor = JSON.stringify({ port: 18888, token: 'a'.repeat(64) });
+    mkdirSync(join(root, 'profiles/desktop'), { recursive: true });
+    mkdirSync(join(root, 'hooks'), { recursive: true });
+    const custom = client === 'dsh' ? '- insert:\n    - id: user-plugin\n' : '{"other":"user-plugin"}';
+    writeFileSync(config, client === 'grok' ? '{}' : custom);
+    installNativeHook(client, root, descriptor);
+    const old = readFileSync(config, 'utf8').replaceAll('daxe-memory.mjs', 'daxe-honcho.mjs')
+      .replaceAll('id: daxe-memory\n', 'id: daxe-honcho-memory\n').replaceAll('"daxe-memory":', '"daxe-honcho-memory":')
+      .replaceAll('Daxe Memory', 'Daxe Honcho');
+    writeFileSync(oldConfig, old);
+    const source = readFileSync(join(root, 'daxe-memory.mjs'), 'utf8')
+      .replaceAll('daxe-memory', 'daxe-honcho').replace("name = 'daxe-honcho'", "name = 'daxe-honcho-memory'");
+    writeFileSync(oldScript, source);
+    writeFileSync(oldEndpoint, descriptor);
+    rmSync(join(root, 'daxe-memory.mjs'));
+    rmSync(join(root, 'daxe-memory.json'));
+    if (client === 'grok') rmSync(config);
+    installNativeHook(client, root, descriptor);
+    const first = readFileSync(config, 'utf8');
+    assert.doesNotMatch(first, /honcho/i, client);
+    assert.match(first, /daxe-memory\.mjs/, client);
+    if (client !== 'grok') assert.match(first, /user-plugin/, client);
+    assert.equal(existsSync(oldScript) || existsSync(oldEndpoint), false, client);
+    if (client === 'grok') assert.equal(existsSync(oldConfig), false);
+    installNativeHook(client, root, descriptor);
+    assert.equal(readFileSync(config, 'utf8'), first);
+  }
 });

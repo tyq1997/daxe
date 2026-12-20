@@ -364,7 +364,7 @@ test('真实 RunService 路径：自动建连接记录、落上游会话 ID，�
   }
 });
 
-test('能力探测写入 model/mcp/honcho 三个独立状态', async (t) => {
+test('能力探测写入 model/mcp/memory 三个独立状态', async (t) => {
   const path = tempDb(t);
   const handle = openDatabase(path);
   try {
@@ -376,7 +376,7 @@ test('能力探测写入 model/mcp/honcho 三个独立状态', async (t) => {
         detail: 'mock probe：仅配置存在，未声明平台连通',
         model: 'configured',
         mcp: 'ready',
-        honcho: 'unavailable',
+        memory: 'unavailable',
       }),
     });
     const connection = service.bind({
@@ -389,11 +389,11 @@ test('能力探测写入 model/mcp/honcho 三个独立状态', async (t) => {
     assert.deepEqual(probed.capabilities, {
       model: 'configured',
       mcp: 'ready',
-      honcho: 'unavailable',
+      memory: 'unavailable',
     });
 
     const kinds = service.history(connection.id).map((event) => event.kind);
-    for (const kind of ['model', 'mcp', 'honcho', 'probe'] as const) {
+    for (const kind of ['model', 'mcp', 'memory', 'probe'] as const) {
       assert.ok(kinds.includes(kind), `${kind} 应有独立事件`);
     }
   } finally {

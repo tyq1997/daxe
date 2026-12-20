@@ -6,7 +6,6 @@ settings:
 
 overrides:
   esbuild: ^0.25.0
-  '@honcho-ai/sdk>zod': ^4.6.7
   minimatch: ^11.0.10
   config-file-ts>glob: ^13.0.7
   app-builder-lib>tar: ^8.1.2
@@ -75,9 +74,6 @@ importers:
       '@fastify/websocket':
         specifier: ^11.3.7
         version: 11.3.7
-      '@honcho-ai/sdk':
-        specifier: 2.9.0
-        version: 2.9.0
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
         version: 1.32.2(zod@4.6.7)
@@ -556,9 +552,6 @@ packages:
 
   '@fastify/websocket@11.3.7':
     resolution: {integrity: sha512-fkkS87CkAOY/MzvJrB94S729RxvIbLHXv2LNGkPifli4/q4IdeicpcFoxgJ3oVmIRVNSi4W6FZai5AmRhzhhTw==}
-
-  '@honcho-ai/sdk@2.9.0':
-    resolution: {integrity: sha512-fGuph0r+AxDzzecIysot00a2UNAA/63fBMqAeokmnrSD+rVPpsj6zjUDwjh4myfEm55ICZ1pUrZcda/bmX7+qQ==}
 
   '@hono/node-server@2.1.11':
     resolution: {integrity: sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog==}
@@ -3651,10 +3644,6 @@ snapshots:
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
-
-  '@honcho-ai/sdk@2.9.0':
-    dependencies:
-      zod: 4.6.7
 
   '@hono/node-server@2.1.11(hono@4.13.23)':
     dependencies:

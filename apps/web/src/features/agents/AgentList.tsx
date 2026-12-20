@@ -22,6 +22,7 @@ import type { LabelRecord } from '../labels/types.ts';
 import { AgentDetail, AgentStatusSummary } from './AgentStatus.tsx';
 import type { AgentHealthDimensionData, AgentHealthMatrixData } from './AgentHealthMatrix.tsx';
 import { AgentOnboardingWizard } from '../onboarding/AgentOnboardingWizard.tsx';
+import { ConnectPromptModal } from './ConnectPromptModal.tsx';
 import { HEALTH_LABEL, EMPTY_FORM, agentPlatformLabel, codexDisplayAgents, fromAgent, sortAgents, usesDefaultCodexHistory, type AgentFormValues, type RunLike } from './logic.ts';
 import type { AgentPresetView, AgentRecord, CreateAgentPayload, UpdateAgentPayload } from './types.ts';
 import { McpCardSummary } from './mcp-health/McpHealth.tsx';
@@ -88,6 +89,7 @@ export function AgentList({
   const [codexReview, setCodexReview] = useState('');
   const [notice, setNotice] = useState('');
   const [quickOnboardOpen, setQuickOnboardOpen] = useState(false);
+  const [connectPromptOpen, setConnectPromptOpen] = useState(false);
   const [healthBusyMap, setHealthBusyMap] = useState<Record<string, boolean>>({});
   const healthBusyRef = useRef<Set<string>>(new Set());
   const hasAnyHealthBusy = Object.keys(healthBusyMap).length > 0;
@@ -509,6 +511,14 @@ export function AgentList({
         </div>
         <div className="agents-head-actions">
           <button
+            type="button"
+            className="lw-secondary"
+            data-testid="agent-connect-prompt"
+            onClick={() => setConnectPromptOpen(true)}
+          >
+            提示词一键连接
+          </button>
+          <button
             ref={quickOnboardButton}
             type="button"
             className="lw-secondary"
@@ -522,6 +532,16 @@ export function AgentList({
           </button>
         </div>
       </header>
+
+      <ConnectPromptModal
+        open={connectPromptOpen}
+        onClose={() => setConnectPromptOpen(false)}
+        existingAgents={displayAgents.map((agent) => ({
+          name: agent.name,
+          platform: agentPlatformLabel(agent),
+          status: HEALTH_LABEL[agent.health] ?? agent.health,
+        }))}
+      />
 
       {quickOnboardOpen && (
         <AgentOnboardingWizard

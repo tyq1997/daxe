@@ -92,7 +92,7 @@ test('原生 MCP patch 使用 insert + dsh-mcp-client，凭据只引用环境变
 test('平台事实与不支持清单来自真实核对，不编造能力', () => {
   assert.equal(DSH_CLI_VERIFIED_VERSION, '0.2.2-rc.5');
   assert.ok(DSH_UNSUPPORTED.some((item) => item.includes('--profile')));
-  assert.ok(DSH_UNSUPPORTED.some((item) => item.includes('Honcho')));
+  assert.ok(DSH_UNSUPPORTED.some((item) => item.includes('Daxe Memory')));
   const modelFact = DSH_PLATFORM_FACTS.find((fact) => fact.key === 'model.call');
   assert.equal(modelFact?.verified, true, 'TAN-11064 已用真实 DeepSeek Key 验证模型调用');
   const approvalFact = DSH_PLATFORM_FACTS.find((fact) => fact.key === 'approval.headless');

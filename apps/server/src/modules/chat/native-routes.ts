@@ -1,4 +1,8 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { CodexWriterBusyError, DshWriterBusyError, type NativeChatSettings, type NativeChatSnapshot } from '@daex/adapters';
 import { z } from 'zod';
@@ -11,6 +15,8 @@ import { WorkBuddyLogin } from './workbuddy-cli-login.ts';
 import { WorkBuddyDesktopChat } from './workbuddy-desktop.ts';
 import { launchWorkBuddyDesktopTask } from './workbuddy-desktop-launch.ts';
 import { detectWorkBuddyDesktop } from '../agents/workbuddy-detection.ts';
+import { activateAntigravityAccount, getActiveAntigravityEmail, readAntigravityVaultMeta } from '../agents/antigravity-vault.ts';
+import { clearProfileUsageCache } from '../agents/account-usage.ts';
 import { ChatAttachments, Upload } from './attachments.ts';
 import { parseJson } from '../agents/view.ts';
 import { SwrCache } from './model-catalog-cache.ts';
@@ -92,8 +98,9 @@ const Turn = z.object({
   model: Id.optional(),
   effort: z.string().trim().min(1).max(80).optional(),
   permission: Permission.optional(),
+  accountProfileId: Id.optional(),
   prompt: z.string().trim().max(40_000),
-  attachments: z.array(Upload).max(4).default([]),
+  attachments: z.array(Upload).max(20).default([]),
 }).strict().refine((value) => value.prompt.length > 0 || value.attachments.length > 0);
 
 // DSH 和 WorkBuddy 在点击「新建会话」时已经拿到 ID，首条消息到达时仍是空会话。
@@ -214,7 +221,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
 
   // 短 TTL 内存缓存 + 并发单飞去重：避免分屏/轮询同时触发多次本地 CLI/SQLite 扫盘。
   const LIST_CACHE_TTL_MS = 2500;
-  const READ_CACHE_TTL_MS = 2000;
+  const READ_CACHE_TTL_MS = 700;
   type ListCacheEntry = { at: number; value: unknown };
   const listCache = new Map<string, ListCacheEntry>();
   const listInflight = new Map<string, Promise<unknown>>();
@@ -556,7 +563,22 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       } else {
         snapshot = await provider.read(id, query.data.cursor, compact ? 8 : undefined);
       }
-      const busy = snapshot.busy || active.has(`${agent.adapterType}:${id}`);
+      const lastMessage = snapshot.messages.at(-1);
+      const latestActivityMs = Math.max(
+        Date.parse(snapshot.session.updatedAt || '') || 0,
+        Date.parse(lastMessage?.createdAt || '') || 0,
+      );
+      // 外部原客户端（如 Codex / Claude / DSH 桌面端）刚发出用户消息尚未回复时，
+      // 自动标记 busy 以便 Daxe 面板显示「正在思考中」并加速轮询。
+      // Antigravity 已在 provider.read 内按桌面端/CLI 来源精确判定 busy，避免 CLI 失败会话误判。
+      const externalPending =
+        agent.adapterType !== 'antigravity' &&
+        !query.data.cursor &&
+        !snapshot.interrupted &&
+        (lastMessage?.role === 'user' || lastMessage?.status === 'streaming') &&
+        latestActivityMs > 0 &&
+        Date.now() - latestActivityMs < 3 * 60_000;
+      const busy = snapshot.busy || active.has(`${agent.adapterType}:${id}`) || externalPending;
       // 按实际消息和运行状态校验，避免同秒更新或客户端未刷新列表时间戳时漏消息。
       const revision = !query.data.cursor
         ? createHash('sha256').update(JSON.stringify([snapshot, busy])).digest('hex')
@@ -589,21 +611,62 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   app.get(`${prefix}/codex-image`, async (request, reply) => {
     const { agent, attachments } = source(request);
     const parsed = z.object({ path: z.string().min(1).max(2048) }).safeParse(request.query);
-    if (!parsed.success || agent.adapterType !== 'codex') throw appError('NOT_FOUND', '图片不存在');
+    if (!parsed.success || !['codex', 'antigravity'].includes(agent.adapterType)) throw appError('NOT_FOUND', '图片不存在');
     const home = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
     const file = await attachments.codexImage(parsed.data.path, home);
     return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff').type(file.type).send(file.bytes);
   });
 
-  app.post(`${prefix}/turns`, { bodyLimit: 29 * 1024 * 1024 }, async (request, reply) => {
+  app.post(`${prefix}/turns`, { bodyLimit: 120 * 1024 * 1024 }, async (request, reply) => {
     const { agent, attachments } = source(request);
     const parsed = Turn.safeParse(request.body);
     if (!parsed.success) throw appError('VALIDATION_ERROR', '消息为空、过长或参数不合法');
-    const { sessionId, cwd: requestedCwd, prompt, fork, model, effort, permission } = parsed.data;
+    const { sessionId, cwd: requestedCwd, prompt, fork, model, effort, permission, accountProfileId } = parsed.data;
     if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path)) {
       throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     }
-    const provider = nativeChatProvider(deps.db(), agent, deps.env, {
+    let agentForTurn = agent;
+    if (accountProfileId) {
+      try {
+        const row = deps.db().sqlite.prepare(
+          'SELECT provider, profile_dir AS profileDir, session_share_mode AS sessionShareMode FROM agent_account_profiles WHERE id = ? AND agent_id = ? AND enabled = 1',
+        ).get(accountProfileId, agent.id) as { provider: string; profileDir: string; sessionShareMode?: string } | undefined;
+        if (row?.profileDir) {
+          const profilesRoot = deps.env['DAEX_ACCOUNT_PROFILES_DIR']?.trim()
+            ? resolve(deps.env['DAEX_ACCOUNT_PROFILES_DIR']!.trim())
+            : resolve(dirname(deps.db().path), 'account-profiles');
+          const resolvedDir = resolve(profilesRoot, row.profileDir);
+          const platform = (row.provider !== 'api_key' ? row.provider : agent.adapterType).toLowerCase();
+          const envMap = parseJson<Record<string, string>>(agent.env, {});
+          if (platform === 'codex') {
+            if (row.sessionShareMode !== 'isolated') {
+              const defaultCodexHome = deps.env['CODEX_HOME']?.trim() || join(homedir(), '.codex');
+              const srcSessions = join(defaultCodexHome, 'sessions');
+              const dstSessions = join(resolvedDir, 'sessions');
+              if (existsSync(srcSessions) && !existsSync(dstSessions)) {
+                try { symlinkSync(srcSessions, dstSessions, process.platform === 'win32' ? 'junction' : 'dir'); } catch { /* ignore */ }
+              }
+            }
+            envMap['CODEX_HOME'] = resolvedDir;
+          }
+          else if (platform === 'antigravity' || platform === 'anti-gravity') {
+            const vaultMeta = readAntigravityVaultMeta(resolvedDir);
+            if (vaultMeta) {
+              const currentEmail = await getActiveAntigravityEmail();
+              if (!currentEmail || currentEmail.toLowerCase() !== vaultMeta.email.toLowerCase()) {
+                await activateAntigravityAccount(resolvedDir).catch(() => {});
+                clearProfileUsageCache();
+              }
+            }
+          }
+          else if (platform === 'claude') envMap['CLAUDE_CONFIG_DIR'] = resolvedDir;
+          else if (platform === 'gemini') envMap['GEMINI_CLI_HOME'] = resolvedDir;
+          else if (platform === 'workbuddy') envMap['WORKBUDDY_HOME'] = resolvedDir;
+          agentForTurn = { ...agent, env: JSON.stringify(envMap) };
+        }
+      } catch { /* fallback to default agent env */ }
+    }
+    const provider = nativeChatProvider(deps.db(), agentForTurn, deps.env, {
       forceDshProbe: true,
       ...(requestedCwd && !sessionId ? { cwd: requestedCwd } : {}),
     });
@@ -685,16 +748,27 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         ...(fork ? { forkFromSessionId: sessionId } : { sessionId }), prompt: prepared.text + context, imagePaths: prepared.imagePaths, images: prepared.images,
         memory, model, effort, permission, signal: controller.signal,
         onSession: (session) => {
+          const previousBound = completedSessionId ? `${agent.adapterType}:${completedSessionId}` : undefined;
           completedSessionId = session.id;
           const bound = `${agent.adapterType}:${session.id}`;
+          if (previousBound && previousBound !== bound && !fork) {
+            active.delete(previousBound);
+            activeTurnCwds.delete(previousBound);
+            keys.delete(previousBound);
+            invalidateAgentCache(agent.id, sessionId);
+          }
           keys.add(bound);
           active.add(bound);
           if (session.cwd) activeTurnCwds.set(bound, session.cwd);
+          invalidateAgentCache(agent.id, session.id);
           write({ type: 'session', session });
         },
         onDelta: (text) => {
           if (text.trim()) receivedReply = true;
           write({ type: 'delta', text });
+        },
+        onTrace: (step, options) => {
+          write({ type: 'trace', step, ...(options?.append ? { append: true } : {}) });
         },
         onAccepted: () => write({ type: 'accepted' }),
         onQueued: () => write({ type: 'queued' }),
@@ -764,6 +838,74 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     timer.unref?.();
     app.addHook('onClose', async () => { clearTimeout(timer); });
   }
+
+  // 本地文件链接预览与系统默认程序打开（解决浏览器/Electron 安全策略拦截 file:// 点击无反应问题）
+  app.post('/api/chat/file-preview', async (request, reply) => {
+    const body = z.object({
+      href: z.string().trim().min(1).max(4096),
+      openInSystem: z.boolean().optional(),
+      revealInFolder: z.boolean().optional(),
+    }).strict().safeParse(request.body ?? {});
+    if (!body.success) throw appError('VALIDATION_ERROR', '无效的文件链接');
+    const rawHref = body.data.href;
+    const hashIdx = rawHref.indexOf('#');
+    const basePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+    const hashPart = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
+    let filePath = basePart;
+    if (/^file:\/\//i.test(filePath)) {
+      filePath = filePath.replace(/^file:\/\//i, '');
+      try { filePath = decodeURIComponent(filePath); } catch { /* keep raw */ }
+      if (/^\/[a-zA-Z]:\//.test(filePath)) filePath = filePath.slice(1);
+    }
+    const resolved = resolve(filePath);
+    if (!existsSync(resolved)) throw appError('NOT_FOUND', `文件不存在：${resolved}`);
+    const stat = statSync(resolved);
+    if (body.data.revealInFolder) {
+      if (process.platform === 'win32') {
+        const child = spawn('explorer.exe', [`/select,${resolved}`], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else if (process.platform === 'darwin') {
+        const child = spawn('open', ['-R', resolved], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else {
+        const child = spawn('xdg-open', [stat.isDirectory() ? resolved : dirname(resolved)], { detached: true, stdio: 'ignore' });
+        child.unref();
+      }
+      return reply.send({ ok: true, revealed: true, path: resolved });
+    }
+    if (body.data.openInSystem) {
+      if (process.platform === 'win32') {
+        const child = spawn('cmd', ['/c', 'start', '', resolved], { detached: true, stdio: 'ignore', windowsHide: true });
+        child.unref();
+      } else if (process.platform === 'darwin') {
+        const child = spawn('open', [resolved], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else {
+        const child = spawn('xdg-open', [resolved], { detached: true, stdio: 'ignore' });
+        child.unref();
+      }
+      return reply.send({ ok: true, opened: true, path: resolved });
+    }
+    if (stat.isDirectory()) {
+      return reply.send({ ok: true, path: resolved, name: basename(resolved), isDirectory: true, content: '', truncated: false });
+    }
+    const lineMatch = /^L(\d+)(?:-L?(\d+))?$/i.exec(hashPart);
+    const startLine = lineMatch ? Math.max(1, Number(lineMatch[1])) : null;
+    const endLine = lineMatch && lineMatch[2] ? Math.max(startLine ?? 1, Number(lineMatch[2])) : startLine;
+    const maxBytes = 64 * 1024;
+    const buf = readFileSync(resolved);
+    const truncated = buf.length > maxBytes;
+    const content = (truncated ? buf.subarray(0, maxBytes) : buf).toString('utf8');
+    return reply.send({
+      ok: true,
+      path: resolved,
+      name: basename(resolved),
+      content,
+      startLine,
+      endLine,
+      truncated,
+    });
+  });
 
   registerChatWorktreeRoutes(app, {
     prefix,

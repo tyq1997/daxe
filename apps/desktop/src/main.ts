@@ -53,13 +53,6 @@ import {
 import { DesktopCredentialStore } from './credential-store.ts';
 import { DesktopAuthSessionStore } from './auth-session-store.ts';
 import { DesktopDeviceCredentialStore } from './device-credentials.ts';
-import {
-  localHonchoEnvironment,
-  repairLocalHonchoInBackground,
-  shouldAutoStartLocalHoncho,
-  shutdownWslMemory,
-  type LocalMemoryInstallState,
-} from './local-honcho.ts';
 import { prepareManagedCodexMcp } from './managed-codex-mcp.ts';
 import { DesktopUpdater, resolveUpdaterCacheDir, type AutoUpdaterLike } from './updater.ts';
 import {
@@ -536,39 +529,8 @@ async function start(): Promise<void> {
   }
   const nodePath = resolveServerNodePath();
   const logPath = userDataPath('logs', 'server.log');
-  // TAN-11226：默认不启动/安装 WSL2 Honcho；只有用户在设置页显式启用本地 Honcho
-  // （留下 opt-in 标记）后才在启动时拉起，旧版自动升级门槛与常驻 Vmmem 彻底移除。
-  const localHonchoPreference = join(app.getPath('userData'), 'local-honcho-enabled');
-  const localMemoryDisabledFlag = join(dirname(process.execPath), 'daxe-local-memory.disabled');
-  const useLocalMemory = shouldAutoStartLocalHoncho({
-    platform: process.platform,
-    testMode: isTestMode,
-    ...(process.env['DAEX_HONCHO_BASE_URL'] ? { envBaseUrl: process.env['DAEX_HONCHO_BASE_URL'] } : {}),
-    optedIn: existsSync(localHonchoPreference),
-    disabled: existsSync(localMemoryDisabledFlag),
-  });
-  let localMemoryState: LocalMemoryInstallState = {
-    status: useLocalMemory ? 'installing' : 'disabled',
-    percent: useLocalMemory ? 5 : 0,
-    message: useLocalMemory ? '正在启动本机记忆…' : '未启用本机 Honcho（默认使用内置 SQLite 记忆引擎）',
-    error: null,
-  };
-  let codexMcp: Awaited<ReturnType<typeof prepareManagedCodexMcp>>;
-  const scriptsDir = app.isPackaged ? join(process.resourcesPath, 'honcho-local') : join(here, '../build/honcho-local');
-  const logMemory = (message: string) => {
-    try { appendFileSync(logPath, `[memory] ${message}\n`, 'utf8'); } catch { /* logging is optional */ }
-  };
-  // Let the workspace start while WSL warms up. Credentials travel through the
-  // private process channel once Honcho is ready.
-  const honchoReady = useLocalMemory ? localHonchoEnvironment({
-    packaged: app.isPackaged, installedAt: dirname(process.execPath), scriptsDir,
-    distroOverride: process.env.DAEX_HONCHO_WSL_DISTRO, log: logMemory,
-    onStop: (stop) => app.once('before-quit', stop),
-  }).catch((error: unknown) => {
-    logMemory(error instanceof Error ? error.message : String(error));
-    return null;
-  }) : null;
   // TAN-11176：云端 JWT 与本机会话分区存放；云端令牌只经进程通道交给内置 server。
+  let codexMcp: Awaited<ReturnType<typeof prepareManagedCodexMcp>>;
   const credentialStore = new DesktopCredentialStore(userDataPath('secure-credentials.json'), {
     isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
     encryptString: (value) => safeStorage.encryptString(value).toString('base64'),
@@ -815,142 +777,6 @@ async function start(): Promise<void> {
     desktopUpdater.installUpdate();
   });
 
-  let repairRunning: Promise<LocalMemoryInstallState> | null = null;
-  const runMemoryRepair = (allowElevation: boolean): Promise<LocalMemoryInstallState> => {
-    if (repairRunning) return repairRunning;
-    const scriptsDir = app.isPackaged ? join(process.resourcesPath, 'honcho-local') : join(here, '../build/honcho-local');
-    const disabledFlag = join(dirname(process.execPath), 'daxe-local-memory.disabled');
-    if (allowElevation) {
-      try { if (existsSync(disabledFlag)) unlinkSync(disabledFlag); } catch { /* ignore */ }
-    }
-    repairRunning = repairLocalHonchoInBackground({
-      installedAt: dirname(process.execPath),
-      scriptsDir,
-      distroOverride: process.env['DAEX_HONCHO_WSL_DISTRO'],
-      allowElevation,
-      log: (message) => {
-        try { appendFileSync(logPath, `${message}\n`, 'utf8'); } catch { /* ignore */ }
-      },
-      onProgress: (next) => {
-        localMemoryState = next;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('daex:local-memory-status', next);
-        }
-      },
-    }).finally(() => { repairRunning = null; });
-    return repairRunning;
-  };
-
-  ipcMain.handle('daex:local-memory-state', () => localMemoryState);
-  ipcMain.handle('daex:local-memory-retry', (event) => {
-    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
-    return runMemoryRepair(true);
-  });
-  ipcMain.handle('daex:local-memory-restart', (event) => {
-    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
-    app.relaunch();
-    app.exit(0);
-  });
-
-  // TAN-11226：旧本机 Honcho 仅在用户于「记忆引擎配置」中显式启用时才启动（WSL2 不随默认启动）。
-  const localHonchoStops: Array<() => void> = [];
-  let localHonchoStarting: Promise<LocalMemoryInstallState> | null = null;
-  const publishLocalMemoryState = (next: LocalMemoryInstallState) => {
-    localMemoryState = next;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('daex:local-memory-status', next);
-    }
-  };
-  const enableLocalHoncho = (): Promise<LocalMemoryInstallState> => {
-    if (localHonchoStarting) return localHonchoStarting;
-    localHonchoStarting = (async () => {
-      try {
-        if (process.platform !== 'win32' || isTestMode) {
-          throw new Error('仅 Windows 桌面端支持本机 Honcho（WSL）');
-        }
-        publishLocalMemoryState({
-          status: 'installing', percent: 5,
-          message: '正在按需启动本机 Honcho（WSL）…', error: null,
-        });
-        const env = await localHonchoEnvironment({
-          packaged: app.isPackaged, installedAt: dirname(process.execPath), scriptsDir,
-          distroOverride: process.env.DAEX_HONCHO_WSL_DISTRO, log: logMemory,
-          onStop: (stop) => {
-            localHonchoStops.push(stop);
-            app.once('before-quit', stop);
-          },
-        });
-        if (!env['DAEX_HONCHO_API_KEY']) throw new Error('本机 Honcho 未返回连接凭据');
-        if (!server) throw new Error('Daxe 内置服务尚未就绪');
-        await new Promise<void>((resolve, reject) => {
-          server!.child.send({ type: 'local-honcho-ready', env }, (error) => {
-            if (error) reject(new Error('无法将本机记忆连接传给内置服务'));
-            else resolve();
-          });
-        });
-        mkdirSync(dirname(localHonchoPreference), { recursive: true });
-        writeFileSync(localHonchoPreference, new Date().toISOString(), 'utf8');
-        const ready: LocalMemoryInstallState = {
-          status: 'ready', percent: 100, message: '本机共享记忆（Honcho / WSL）已就绪', error: null,
-        };
-        publishLocalMemoryState(ready);
-        return ready;
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        logMemory(`本机 Honcho 显式启用失败：${detail}`);
-        const failed: LocalMemoryInstallState = {
-          status: 'failed', percent: 0, message: '本机 Honcho 启动失败', error: detail,
-        };
-        publishLocalMemoryState(failed);
-        return failed;
-      } finally {
-        localHonchoStarting = null;
-      }
-    })();
-    return localHonchoStarting;
-  };
-  const stopLocalHonchoKeepers = () => {
-    for (const stop of localHonchoStops.splice(0)) {
-      try { stop(); } catch { /* ignore */ }
-    }
-  };
-  ipcMain.handle('daex:local-honcho-enable', (event) => {
-    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
-    return enableLocalHoncho();
-  });
-  ipcMain.handle('daex:local-honcho-disable', (event) => {
-    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
-    try { if (existsSync(localHonchoPreference)) unlinkSync(localHonchoPreference); } catch { /* ignore */ }
-    stopLocalHonchoKeepers();
-    publishLocalMemoryState({
-      status: 'disabled', percent: 0,
-      message: '已停用本机 Honcho（使用内置 SQLite 记忆引擎）', error: null,
-    });
-    return localMemoryState;
-  });
-  ipcMain.handle('daex:local-honcho-shutdown-wsl', async (event) => {
-    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
-    try { if (existsSync(localHonchoPreference)) unlinkSync(localHonchoPreference); } catch { /* ignore */ }
-    stopLocalHonchoKeepers();
-    return shutdownWslMemory();
-  });
-
-  if (honchoReady) void honchoReady.then((env) => {
-    if (!server || quitting) return;
-    if (!env?.['DAEX_HONCHO_API_KEY']) {
-      void runMemoryRepair(false);
-      return;
-    }
-    server.child.send({ type: 'local-honcho-ready', env }, (error) => {
-      if (error) {
-        logMemory('无法将本机记忆连接传给内置服务');
-        void runMemoryRepair(false);
-        return;
-      }
-      localMemoryState = { status: 'ready', percent: 100, message: '本机共享记忆已就绪', error: null };
-      mainWindow?.webContents.send('daex:local-memory-status', localMemoryState);
-    });
-  });
   updateSplash(94, '正在打开工作台界面…');
   await createWindow();
   updateSplash(100, '启动完成');

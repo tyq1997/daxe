@@ -5,11 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
-export const name = 'daxe-honcho-memory';
+export const name = 'daxe-memory';
 async function recall(prompt, cwd, sessionId, event = 'prompt', answer = '') {
   if (typeof prompt !== 'string' || typeof cwd !== 'string' || !sessionId || prompt.includes('<project-memory>')) return;
   try {
-    const { port, token } = JSON.parse(await readFile(new URL('./daxe-honcho.json', import.meta.url), 'utf8'));
+    const { port, token } = JSON.parse(await readFile(new URL('./daxe-memory.json', import.meta.url), 'utf8'));
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) return;
     const response = await fetch('http://127.0.0.1:' + port + '/recall', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5500),
@@ -32,7 +32,7 @@ export function apply(ctx) {
     const decision = await next();
     if (!memory || decision.kind !== 'enter' || !decision.messages.length) return decision;
     return { ...decision, messages: [...decision.messages, {
-      id: randomUUID(), role: 'user', source: { kind: 'daxe-honcho' }, content: [{ type: 'text', text: memory }],
+      id: randomUUID(), role: 'user', source: { kind: 'daxe-memory' }, content: [{ type: 'text', text: memory }],
     }] };
   }, { prepend: true });
 }

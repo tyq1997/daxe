@@ -17,3 +17,9 @@ test('Grok 平台元数据保留 ACP 启动契约并带默认候选模型', () =
   assert.ok(grok.models.length > 0, '创建时可给出默认候选模型');
   assert.ok(grok.models.includes('grok-4.7'));
 });
+
+test('WorkBuddy 平台元数据标记适配器已就绪', () => {
+  const workbuddy = findAgentPlatform('workbuddy');
+  assert.ok(workbuddy);
+  assert.equal(workbuddy.adapterImplemented, true);
+});

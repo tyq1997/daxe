@@ -10,7 +10,8 @@ import { acpModelSettings, acpSelect } from './acp-model-options.ts';
 import { buildSpawnSpec, resolveBinPath } from './gemini.ts';
 import { killProcessTree } from './supervisor.ts';
 import type { NativeChatTurn } from './codex-chat.ts';
-import { allowAcpToolOnce, nativeAcpPrompt } from './native-acp.ts';
+import { allowAcpToolOnce, extractAcpContentText, nativeAcpPrompt } from './native-acp.ts';
+import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
 interface DshChatSettingsOptions {
   binary: string;
@@ -103,6 +104,7 @@ async function runDshSession(options: DshChatSettingsOptions, existingId: string
   let watch: NodeJS.Timeout | undefined;
   let replied = false;
   let accepted = false;
+  const traceEmitter = createAcpTraceEmitter(turn?.onTrace);
   const acknowledge = () => {
     if (accepted) return;
     accepted = true;
@@ -123,19 +125,21 @@ async function runDshSession(options: DshChatSettingsOptions, existingId: string
     },
     onNotification: ({ method, params }) => {
       if (!turn || !prompting || method !== 'session/update' || params?.['sessionId'] !== sessionId) return;
-      const update = params?.['update'] as {
-        sessionUpdate?: string; toolCallId?: string; status?: string; content?: { type?: string; text?: string };
-      } | undefined;
-      activity?.observe(update?.sessionUpdate, update?.toolCallId, update?.status, update?.content?.text);
-      if (update?.sessionUpdate === 'tool_call' && update.toolCallId) {
+      const update = params?.['update'] as AcpSessionUpdatePayload | undefined;
+      const contentText = extractAcpContentText(update?.content) || undefined;
+      activity?.observe(update?.sessionUpdate, update?.toolCallId, update?.status, contentText);
+      traceEmitter.observe(update);
+      if ((update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') && update.toolCallId) {
         acknowledge();
         turn?.onProgress?.({ kind: 'tool', detail: 'tool_call' });
       }
-      const text = update?.content?.text;
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && text) {
+      if (update?.sessionUpdate === 'agent_thought_chunk' && contentText) {
+        acknowledge();
+      }
+      if (update?.sessionUpdate === 'agent_message_chunk' && contentText) {
         replied = true;
         turn.onProgress?.({ kind: 'text' });
-        turn.onDelta(text);
+        turn.onDelta(contentText);
       }
     },
   });
@@ -218,7 +222,8 @@ async function runDshSession(options: DshChatSettingsOptions, existingId: string
       }
       const { result } = await channel.request('session/prompt', {
         sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
-      }, turn.timeoutMs ?? TURN_IDLE_MS);
+      }, turn.timeoutMs ?? 0);
+      traceEmitter.finish();
       const reason = (result as { stopReason?: string } | undefined)?.stopReason;
       if (reason !== 'end_turn') throw new Error('DSH 本轮停止（' + (reason ?? '未返回原因') + '）');
       if (!replied) throw new Error('DSH 已结束本轮，但未返回回复，请检查当前模型或会话状态。');

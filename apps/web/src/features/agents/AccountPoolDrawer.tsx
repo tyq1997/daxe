@@ -18,18 +18,25 @@ import {
   type AccountProfile,
 } from '../accounts/model.ts';
 import {
+  activateAntigravityAccountProfile,
   createAccountProfile,
   deleteAccountProfile,
   deleteProfileSecret,
+  launchProfileWebLogin,
   listAccountProfiles,
+  listAccountProfilesUsage,
   listProfileSecrets,
   profileSecretMap,
   resetAccountProfile,
+  saveAntigravityAccountSnapshot,
   setAccountProfileEnabled,
   storeProfileSecret,
   updateAccountProfile,
   type ProfileSecretView,
+  type ProfileUsageSnapshot,
+  type ProfileWebLoginResult,
 } from '../accounts/api.ts';
+import { ProfileQuotaBars } from '../accounts/ProfileQuotaBars.tsx';
 import { ProfileForm, type ProfileFormSubmit } from '../accounts/ProfileForm.tsx';
 
 export interface AccountPoolDrawerProps {
@@ -65,6 +72,7 @@ export function AccountPoolDrawer({
     sortProfilesByPriority(initialProfiles ?? []),
   );
   const [secrets, setSecrets] = useState<ProfileSecretView[]>([]);
+  const [usageMap, setUsageMap] = useState<Record<string, ProfileUsageSnapshot>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -74,6 +82,8 @@ export function AccountPoolDrawer({
   const [busyId, setBusyId] = useState('');
   const [deletingId, setDeletingId] = useState('');
   const [loginGuideId, setLoginGuideId] = useState('');
+  const [loginBusyId, setLoginBusyId] = useState('');
+  const [loginResults, setLoginResults] = useState<Record<string, ProfileWebLoginResult>>({});
   const [copied, setCopied] = useState('');
   const [now, setNow] = useState(() => Date.now());
   const onChangedRef = useRef(onChanged);
@@ -87,17 +97,28 @@ export function AccountPoolDrawer({
 
   useVisibilityInterval(() => setNow(Date.now()), 1_000);
 
-  const load = useCallback(async () => {
+  const [refreshing, setRefreshing] = useState(false);
+  const load = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh) setRefreshing(true);
     try {
       const items = await listAccountProfiles(api, { teamId: queryTeamId, agentId: agent.id });
       const next = sortProfilesByPriority(items);
       setProfiles(next);
       onChangedRef.current?.(next);
       setError('');
+      setLoading(false);
+      const usageItems = await listAccountProfilesUsage(api, {
+        teamId: queryTeamId,
+        agentId: agent.id,
+        refresh: forceRefresh,
+      });
+      setUsageMap(usageItems);
+      if (forceRefresh) toast('已刷新登录状态与实时额度', 'info');
     } catch (cause) {
       setError(messageOf(cause, '加载账号池失败'));
     } finally {
       setLoading(false);
+      if (forceRefresh) setRefreshing(false);
     }
   }, [agent.id, api, queryTeamId]);
 
@@ -183,6 +204,58 @@ export function AccountPoolDrawer({
       setError(messageOf(cause, '重置失败'));
     } finally {
       setBusyId('');
+    }
+  };
+
+  const isAntigravityAgent = agent.adapterType === 'antigravity';
+
+  const saveAgySnapshot = async (profile: AccountProfile): Promise<void> => {
+    setBusyId(profile.id);
+    setError('');
+    try {
+      const res = await saveAntigravityAccountSnapshot(api, profile.id, teamFor(profile));
+      flashNotice(`已将当前登录账号 ${res.email} 保存到 ${profile.label}`);
+      await load(true);
+    } catch (cause) {
+      setError(messageOf(cause, '保存 Antigravity 登录快照失败'));
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const activateAgyProfile = async (profile: AccountProfile): Promise<void> => {
+    setBusyId(profile.id);
+    setError('');
+    try {
+      const res = await activateAntigravityAccountProfile(api, profile.id, teamFor(profile));
+      flashNotice(`已切换本机 Antigravity 至 ${res.email}（新会话生效）`);
+      await load(true);
+    } catch (cause) {
+      setError(messageOf(cause, '切换 Antigravity 账号失败'));
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const startWebLogin = async (profile: AccountProfile): Promise<void> => {
+    setLoginBusyId(profile.id);
+    setLoginGuideId(profile.id);
+    setError('');
+    try {
+      const res = await launchProfileWebLogin(api, profile.id, teamFor(profile));
+      setLoginResults((prev) => ({ ...prev, [profile.id]: res }));
+      // 原生 CLI 已自动拉起系统浏览器，不再重复 window.open，避免同时弹出两个登录页。
+      setTimeout(() => void load(true), 4_000);
+      setTimeout(() => void load(true), 10_000);
+      if (res.ok) {
+        flashNotice(res.message);
+      } else {
+        setError(res.message);
+      }
+    } catch (cause) {
+      setError(messageOf(cause, '启动网页登录失败'));
+    } finally {
+      setLoginBusyId('');
     }
   };
 
@@ -311,9 +384,6 @@ export function AccountPoolDrawer({
           <div>
             <p className="acct-drawer__eyebrow">账号池 · 原生 CLI 隔离</p>
             <h2>{agent.name}</h2>
-            <p className="acct-drawer__sub">
-              管理该智能体的全部 Profile：独立目录、原生登录与风控熔断保护。
-            </p>
           </div>
           <button
             ref={closeButton}
@@ -325,9 +395,6 @@ export function AccountPoolDrawer({
             ×
           </button>
         </header>
-        <p className="acct-guardrail" data-testid="account-pool-guardrail">
-          同厂商订阅号已启用串行锁（并发=1）· 403/401 风控自动熔断
-        </p>
         <div className="acct-drawer__top-actions">
           <button
             type="button"
@@ -341,8 +408,17 @@ export function AccountPoolDrawer({
           >
             + 添加账号
           </button>
+          <button
+            type="button"
+            className="lw-secondary"
+            data-testid="account-pool-refresh"
+            disabled={loading || refreshing}
+            onClick={() => void load(true)}
+          >
+            {refreshing ? '刷新中…' : '刷新'}
+          </button>
           <a className="acct-link" href="#/account-usage">
-            查看账户用量总览 ↗
+            查看账号管理 ↗
           </a>
         </div>
         {!resolvedTeamId && !loading && (
@@ -418,8 +494,18 @@ export function AccountPoolDrawer({
                       {BILLING_TYPE_LABEL[profile.billingType] ?? profile.billingType}
                     </span>
                   </div>
-                  <span className="acct-status" data-state={profile.state} data-testid="account-profile-status">
-                    {profileStatusLabel(profile, now)}
+                  <span
+                    className="acct-status"
+                    data-state={
+                      profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                        ? 'cooling'
+                        : profile.state
+                    }
+                    data-testid="account-profile-status"
+                  >
+                    {profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                      ? '未登录'
+                      : profileStatusLabel(profile, now)}
                   </span>
                   <label className="acct-switch" title={profile.enabled ? '点击停用' : '点击启用'}>
                     <input
@@ -461,6 +547,8 @@ export function AccountPoolDrawer({
                   )}
                 </div>
 
+                <ProfileQuotaBars usage={usageMap[profile.id]} now={now} compact />
+
                 {profile.state !== 'healthy' && (
                   <div className="acct-profile__fault" data-state={profile.state}>
                     <p>
@@ -490,16 +578,52 @@ export function AccountPoolDrawer({
                 )}
 
                 <div className="acct-profile__actions">
-                  <button
-                    type="button"
-                    aria-expanded={loginGuideId === profile.id}
-                    aria-controls={`login-guide-${profile.id}`}
-                    onClick={() =>
-                      setLoginGuideId((current) => (current === profile.id ? '' : profile.id))
-                    }
-                  >
-                    登录引导
-                  </button>
+                  {profile.billingType !== 'api_key' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="lw-primary"
+                        disabled={busy || loginBusyId === profile.id}
+                        onClick={() => void startWebLogin(profile)}
+                      >
+                        {loginBusyId === profile.id ? '正在打开网页…' : '打开网页登录'}
+                      </button>
+                      {isAntigravityAgent && (
+                        <>
+                          {usageMap[profile.id]?.vaultSaved && usageMap[profile.id]?.activeInSystem === false && (
+                            <button
+                              type="button"
+                              className="lw-secondary"
+                              disabled={busy}
+                              onClick={() => void activateAgyProfile(profile)}
+                            >
+                              切换为此账号
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="lw-secondary"
+                            disabled={busy}
+                            title="把当前本机 Antigravity 已登录的 Google 账号存入此 Profile 保险库"
+                            onClick={() => void saveAgySnapshot(profile)}
+                          >
+                            保存当前登录
+                          </button>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-expanded={loginGuideId === profile.id}
+                      aria-controls={`login-guide-${profile.id}`}
+                      onClick={() =>
+                        setLoginGuideId((current) => (current === profile.id ? '' : profile.id))
+                      }
+                    >
+                      登录引导
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy || isPrimary}
@@ -545,26 +669,56 @@ export function AccountPoolDrawer({
                   </button>
                 </div>
 
-                {loginGuideId === profile.id && (
-                  <div className="acct-login-guide" id={`login-guide-${profile.id}`}>
-                    <strong>{guide.title}</strong>
-                    {guide.command ? (
-                      <>
-                        <pre>
-                          <code>{guide.command}</code>
-                        </pre>
-                        <button
-                          type="button"
-                          className="lw-secondary"
-                          onClick={() => copy(`command:${profile.id}`, guide.command!)}
-                        >
-                          {copied === `command:${profile.id}` ? '已复制命令' : '复制命令'}
-                        </button>
-                      </>
-                    ) : null}
-                    <p>{guide.hint}</p>
-                  </div>
-                )}
+                {loginGuideId === profile.id && (() => {
+                  const loginRes = loginResults[profile.id];
+                  const resolvedCommand = loginRes?.command ?? guide.command;
+                  return (
+                    <div className="acct-login-guide" id={`login-guide-${profile.id}`}>
+                      <strong>{loginRes ? '网页一键登录' : guide.title}</strong>
+                      {loginRes?.message && <p>{loginRes.message}</p>}
+                      {loginRes?.authUrl && (
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                          <a
+                            href={loginRes.authUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="lw-primary"
+                            style={{ textDecoration: 'none', padding: '4px 10px', borderRadius: 6 }}
+                          >
+                            前往网页登录 ↗
+                          </a>
+                          {loginRes.userCode && (
+                            <button
+                              type="button"
+                              className="lw-secondary"
+                              onClick={() => copy(`code:${profile.id}`, loginRes.userCode!)}
+                            >
+                              {copied === `code:${profile.id}` ? '已复制验证码' : `复制验证码 ${loginRes.userCode}`}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {resolvedCommand ? (
+                        <details>
+                          <summary style={{ cursor: 'pointer', fontSize: 12 }}>
+                            如浏览器未自动弹出，可展开复制终端命令手动登录
+                          </summary>
+                          <pre>
+                            <code>{resolvedCommand}</code>
+                          </pre>
+                          <button
+                            type="button"
+                            className="lw-secondary"
+                            onClick={() => copy(`command:${profile.id}`, resolvedCommand)}
+                          >
+                            {copied === `command:${profile.id}` ? '已复制命令' : '复制命令'}
+                          </button>
+                        </details>
+                      ) : null}
+                      {!loginRes && <p>{guide.hint}</p>}
+                    </div>
+                  );
+                })()}
 
                 {deletingId === profile.id && (
                   <div

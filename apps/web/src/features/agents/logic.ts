@@ -188,7 +188,7 @@ export interface AgentFormValues {
   cozeMode: 'stream' | 'async';
   cozePollIntervalMs: string;
   cozeEnableMcp: boolean;
-  cozeEnableHoncho: boolean;
+  cozeEnableMemory: boolean;
   cozeEnableScheduler: boolean;
   /** TAN-11035：反重力（agy）可选配置；其它平台忽略这些字段。 */
   agyMode: AgyMode;
@@ -222,7 +222,7 @@ export const EMPTY_FORM: AgentFormValues = {
   cozeMode: 'async',
   cozePollIntervalMs: '1000',
   cozeEnableMcp: true,
-  cozeEnableHoncho: true,
+  cozeEnableMemory: true,
   cozeEnableScheduler: false,
   agyMode: 'accept-edits',
   agySandbox: true,
@@ -394,7 +394,7 @@ export function toAgentPayload(values: AgentFormValues): Record<string, unknown>
           pollIntervalMs: Number(values.cozePollIntervalMs),
           enable: {
             mcp: values.cozeEnableMcp,
-            honcho: values.cozeEnableHoncho,
+            memory: values.cozeEnableMemory,
             scheduler: values.cozeEnableScheduler,
           },
           ...(needsRuntime ? { runtime } : {}),
@@ -492,7 +492,7 @@ export function fromAgent(agent: AgentRecord): AgentFormValues {
     apiBase?: unknown;
     mode?: unknown;
     pollIntervalMs?: unknown;
-    enable?: { mcp?: unknown; honcho?: unknown; scheduler?: unknown };
+    enable?: { mcp?: unknown; memory?: unknown; scheduler?: unknown };
   };
   return {
     name: agent.name,
@@ -542,7 +542,7 @@ export function fromAgent(agent: AgentRecord): AgentFormValues {
     cozePollIntervalMs:
       typeof coze.pollIntervalMs === 'number' ? String(coze.pollIntervalMs) : '1000',
     cozeEnableMcp: coze.enable?.mcp !== false,
-    cozeEnableHoncho: coze.enable?.honcho !== false,
+    cozeEnableMemory: coze.enable?.memory !== false,
     cozeEnableScheduler: coze.enable?.scheduler === true,
     agyMode: agy.mode ?? 'accept-edits',
     agySandbox: agy.sandbox ?? true,

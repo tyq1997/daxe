@@ -15,6 +15,7 @@ import {
   formatRemaining,
   formatResetTime,
   moveRelayCandidate,
+  nextPrimaryPriority,
   planModeLabel,
   profileStatusCounts,
   profileStatusLabel,
@@ -29,21 +30,27 @@ import {
   type RelayPolicy,
 } from './model.ts';
 import {
+  activateAntigravityAccountProfile,
   createAccountProfile,
   createRelayPolicy,
   deleteAccountProfile,
+  launchProfileWebLogin,
   listAccountProfiles,
+  listAccountProfilesUsage,
   listProfileSecrets,
   listRelayEventLogs,
   listRelayPolicies,
   profileSecretMap,
   resetAccountProfile,
+  saveAntigravityAccountSnapshot,
   setAccountProfileEnabled,
   storeProfileSecret,
   updateAccountProfile,
   updateRelayPolicy,
   type ProfileSecretView,
+  type ProfileUsageSnapshot,
 } from './api.ts';
+import { ProfileQuotaBars } from './ProfileQuotaBars.tsx';
 import { extractRelayEvents } from './relay-events.ts';
 import { ProfileForm, type ProfileFormSubmit } from './ProfileForm.tsx';
 
@@ -51,6 +58,8 @@ export interface AccountUsagePageProps {
   client?: ApiClient;
   /** 测试可注入固定时间。 */
   now?: number;
+  /** 'usage'（左侧栏「账户用量」极简视图）| 'settings'（设置页「账号接力」完整策略与事件视图） */
+  view?: 'usage' | 'settings';
 }
 
 type EditorState =
@@ -82,12 +91,15 @@ function messageOf(error: unknown, fallback: string): string {
  * TAN-11217：左侧栏「账户用量」一级入口页面。
  * 四段式：KPI 概览 → 接力链编排与防封护栏 → 全部账号池状态 → 接力事件时间线。
  */
-export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProps = {}): JSX.Element {
+export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: AccountUsagePageProps = {}): JSX.Element {
+  const isSettingsView = view === 'settings';
   const api = useMemo(() => client ?? createApiClient({ onError: () => {} }), [client]);
   const [profiles, setProfiles] = useState<AccountProfile[]>([]);
   const [policies, setPolicies] = useState<RelayPolicy[]>([]);
   const [agents, setAgents] = useState<AccountAgentRef[]>([]);
   const [secrets, setSecrets] = useState<ProfileSecretView[]>([]);
+  const [usageMap, setUsageMap] = useState<Record<string, ProfileUsageSnapshot>>({});
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [events, setEvents] = useState<ReturnType<typeof extractRelayEvents>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -106,6 +118,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
 
   const load = useCallback(async () => {
     try {
+      // 先极速加载本地 SQLite 账号列表与策略（~10ms 首屏秒开），再异步拉取远端/CLI 实时额度。
       const [profileItems, policyItems, agentResponse, secretItems, eventRows] = await Promise.all([
         listAccountProfiles(api),
         listRelayPolicies(api),
@@ -121,9 +134,12 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
       setSecrets(secretItems);
       setEvents(extractRelayEvents(eventRows));
       setError('');
+      setLoading(false);
+      void listAccountProfilesUsage(api)
+        .then((usageItems) => setUsageMap(usageItems))
+        .catch(() => {});
     } catch (cause) {
       setError(messageOf(cause, '加载账户用量失败'));
-    } finally {
       setLoading(false);
     }
   }, [api]);
@@ -131,14 +147,27 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
   /** 周期刷新只更新实时数据，不重置未保存的接力链草稿。 */
   const refreshLive = useCallback(async () => {
     try {
-      const [profileItems, eventRows] = await Promise.all([
+      const [profileItems, eventRows, usageItems] = await Promise.all([
         listAccountProfiles(api),
         listRelayEventLogs(api, { limit: 50 }).catch(() => []),
+        listAccountProfilesUsage(api),
       ]);
       setProfiles(sortProfilesByPriority(profileItems));
       setEvents(extractRelayEvents(eventRows));
+      setUsageMap(usageItems);
     } catch {
       /* 周期刷新失败保留上次数据，下一轮继续。 */
+    }
+  }, [api]);
+
+  const forceRefreshUsage = useCallback(async () => {
+    setRefreshingUsage(true);
+    try {
+      const usageItems = await listAccountProfilesUsage(api, { refresh: true });
+      setUsageMap(usageItems);
+      toast('已刷新全部账户实时额度', 'info');
+    } finally {
+      setRefreshingUsage(false);
     }
   }, [api]);
 
@@ -298,6 +327,28 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
     }
   };
 
+  const makeDefaultProfile = async (profile: AccountProfile): Promise<void> => {
+    setBusyId(profile.id);
+    setError('');
+    try {
+      const sameAgent = profiles.filter((item) => item.agentId === profile.agentId);
+      await updateAccountProfile(
+        api,
+        profile.id,
+        { priority: nextPrimaryPriority(profile, sameAgent) },
+        profile.teamId,
+      );
+      const msg = `已将 ${profile.label} 设为该智能体默认账号`;
+      setNotice(msg);
+      toast(msg, 'info');
+      await load();
+    } catch (cause) {
+      setError(messageOf(cause, '设为默认失败'));
+    } finally {
+      setBusyId('');
+    }
+  };
+
   const resetProfile = async (profile: AccountProfile): Promise<void> => {
     setBusyId(profile.id);
     setError('');
@@ -399,16 +450,24 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
     <div className="accounts-page" data-testid="account-usage-page">
       <header className="accounts-head">
         <div>
-          <p className="accounts-eyebrow">工作区 · 账号池</p>
-          <h1>账户用量</h1>
+          <p className="accounts-eyebrow">{isSettingsView ? '设置 · 账号接力' : '工作区 · 账号管理'}</p>
+          <h1>{isSettingsView ? '账号接力与风控设置' : '账号管理'}</h1>
           <p className="accounts-sub">
-            管理多账号 Profile 的实时状态、自动接力链与 403/401 风控保护；OAuth
-            登录态只保存在各自的原生 CLI 隔离目录中。
+            {isSettingsView
+              ? '编排自动接力顺序、同厂商串行锁与 403/401 风控熔断保护，查看接力事件时间线。'
+              : '管理各智能体默认账号（新建会话自动使用），实时查看登录状态与 5 小时 / 周额度余额。'}
           </p>
         </div>
-        <a className="lw-secondary" href="#/agents">
-          管理智能体账号池 ↗
-        </a>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {!isSettingsView && (
+            <a className="lw-secondary" href="#/settings/account-relay">
+              接力策略设置 ↗
+            </a>
+          )}
+          <a className="lw-secondary" href="#/agents">
+            管理智能体账号池 ↗
+          </a>
+        </div>
       </header>
 
       {error && (
@@ -433,14 +492,15 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
 
       {!loading && (
         <>
+          {!isSettingsView && (
           <section className="acc-kpis" aria-label="账号用量概览" data-testid="acc-kpis">
             <div className="acc-kpi" data-testid="acc-kpi-healthy">
-              <span className="acc-kpi__label">健康可用账号</span>
+              <span className="acc-kpi__label">已登录可用账号</span>
               <strong className="acc-kpi__value">
                 {counts.healthy}
                 <small> / {counts.enabled}</small>
               </strong>
-              <span className="acc-kpi__sub">健康数 / 总启用数</span>
+              <span className="acc-kpi__sub">已登录数 / 总启用数</span>
             </div>
             <div
               className="acc-kpi"
@@ -477,6 +537,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
               </span>
             </div>
           </section>
+          )}
 
           {counts.circuitOpen > 0 && (
             <div className="acc-alert" role="alert" data-testid="acc-circuit-alert">
@@ -492,6 +553,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
             </div>
           )}
 
+          {isSettingsView && (
           <section
             className="acc-card"
             aria-labelledby="acc-chain-title"
@@ -676,6 +738,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
               </button>
             </footer>
           </section>
+          )}
 
           <section className="acc-card" aria-labelledby="acc-accounts-title" data-testid="acc-accounts">
             <header className="acc-section-head">
@@ -709,48 +772,61 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
                     onChange={(event) => setFilterState(event.target.value as StateFilter)}
                   >
                     <option value="all">全部</option>
-                    <option value="healthy">健康</option>
+                    <option value="healthy">已登录</option>
                     <option value="cooling">冷却中</option>
                     <option value="circuit_open">已熔断</option>
                   </select>
                 </label>
                 <button
                   type="button"
-                  className="lw-primary"
-                  data-testid="acc-add-account"
-                  disabled={editorAgents.length === 0}
-                  title={
-                    editorAgents.length === 0 ? '请先到「智能体」页添加智能体' : '为智能体添加账号 Pool Profile'
-                  }
-                  onClick={openNewEditor}
+                  className="lw-secondary"
+                  disabled={refreshingUsage}
+                  onClick={() => void forceRefreshUsage()}
                 >
-                  + 新增账号
+                  {refreshingUsage ? '刷新额度中…' : '刷新额度'}
                 </button>
+                {isSettingsView && (
+                  <button
+                    type="button"
+                    className="lw-primary"
+                    data-testid="acc-add-account"
+                    disabled={editorAgents.length === 0}
+                    title={
+                      editorAgents.length === 0 ? '请先到「智能体」页添加智能体' : '为智能体添加账号 Pool Profile'
+                    }
+                    onClick={openNewEditor}
+                  >
+                    + 新增账号
+                  </button>
+                )}
               </div>
             </header>
-            <div className="acc-table-wrap">
-              <table className="acc-table">
+            <div className="acc-table-wrap" style={isSettingsView ? undefined : { overflowX: 'visible' }}>
+              <table className="acc-table" style={isSettingsView ? undefined : { minWidth: 0, width: '100%' }}>
                 <thead>
                   <tr>
-                    <th>账号标签 &amp; 智能体</th>
-                    <th>计费类型</th>
-                    <th>实时状态 &amp; 冷却倒计时</th>
-                    <th>最近故障摘要（脱敏）</th>
-                    <th>快捷操作</th>
+                    <th>账号 &amp; 智能体</th>
+                    {isSettingsView && <th>计费类型</th>}
+                    <th>状态</th>
+                    <th>额度余额（5小时 / 周）</th>
+                    {isSettingsView && <th>最近故障摘要（脱敏）</th>}
+                    {isSettingsView && <th>快捷操作</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {filteredProfiles.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="acc-table-empty">
+                      <td colSpan={isSettingsView ? 6 : 3} className="acc-table-empty">
                         {profiles.length === 0
-                          ? '还没有账号 Profile。点击右上角「+ 新增账号」，或到智能体卡片打开「账号池」。'
+                          ? '还没有账号 Profile。请到「智能体」卡片打开「账号池」添加，或前往「设置 → 账号接力」。'
                           : '没有符合当前筛选条件的账号。'}
                       </td>
                     </tr>
                   )}
                   {filteredProfiles.map((profile) => {
                     const busy = busyId === profile.id;
+                    const sameAgentEnabled = profiles.filter((item) => item.agentId === profile.agentId && item.enabled);
+                    const isDefault = profile.enabled && sameAgentEnabled[0]?.id === profile.id;
                     return (
                       <tr
                         key={profile.id}
@@ -760,27 +836,55 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
                         data-enabled={profile.enabled ? 'true' : 'false'}
                       >
                         <td>
-                          <strong className="acc-account-label">{profile.label}</strong>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong className="acc-account-label">{profile.label}</strong>
+                            {isDefault ? (
+                              <span
+                                className="acct-badge"
+                                style={{ background: 'rgba(22, 163, 74, 0.14)', color: '#15803d', fontSize: 11 }}
+                              >
+                                默认
+                              </span>
+                            ) : profile.enabled ? (
+                              <button
+                                type="button"
+                                className="lw-secondary"
+                                disabled={busy}
+                                style={{ fontSize: 11, padding: '1px 7px', height: 22 }}
+                                onClick={() => void makeDefaultProfile(profile)}
+                              >
+                                设为默认
+                              </button>
+                            ) : null}
+                          </div>
                           <small className="acc-account-agent">{agentName(profile.agentId)}</small>
                           {!profile.enabled && <span className="acc-paused-badge">已停用</span>}
                         </td>
-                        <td>
-                          <span className="acct-badge">
-                            {BILLING_TYPE_LABEL[profile.billingType] ?? profile.billingType}
-                          </span>
-                          {secretMap.get(profile.id) && (
-                            <small className="acc-secret-mask">
-                              密钥 {secretMap.get(profile.id)!.masked}
-                            </small>
-                          )}
-                        </td>
+                        {isSettingsView && (
+                          <td>
+                            <span className="acct-badge">
+                              {BILLING_TYPE_LABEL[profile.billingType] ?? profile.billingType}
+                            </span>
+                            {secretMap.get(profile.id) && (
+                              <small className="acc-secret-mask">
+                                密钥 {secretMap.get(profile.id)!.masked}
+                              </small>
+                            )}
+                          </td>
+                        )}
                         <td>
                           <span
                             className="acct-status"
-                            data-state={profile.state}
+                            data-state={
+                              profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                                ? 'cooling'
+                                : profile.state
+                            }
                             data-testid="account-profile-status"
                           >
-                            {profileStatusLabel(profile, now)}
+                            {profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                              ? '未登录'
+                              : profileStatusLabel(profile, now)}
                           </span>
                           {profile.state === 'cooling' && profile.cooldownUntil && (
                             <small className="acc-cell-sub">
@@ -793,69 +897,154 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
                             </small>
                           )}
                         </td>
-                        <td className="acc-fault-cell">
-                          {profile.lastErrorSummary?.trim() ? (
-                            <>
-                              <span className="acc-fault-code">
-                                {faultCodeLabel(profile.lastFaultCode)}
-                              </span>
-                              <span className="acc-fault-text" title={profile.lastErrorSummary}>
-                                {profile.lastErrorSummary}
-                              </span>
-                            </>
+                        <td>
+                          {profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false ? (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 12, color: 'var(--warning)' }}>未登录</span>
+                              <button
+                                type="button"
+                                className="lw-secondary"
+                                style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                                disabled={busyId === profile.id}
+                                onClick={() => {
+                                  setBusyId(profile.id);
+                                  setError('');
+                                  void launchProfileWebLogin(api, profile.id, profile.teamId)
+                                    .then((res) => {
+                                      setNotice(res.message || '已拉起网页登录，请在浏览器完成登录后点击「刷新额度」。');
+                                      setTimeout(() => void forceRefreshUsage(), 4000);
+                                      setTimeout(() => void forceRefreshUsage(), 10000);
+                                    })
+                                    .catch((cause: unknown) => {
+                                      setError(messageOf(cause, '拉起网页登录失败'));
+                                    })
+                                    .finally(() => setBusyId(''));
+                                }}
+                              >
+                                {busyId === profile.id ? '正在拉起…' : '打开网页登录'}
+                              </button>
+                              {usageMap[profile.id]?.vaultSaved === false && (
+                                <button
+                                  type="button"
+                                  className="lw-secondary"
+                                  style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                                  disabled={busyId === profile.id}
+                                  onClick={() => {
+                                    setBusyId(profile.id);
+                                    setError('');
+                                    void saveAntigravityAccountSnapshot(api, profile.id, profile.teamId)
+                                      .then((res) => {
+                                        setNotice(`已保存当前账号 ${res.email}`);
+                                        void forceRefreshUsage();
+                                      })
+                                      .catch((cause: unknown) => {
+                                        setError(messageOf(cause, '保存失败'));
+                                      })
+                                      .finally(() => setBusyId(''));
+                                  }}
+                                >
+                                  保存当前登录
+                                </button>
+                              )}
+                            </div>
                           ) : (
-                            <span className="acc-muted">—</span>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              <ProfileQuotaBars usage={usageMap[profile.id]} now={now} />
+                              {usageMap[profile.id]?.vaultSaved && usageMap[profile.id]?.activeInSystem === false && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    className="lw-secondary"
+                                    style={{ height: 24, padding: '0 9px', fontSize: 11.5 }}
+                                    disabled={busyId === profile.id}
+                                    onClick={() => {
+                                      setBusyId(profile.id);
+                                      setError('');
+                                      void activateAntigravityAccountProfile(api, profile.id, profile.teamId)
+                                        .then((res) => {
+                                          setNotice(`已切换 Antigravity 至 ${res.email}（新会话生效）`);
+                                          void forceRefreshUsage();
+                                        })
+                                        .catch((cause: unknown) => {
+                                          setError(messageOf(cause, '切换失败'));
+                                        })
+                                        .finally(() => setBusyId(''));
+                                    }}
+                                  >
+                                    {busyId === profile.id ? '切换中…' : '切换为此账号'}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           )}
                         </td>
-                        <td>
-                          <div className="acc-row-actions">
-                            {profile.state === 'cooling' && (
+                        {isSettingsView && (
+                          <td className="acc-fault-cell">
+                            {profile.lastErrorSummary?.trim() ? (
+                              <>
+                                <span className="acc-fault-code">
+                                  {faultCodeLabel(profile.lastFaultCode)}
+                                </span>
+                                <span className="acc-fault-text" title={profile.lastErrorSummary}>
+                                  {profile.lastErrorSummary}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="acc-muted">—</span>
+                            )}
+                          </td>
+                        )}
+                        {isSettingsView && (
+                          <td>
+                            <div className="acc-row-actions">
+                              {profile.state === 'cooling' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void resetProfile(profile)}
+                                >
+                                  重置冷却
+                                </button>
+                              )}
+                              {profile.state === 'circuit_open' && (
+                                <button
+                                  type="button"
+                                  className="acct-action-alert"
+                                  disabled={busy}
+                                  onClick={() => void resetProfile(profile)}
+                                >
+                                  解除熔断
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => void resetProfile(profile)}
+                                onClick={() => {
+                                  setFormError('');
+                                  setEditor({ mode: 'edit', profile });
+                                }}
                               >
-                                重置冷却
+                                编辑
                               </button>
-                            )}
-                            {profile.state === 'circuit_open' && (
-                              <button
-                                type="button"
-                                className="acct-action-alert"
-                                disabled={busy}
-                                onClick={() => void resetProfile(profile)}
+                              <label
+                                className="acct-switch"
+                                title={profile.enabled ? '点击停用' : '点击启用'}
                               >
-                                解除熔断
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                setFormError('');
-                                setEditor({ mode: 'edit', profile });
-                              }}
-                            >
-                              编辑
-                            </button>
-                            <label
-                              className="acct-switch"
-                              title={profile.enabled ? '点击停用' : '点击启用'}
-                            >
-                              <input
-                                type="checkbox"
-                                role="switch"
-                                checked={profile.enabled}
-                                disabled={busy}
-                                aria-label={`${profile.enabled ? '停用' : '启用'} ${profile.label}`}
-                                onChange={(event) =>
-                                  void toggleEnabled(profile, event.target.checked)
-                                }
-                              />
-                              <span aria-hidden="true" />
-                            </label>
-                          </div>
-                        </td>
+                                <input
+                                  type="checkbox"
+                                  role="switch"
+                                  checked={profile.enabled}
+                                  disabled={busy}
+                                  aria-label={`${profile.enabled ? '停用' : '启用'} ${profile.label}`}
+                                  onChange={(event) =>
+                                    void toggleEnabled(profile, event.target.checked)
+                                  }
+                                />
+                                <span aria-hidden="true" />
+                              </label>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -864,6 +1053,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
             </div>
           </section>
 
+          {isSettingsView && (
           <section className="acc-card" aria-labelledby="acc-events-title" data-testid="acc-timeline">
             <header className="acc-section-head">
               <div>
@@ -936,6 +1126,7 @@ export function AccountUsagePage({ client, now: fixedNow }: AccountUsagePageProp
               </ol>
             )}
           </section>
+          )}
         </>
       )}
 

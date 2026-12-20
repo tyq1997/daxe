@@ -295,7 +295,7 @@ test('TAN-11172：平台矩阵、工具清单、版本与乱序证据都由接�
   const profileDir = join(dshHome, 'profiles', 'desktop');
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
-    dependencies: { '@honcho-ai/dsh-honcho': '0.1.4' },
+    dependencies: { '@memory-ai/dsh-memory': '0.1.4' },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
   }));
   const profileResponse = await fetch(base + '/api/mcp/dsh/profile', { headers });

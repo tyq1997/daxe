@@ -281,7 +281,7 @@ export function MemoryLibrary({ teams, view = 'personal' }: { teams: readonly Te
     <MemoryTabs view={view} disabled={busyEditor} />
     <MemoryEngineCard api={api} teams={teams}
       teamId={teamView ? teamId || teams[0]?.id : undefined}
-      onMigrated={() => setRevision((value) => value + 1)} />
+      />
     {teamView && <div className="memory-library__scope">
       <label>团队<select aria-label="记忆所属团队" value={teamId} disabled={busyEditor} onChange={(event) => {
         setTeamId(event.target.value); setProjectId(''); changeScope();

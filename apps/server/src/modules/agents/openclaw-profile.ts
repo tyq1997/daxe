@@ -27,7 +27,7 @@ export interface OpenClawProfileInput {
 }
 
 export interface OpenClawCapabilityView {
-  key: 'mcpTools' | 'honcho' | 'cycleSync' | 'goalAnalysis' | 'issueCrud' | 'crossPlatformDispatch' | 'resultWriteback';
+  key: 'mcpTools' | 'memory' | 'cycleSync' | 'goalAnalysis' | 'issueCrud' | 'crossPlatformDispatch' | 'resultWriteback';
   state: 'ready' | 'configured' | 'partial' | 'unavailable';
   detail: string;
 }
@@ -82,7 +82,7 @@ export function buildOpenClawProfile(input: OpenClawProfileInput): OpenClawProfi
     workerAgentId: agent.id,
     serverName: config.mcpServerName ?? 'daxe',
   });
-  const honcho = stateOf(capabilities, 'honcho');
+  const memory = stateOf(capabilities, 'memory');
   const mcp = stateOf(capabilities, 'mcp');
   const dispatcher = stateOf(capabilities, 'dispatcher');
   const hasSchedule = input.scheduleConfigCount > 0;
@@ -109,9 +109,9 @@ export function buildOpenClawProfile(input: OpenClawProfileInput): OpenClawProfi
         detail: `Daxe MCP 工具（${OPENCLAW_DAXE_TOOLS.join('、')}）· ${mcp.detail}`,
       },
       {
-        key: 'honcho',
-        state: honcho.state,
-        detail: `同一团队 Honcho 读写经 search_team_memory / save_team_memory · ${honcho.detail}`,
+        key: 'memory',
+        state: memory.state,
+        detail: `同一团队 Daxe Memory 读写经 search_team_memory / save_team_memory · ${memory.detail}`,
       },
       {
         key: 'cycleSync',

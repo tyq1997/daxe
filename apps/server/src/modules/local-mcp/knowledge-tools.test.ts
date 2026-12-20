@@ -48,8 +48,6 @@ async function fixture(t: TestContext): Promise<Fixture> {
     env: {
       NODE_ENV: 'test', LOG_LEVEL: 'silent', AUTH_TOKEN: dashboardToken, DAEX_DB_PATH: dbPath,
       DAEX_ENABLE_LOCAL_MCP: '1', DAEX_RATE_LIMIT: 'off',
-      // 不配置 Honcho → 未启用分支；知识库必须照常可用。
-      DAEX_HONCHO_API_KEY: '', DAEX_HONCHO_BASE_URL: 'https://api.honcho.dev',
     },
   });
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -142,7 +140,7 @@ function seedCollection(handle: DbHandle, name: string, aclTeam: string, text: s
   return id;
 }
 
-test('TAN-11000：知识库按集合/团队过滤带引用，Honcho 未启用仍可检索且提示清楚', async (t) => {
+test('TAN-11000：知识库按集合/团队过滤带引用，内置记忆与知识库并行可用', async (t) => {
   const f = await fixture(t);
   const userA = await f.createUser('kb-owner-a@example.com', 'KB Owner A');
   const userB = await f.createUser('kb-owner-b@example.com', 'KB Owner B');
@@ -176,18 +174,16 @@ test('TAN-11000：知识库按集合/团队过滤带引用，Honcho 未启用仍
   assert.equal(cross.isError, true);
   assert.ok(['FORBIDDEN', 'NOT_FOUND'].includes(errorCode(cross) ?? ''));
 
-  // Honcho 未启用：明确提示，且不影响 KB 工具。
-  const status = payload(await clientA.callTool({ name: 'get_honcho_status', arguments: {} }, undefined, { timeout: 5000 }));
-  assert.equal(status.configured, false);
+  const status = payload(await clientA.callTool({ name: 'get_memory_status', arguments: {} }, undefined, { timeout: 5000 }));
+  assert.equal(status.configured, true);
   const memory = await clientA.callTool({
     name: 'search_team_memory', arguments: { query: '部署' },
   }, undefined, { timeout: 5000 });
-  assert.equal(memory.isError, true);
-  assert.match(JSON.stringify(memory.content), /Honcho 尚未启用.*知识库工具可正常使用/);
+  assert.equal(Boolean(memory.isError), false);
   const kbStillWorks = payload(await clientA.callTool({
     name: 'search_kb', arguments: { collection: 'team-a-runbook', query: 'blue-green' },
   }, undefined, { timeout: 5000 }));
-  assert.ok(kbStillWorks.total >= 1, 'Honcho 关闭时 KB 仍可用');
+  assert.ok(kbStillWorks.total >= 1, '记忆查询后 KB 仍可用');
 
   // 用户凭据不能认领。
   const claimAsUser = await clientB.callTool({ name: 'claim_issue', arguments: {} }, undefined, { timeout: 5000 });
@@ -196,10 +192,10 @@ test('TAN-11000：知识库按集合/团队过滤带引用，Honcho 未启用仍
 
   // Agent 凭据可查询本团队记忆状态，但不能跨团队。
   const agent = await f.createAgentClient(randomUUID(), teamA.id);
-  const agentStatus = payload(await agent.callTool({ name: 'get_honcho_status', arguments: {} }, undefined, { timeout: 5000 }));
+  const agentStatus = payload(await agent.callTool({ name: 'get_memory_status', arguments: {} }, undefined, { timeout: 5000 }));
   assert.equal(agentStatus.teamId, teamA.id);
   const agentCross = await agent.callTool({
-    name: 'get_honcho_status', arguments: { teamId: teamB.id },
+    name: 'get_memory_status', arguments: { teamId: teamB.id },
   }, undefined, { timeout: 5000 });
   assert.equal(agentCross.isError, true);
   assert.equal(errorCode(agentCross), 'FORBIDDEN');

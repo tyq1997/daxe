@@ -39,7 +39,7 @@ export const DOUBAO_CHANNEL_TOOLS = {
       'add_comment',
       'search_team_memory',
       'save_team_memory',
-      'get_honcho_status',
+      'get_memory_status',
     ],
     covers: ['事项增删改查', '跨平台派单', '团队记忆读写'],
   },
@@ -60,7 +60,7 @@ export const DOUBAO_CHANNEL_TOOLS = {
 export type DoubaoCapabilityStatus = 'verified' | 'configured' | 'blocked' | 'unsupported';
 
 export interface DoubaoCapabilityView {
-  key: 'mcp-tools' | 'honcho' | 'dispatcher' | 'issue-crud' | 'cross-platform-dispatch' | 'result-writeback';
+  key: 'mcp-tools' | 'memory' | 'dispatcher' | 'issue-crud' | 'cross-platform-dispatch' | 'result-writeback';
   label: string;
   status: DoubaoCapabilityStatus;
   detail: string;
@@ -100,7 +100,7 @@ export interface DoubaoProfileContext {
   localOrigin: string;
   /** 公网 HTTPS 入口；未配置为 null。 */
   publicOrigin: string | null;
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
   /** 该 Agent Worker 密钥的 scopes；只读密钥不能回写结果。 */
   workerScopes?: readonly string[];
@@ -117,7 +117,7 @@ export interface DoubaoAgentProfile {
   access: { recommended: DoubaoAccessMode | null; options: DoubaoOptionView[] };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -297,18 +297,18 @@ export function buildDoubaoProfile(context: DoubaoProfileContext): DoubaoAgentPr
         : '没有可用凭据：先生成 Worker 密钥或在连接页签发用户凭据',
     ),
     capability(
-      'honcho',
-      '同一团队 Honcho 读写',
+      'memory',
+      '同一团队 Daxe Memory 读写',
       !hasTeam
         ? 'blocked'
-        : context.honchoConfigured
+        : context.memoryConfigured
           ? 'configured'
           : 'blocked',
       !hasTeam
         ? '未绑定团队，团队记忆不可用'
-        : context.honchoConfigured
-          ? 'Honcho 凭据已配置；search_team_memory / save_team_memory 按凭据绑定的团队解析 workspace，未实连验证'
-          : '服务端未配置 DAEX_HONCHO_API_KEY / BASE_URL，工具会返回 configured=false',
+        : context.memoryConfigured
+          ? '内置记忆引擎已配置；search_team_memory / save_team_memory 按凭据绑定的团队解析 workspace，未实连验证'
+          : '团队记忆暂不可用，请检查记忆授权',
     ),
     capability(
       'dispatcher',
@@ -367,7 +367,7 @@ export function buildDoubaoProfile(context: DoubaoProfileContext): DoubaoAgentPr
     },
     team: {
       teamId: agent.teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeDispatcher,
       dispatcherReason,
     },

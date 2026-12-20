@@ -4,7 +4,7 @@
  * 只汇总**本库与配置里的真实状态**：
  * - botId / apiBase / 执行方式来自 agents.adapter_config（服务端校验后落库）；
  * - 凭据只看密钥保险库是否真的有 provider=coze 的令牌（不读明文）；
- * - Worker MCP 看 agent_worker_keys；Honcho 看环境变量；调度看 schedule_configs；
+ * - Worker MCP 看 agent_worker_keys；Daxe Memory 看环境变量；调度看 schedule_configs；
  * - 平台没有的能力原样进 `unsupported`，不拿文案冒充。
  */
 import {
@@ -20,7 +20,7 @@ import {
 } from '@daex/core';
 import type { AgentView } from './schemas.ts';
 
-export type CozeCapabilityKey = 'remoteTools' | 'asyncExecution' | 'mcp' | 'honcho' | 'scheduler';
+export type CozeCapabilityKey = 'remoteTools' | 'asyncExecution' | 'mcp' | 'memory' | 'scheduler';
 
 /** ready=已有实连/实测证据；configured=配置齐但未验证；blocked=缺前置；unsupported=平台/开关不支持。 */
 export type CozeCapabilityState = 'ready' | 'configured' | 'blocked' | 'unsupported';
@@ -71,7 +71,7 @@ export interface CozeAgentProfile {
   mcp: { options: CozeMcpOption[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeScheduler: boolean;
     schedulerReason: string;
     schedule: CozeScheduleSnapshot | null;
@@ -89,7 +89,7 @@ export interface CozeProfileContext {
   origin: string;
   /** 密钥保险库中 provider=coze 的令牌是否存在（不传明文）。 */
   cozeToken: { configured: boolean; labels: string[] };
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
   schedule: CozeScheduleSnapshot | null;
 }
@@ -195,32 +195,32 @@ export function buildCozeProfile(context: CozeProfileContext): CozeAgentProfile 
     ],
   });
 
-  // 4) 同团队 Honcho 读写：只经 daxe MCP 工具的 memory 两个方法。
+  // 4) 同团队 Daxe Memory 读写：只经 daxe MCP 工具的 memory 两个方法。
   capabilities.push({
-    key: 'honcho',
-    label: '同团队 Honcho 读写',
-    state: !config.enable.honcho
+    key: 'memory',
+    label: '同团队 Daxe Memory 读写',
+    state: !config.enable.memory
       ? 'unsupported'
       : !teamId
         ? 'blocked'
-        : context.honchoConfigured
+        : context.memoryConfigured
           ? 'configured'
           : 'blocked',
-    detail: !config.enable.honcho
+    detail: !config.enable.memory
       ? '开关关闭：不允许该 Agent 读写团队记忆。'
       : !teamId
-        ? '未绑定团队：Honcho 按 Daxe 团队映射 workspace。'
-        : context.honchoConfigured
-          ? '服务端 Honcho 凭据已配置；扣子需通过 MCP 工具 search_team_memory / save_team_memory 读写同一 workspace。'
-          : '服务端未配置 Honcho（DAEX_HONCHO_API_KEY / DAEX_HONCHO_BASE_URL）。',
-    next: !config.enable.honcho
+        ? '未绑定团队：Daxe Memory 按 Daxe 团队映射 workspace。'
+        : context.memoryConfigured
+          ? '内置记忆引擎已配置；扣子需通过 MCP 工具 search_team_memory / save_team_memory 读写同一 workspace。'
+          : '团队记忆暂不可用。',
+    next: !config.enable.memory
       ? null
       : !teamId
         ? '把该 Agent 共享到目标团队'
-        : context.honchoConfigured
+        : context.memoryConfigured
           ? '在扣子侧调用 memory 工具后用 /api/agent-worker/memory/search 对照验证同一 workspace'
-          : '配置 DAEX_HONCHO_API_KEY 后重启服务',
-    evidence: ['agents.team_id', 'DAEX_HONCHO_API_KEY', 'docs/agent-memory-dispatch.md'],
+          : '检查团队绑定和记忆授权',
+    evidence: ['agents.team_id', 'memory.engine', 'docs/agent-memory-dispatch.md'],
   });
 
   // 5) 调度 Agent：周期同步/派单依赖团队内的 schedule_configs。
@@ -257,7 +257,7 @@ export function buildCozeProfile(context: CozeProfileContext): CozeAgentProfile 
       blocked.push(item.next);
   }
   if (needsTeam && !teamId) {
-    blocked.push('该配置声明了需要团队的能力（MCP / Honcho / 调度），但 Agent 未绑定团队');
+    blocked.push('该配置声明了需要团队的能力（MCP / Daxe Memory / 调度），但 Agent 未绑定团队');
   }
 
   const mcpOption: CozeMcpOption = {
@@ -304,7 +304,7 @@ export function buildCozeProfile(context: CozeProfileContext): CozeAgentProfile 
     },
     team: {
       teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeScheduler: Boolean(teamId),
       schedulerReason: teamId
         ? '已绑定团队，可在该团队/项目下配置周期同步与派单'

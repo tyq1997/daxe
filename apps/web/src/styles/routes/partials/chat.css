@@ -57,7 +57,7 @@
   padding: 0 12px;
   flex: none;
   border-bottom: 1px solid var(--border);
-  background: var(--panel);
+  background: var(--bg);
 }
 
 .chat-split-toolbar__label {
@@ -114,7 +114,7 @@
   min-width: 0;
   min-height: 0;
   display: grid;
-  background: var(--bg);
+  background: var(--panel);
 }
 
 .chat-split-grid.mode-1 {
@@ -157,13 +157,84 @@
   background: var(--focus-ring);
 }
 
+.chat-page__local-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.chat-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chat-queue-item__badge {
+  font-weight: 600;
+  color: var(--text);
+  flex: none;
+}
+
+.chat-queue-item__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-queue-item__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.chat-queue-item__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.chat-queue-item__btn:hover {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.chat-queue-item__btn.is-interject:hover {
+  color: var(--focus-ring);
+  background: color-mix(in srgb, var(--focus-ring) 10%, transparent);
+}
+
+.chat-queue-item__btn.is-danger:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
 .chat-pane {
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--bg);
+  background: var(--panel);
   transition: box-shadow 0.14s ease, border-color 0.14s ease;
 }
 
@@ -702,6 +773,22 @@
   justify-content: space-between;
   gap: 10px;
   color: var(--danger);
+}
+
+.streaming-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  vertical-align: baseline;
+  animation: chat-cursor-blink 1s ease-in-out infinite;
+}
+
+@keyframes chat-cursor-blink {
+  0%, 45% {
+    opacity: 1;
+  }
+  55%, 100% {
+    opacity: 0.12;
+  }
 }
 
 @media (max-width: 1023px) {

@@ -1,5 +1,4 @@
 import { Content, Shell, SidebarTeamSection, type SidebarTeamItem } from './components/layout/shell.ts';
-import { LocalMemoryBanner } from './components/layout/LocalMemoryBanner.tsx';
 import { createElement, type ComponentType } from 'react';
 import { createRoot } from 'react-dom/client';
 import { loadAccountGuide } from './features/onboarding/account.ts';
@@ -102,11 +101,6 @@ root.innerHTML = Shell(sidebar, theme);
 const sidebarUpdateHost = document.querySelector<HTMLElement>('#sidebar-update-root');
 if (sidebarUpdateHost && 'daexDesktop' in window) {
   createRoot(sidebarUpdateHost).render(createElement(SidebarUpdateNotice));
-}
-
-const localMemoryBannerHost = document.querySelector<HTMLElement>('#local-memory-banner-root');
-if (localMemoryBannerHost) {
-  createRoot(localMemoryBannerHost).render(createElement(LocalMemoryBanner));
 }
 
 let mountedIssues: { unmount(): void } | null = null;
@@ -381,6 +375,35 @@ sidebarElement?.addEventListener('click', (event) => {
 });
 window.addEventListener('hashchange', () => setMobileSidebarOpen(false));
 mobileSidebar.addEventListener('change', () => setMobileSidebarOpen(false));
+
+const SIDEBAR_MINI_KEY = 'daex.sidebar.mini';
+let sidebarManualMini = (() => {
+  try { return localStorage.getItem(SIDEBAR_MINI_KEY) === '1'; } catch { return false; }
+})();
+let chatAutoExpanded = false;
+const sidebarCollapseBtn = document.querySelector<HTMLButtonElement>('#sidebar-collapse-btn');
+
+function syncSidebarMiniMode(): void {
+  const inChat = location.hash.startsWith('#/chat');
+  if (!inChat) chatAutoExpanded = false;
+  const mini = inChat ? !chatAutoExpanded : sidebarManualMini;
+  shell?.classList.toggle('is-sidebar-mini', mini);
+  sidebarCollapseBtn?.setAttribute('aria-pressed', String(mini));
+  sidebarCollapseBtn?.setAttribute('title', mini ? '展开左侧导航' : '折叠左侧导航');
+}
+
+sidebarCollapseBtn?.addEventListener('click', () => {
+  const inChat = location.hash.startsWith('#/chat');
+  if (inChat) {
+    chatAutoExpanded = !chatAutoExpanded;
+  } else {
+    sidebarManualMini = !sidebarManualMini;
+    try { localStorage.setItem(SIDEBAR_MINI_KEY, sidebarManualMini ? '1' : '0'); } catch { /* ignore */ }
+  }
+  syncSidebarMiniMode();
+});
+window.addEventListener('hashchange', syncSidebarMiniMode);
+syncSidebarMiniMode();
 
 document.querySelector('#theme-toggle')?.addEventListener('click', () => {
   applyTheme(toggleTheme(theme));
@@ -1217,15 +1240,16 @@ function syncNavActive(): void {
 }
 
 function settingsNavHtml(
-  active: 'providers' | 'usage' | 'connection' | 'workspace' | 'updates' | 'devices' | 'sync' | 'language',
+  active: 'providers' | 'account-relay' | 'appearance' | 'usage' | 'connection' | 'workspace' | 'updates' | 'devices' | 'sync' | 'language',
 ): string {
   const tabs: Array<{ key: typeof active; label: string; href: string }> = [
     { key: 'providers', label: '模型与密钥', href: '#/settings/providers' },
+    { key: 'account-relay', label: '账号接力', href: '#/settings/account-relay' },
+    { key: 'appearance', label: '界面与预览', href: '#/settings/appearance' },
     { key: 'language', label: '语言 / Language', href: '#/settings/language' },
     { key: 'usage', label: '用量与成本', href: '#/settings/usage' },
     { key: 'connection', label: 'MCP 连接', href: '#/settings/connection' },
     { key: 'sync', label: '云端同步', href: '#/settings/sync' },
-    { key: 'workspace', label: '工作目录', href: '#/settings/workspace' },
     { key: 'updates', label: '检查更新', href: '#/settings/updates' },
     { key: 'devices', label: '设备', href: '#/settings/devices' },
   ];
@@ -2447,6 +2471,59 @@ function route(): void {
           .catch(() => mountWorkspace(localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? ''));
       },
       ['onboarding'],
+    );
+    return;
+  }
+
+  if (location.hash.startsWith('#/settings/appearance')) {
+    mountedIssues?.unmount();
+    mountedIssues = null;
+    const currentMode = (() => {
+      try { return localStorage.getItem('daex.chat.filePreviewMode') || 'auto'; } catch { return 'auto'; }
+    })();
+    content.innerHTML = `${settingsNavHtml('appearance')}<section class="lw-card" style="padding:20px;max-width:680px">
+      <h2 style="margin:0 0 6px;font-size:16px">会话文件预览样式</h2>
+      <p class="lw-muted" style="margin:0 0 16px;font-size:13px">控制点击会话内文件链接时的展开方式。默认单屏下在右侧分栏预览，多屏下弹窗预览。</p>
+      <div style="display:flex;flex-direction:column;gap:10px" id="file-preview-mode-group">
+        <label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--border,#e2e8f0);border-radius:8px;cursor:pointer">
+          <input type="radio" name="filePreviewMode" value="auto" ${currentMode === 'auto' ? 'checked' : ''} />
+          <span><strong>智能适配（推荐）</strong><br/><small class="lw-muted">单屏会话时在右侧分栏展开预览，双屏/四宫格时弹窗预览。</small></span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--border,#e2e8f0);border-radius:8px;cursor:pointer">
+          <input type="radio" name="filePreviewMode" value="side" ${currentMode === 'side' ? 'checked' : ''} />
+          <span><strong>始终右侧分栏展开</strong><br/><small class="lw-muted">类似 Codex / Antigravity，在当前会话右侧并排展示文件内容。</small></span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--border,#e2e8f0);border-radius:8px;cursor:pointer">
+          <input type="radio" name="filePreviewMode" value="modal" ${currentMode === 'modal' ? 'checked' : ''} />
+          <span><strong>始终居中弹窗预览</strong><br/><small class="lw-muted">以独立浮层弹窗展示文件内容，不压缩聊天宽度。</small></span>
+        </label>
+      </div>
+      <p id="file-preview-mode-saved" class="lw-muted" style="margin:12px 0 0;font-size:12px"></p>
+    </section>`;
+    content.querySelectorAll<HTMLInputElement>('input[name="filePreviewMode"]').forEach((input) => {
+      input.addEventListener('change', () => {
+        try { localStorage.setItem('daex.chat.filePreviewMode', input.value); } catch { /* ignore */ }
+        const tip = content.querySelector('#file-preview-mode-saved');
+        if (tip) tip.textContent = '已保存文件预览样式，点击会话文件链接立即生效。';
+      });
+    });
+    return;
+  }
+
+  if (location.hash.startsWith('#/settings/account-relay')) {
+    mountedIssues?.unmount();
+    mountedIssues = null;
+    content.innerHTML = `${settingsNavHtml('account-relay')}<div id="account-relay-setting-root"></div>`;
+    const host = content.querySelector<HTMLElement>('#account-relay-setting-root');
+    mountLazyRoute(
+      attempt,
+      host,
+      '账号接力与风控设置',
+      () => import('./features/accounts/AccountUsagePage.tsx'),
+      ({ AccountUsagePage }, target) => {
+        mountReact(target, createElement(AccountUsagePage as (props: { view?: 'usage' | 'settings' }) => ReturnType<typeof AccountUsagePage>, { view: 'settings' }));
+      },
+      ['accounts', 'settings'],
     );
     return;
   }

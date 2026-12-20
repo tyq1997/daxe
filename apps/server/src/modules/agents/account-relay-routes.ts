@@ -18,6 +18,10 @@
  *   DELETE /api/relay-policies/:id
  *   POST   /api/relay-policies/:id/enable | /disable
  */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { resolveBinPath } from '@daex/adapters';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -34,6 +38,8 @@ import { redactSecrets } from '../secrets/crypto.ts';
 import type { RelayPolicyView } from './account-relay.ts';
 import { AccountProfileService, RelayPolicyService } from './account-relay.ts';
 import { AccountRelayError } from './account-relay-errors.ts';
+import { clearProfileUsageCache, probeProfileUsage, type ProfileUsageSnapshot } from './account-usage.ts';
+import { activateAntigravityAccount, snapshotCurrentAntigravityAccount } from './antigravity-vault.ts';
 
 export interface AccountRelayRoutesDeps {
   db: () => DbHandle;
@@ -214,6 +220,35 @@ export function registerAccountRelayRoutes(
     }
   });
 
+  app.get('/api/account-profiles/usage', async (request, reply) => {
+    try {
+      const rawQuery = (request.query ?? {}) as Record<string, unknown>;
+      const forceRefresh = rawQuery['refresh'] === '1' || rawQuery['refresh'] === 'true';
+      const teamId = scopedTeam(request, typeof rawQuery['teamId'] === 'string' ? rawQuery['teamId'] : undefined);
+      const agentId = typeof rawQuery['agentId'] === 'string' && rawQuery['agentId'].trim()
+        ? rawQuery['agentId'].trim()
+        : undefined;
+      if (teamId) authorize(request, teamId, 'team.read');
+      const visible = deps.visibleTeamIds?.(request);
+      let items = profiles().list({
+        ...(agentId ? { agentId } : {}),
+        ...(teamId ? { teamId } : {}),
+      });
+      if (!teamId && visible) items = items.filter((item) => visible.includes(item.teamId));
+      const agentStmt = deps.db().sqlite.prepare('SELECT adapter_type AS adapterType FROM agents WHERE id = ?');
+      const entries = await Promise.all(
+        items.map(async (profile): Promise<[string, ProfileUsageSnapshot]> => {
+          const row = agentStmt.get(profile.agentId) as { adapterType?: string } | undefined;
+          const usage = await probeProfileUsage(deps.profilesRoot(), profile, row?.adapterType, { forceRefresh });
+          return [profile.id, usage];
+        }),
+      );
+      return reply.send({ items: Object.fromEntries(entries) });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
   app.get('/api/account-profiles/:id', (request, reply) => {
     try {
       const { id } = IdParamsSchema.parse(request.params);
@@ -292,6 +327,201 @@ export function registerAccountRelayRoutes(
         profileDir: existing.profileDir,
         ...profiles().validateDirectory(id),
       });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  const activeLoginProcesses = new Map<string, ChildProcess>();
+
+  app.post('/api/account-profiles/:id/login', async (request, reply) => {
+    try {
+      const { id } = IdParamsSchema.parse(request.params);
+      const existing = profiles().get(id);
+      authorize(request, existing.teamId, 'settings.update');
+      if (existing.billingType === 'api_key') {
+        return reply.send({
+          ok: false,
+          launched: false,
+          message: 'API Key 账号无需网页登录，请点击「编辑」直接填写密钥。',
+        });
+      }
+      const init = profiles().initDirectory(id);
+      const resolvedDir = init.profileDir;
+      const agentRow = deps.db().sqlite
+        .prepare('SELECT adapter_type AS adapterType FROM agents WHERE id = ?')
+        .get(existing.agentId) as { adapterType?: string } | undefined;
+      const rawPlatform = existing.provider !== 'api_key'
+        ? existing.provider
+        : (agentRow?.adapterType ?? existing.provider);
+      const platform = rawPlatform.toLowerCase();
+
+      let cmd = 'codex';
+      let args: string[] = ['login'];
+      let envKey = 'CODEX_HOME';
+      let envValue = resolvedDir;
+      if (platform === 'antigravity' || platform === 'anti-gravity') {
+        cmd = 'agy';
+        args = ['login'];
+        envKey = 'ANTIGRAVITY_CONFIG_DIR';
+        envValue = join(resolvedDir, '.gemini', 'antigravity-cli');
+      } else if (platform === 'claude') {
+        cmd = 'claude';
+        args = ['login'];
+        envKey = 'CLAUDE_CONFIG_DIR';
+      } else if (platform === 'gemini') {
+        cmd = 'gemini';
+        args = [];
+        envKey = 'GEMINI_CLI_HOME';
+      } else if (platform === 'workbuddy') {
+        cmd = 'workbuddy';
+        args = ['login'];
+        envKey = 'WORKBUDDY_HOME';
+      } else if (platform === 'trae') {
+        cmd = 'traecli';
+        args = ['login'];
+        envKey = 'HOME';
+      }
+
+      const resolvedCmd = resolveBinPath(cmd, process.env);
+      const isWin = process.platform === 'win32';
+      const quotedCmd = /[\\\s/]/.test(resolvedCmd) ? `& '${resolvedCmd.replace(/'/g, "''")}'` : resolvedCmd;
+      const cliCall = args.length ? `${isWin ? quotedCmd : resolvedCmd} ${args.join(' ')}` : (isWin ? quotedCmd : resolvedCmd);
+      const fallbackCommand = isWin
+        ? `$env:${envKey}='${envValue.replace(/'/g, "''")}'; ${cliCall}`
+        : `${envKey}='${envValue.replace(/'/g, "'\\''")}' ${cliCall}`;
+
+      const prev = activeLoginProcesses.get(id);
+      if (prev && !prev.killed) {
+        try { prev.kill(); } catch { /* ignore */ }
+      }
+
+      let authUrl: string | null = null;
+      let userCode: string | null = null;
+      let spawnError: string | null = null;
+      let exitedEarly = false;
+
+      const useShell = isWin && /\.(cmd|bat)$/i.test(resolvedCmd);
+      const isAntigravity = platform === 'antigravity' || platform === 'anti-gravity';
+      const childEnv: NodeJS.ProcessEnv = isAntigravity
+        ? { ...process.env }
+        : { ...process.env, [envKey]: envValue };
+      const child = spawn(resolvedCmd, args, {
+        cwd: resolvedDir,
+        env: childEnv,
+        shell: useShell,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      activeLoginProcesses.set(id, child);
+      const cleanupTimer = setTimeout(() => {
+        if (activeLoginProcesses.get(id) === child) activeLoginProcesses.delete(id);
+        if (!child.killed) {
+          try { child.kill(); } catch { /* ignore */ }
+        }
+      }, 10 * 60_000);
+      cleanupTimer.unref?.();
+
+      const inspectChunk = (chunk: Buffer | string) => {
+        const text = String(chunk);
+        if (!authUrl) {
+          const urls = text.match(/https?:\/\/[^\s"'<>)\]]+/gi) ?? [];
+          for (const rawUrl of urls) {
+            const cleaned = rawUrl.replace(/[.,;]+$/, '');
+            // 跳过本地 OAuth 回调监听地址（如 codex login 的 http://localhost:1455），避免误开 Not Found 页面。
+            if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(cleaned)) {
+              continue;
+            }
+            authUrl = cleaned;
+            break;
+          }
+        }
+        if (!userCode) {
+          const codeMatch = text.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/);
+          if (codeMatch) userCode = codeMatch[1]!;
+        }
+      };
+      child.stdout?.on('data', inspectChunk);
+      child.stderr?.on('data', inspectChunk);
+      child.on('error', (err) => {
+        spawnError = err.message;
+        exitedEarly = true;
+      });
+      child.on('exit', (code) => {
+        clearTimeout(cleanupTimer);
+        if (activeLoginProcesses.get(id) === child) activeLoginProcesses.delete(id);
+        exitedEarly = true;
+        if (isAntigravity && code === 0) {
+          void snapshotCurrentAntigravityAccount(resolvedDir)
+            .then(() => clearProfileUsageCache())
+            .catch(() => {});
+        } else if (code === 0) {
+          clearProfileUsageCache(id);
+        }
+      });
+
+      await new Promise<void>((resolveWait) => {
+        const deadline = setTimeout(resolveWait, 2_500);
+        const poll = setInterval(() => {
+          if (authUrl || spawnError || exitedEarly) {
+            clearTimeout(deadline);
+            clearInterval(poll);
+            resolveWait();
+          }
+        }, 120);
+        deadline.unref?.();
+        poll.unref?.();
+      });
+
+      if (spawnError) {
+        return reply.send({
+          ok: false,
+          launched: false,
+          resolvedDir,
+          command: fallbackCommand,
+          message: `未找到本机 ${cmd} 命令（${spawnError}），请先安装 CLI 或复制下方终端命令手动登录。`,
+        });
+      }
+
+      return reply.send({
+        ok: true,
+        launched: true,
+        resolvedDir,
+        command: fallbackCommand,
+        authUrl,
+        userCode,
+        message: authUrl
+          ? '已启动本地 OAuth 登录，请点击下方按钮在浏览器完成登录（登录态将自动写入隔离目录）。'
+          : '已在本机拉起网页登录，如浏览器未自动弹出，请稍候或使用下方终端命令完成登录。',
+      });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post('/api/account-profiles/:id/antigravity/save', async (request, reply) => {
+    try {
+      const { id } = IdParamsSchema.parse(request.params);
+      const existing = profiles().get(id);
+      authorize(request, existing.teamId, 'settings.update');
+      const init = profiles().initDirectory(id);
+      const meta = await snapshotCurrentAntigravityAccount(init.profileDir);
+      clearProfileUsageCache();
+      return reply.send({ ok: true, ...meta });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post('/api/account-profiles/:id/antigravity/activate', async (request, reply) => {
+    try {
+      const { id } = IdParamsSchema.parse(request.params);
+      const existing = profiles().get(id);
+      authorize(request, existing.teamId, 'settings.update');
+      const init = profiles().initDirectory(id);
+      const meta = await activateAntigravityAccount(init.profileDir);
+      clearProfileUsageCache();
+      return reply.send({ ok: true, ...meta });
     } catch (error) {
       return sendError(reply, error);
     }

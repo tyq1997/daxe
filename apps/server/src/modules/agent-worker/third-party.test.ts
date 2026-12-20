@@ -50,7 +50,6 @@ test('TAN-11067：第三方 Worker 创建→运行→停止→撤销，受限 cw
       LOG_LEVEL: 'silent',
       ELECTRON_RUN_AS_NODE: '1',
       DAEX_DB_PATH: path,
-      DAEX_HONCHO_BASE_URL: 'http://127.0.0.1:1',
     },
   });
   t.after(async () => {
@@ -109,7 +108,7 @@ test('TAN-11067：第三方 Worker 创建→运行→停止→撤销，受限 cw
       deviceToken: device.token,
       accountRef,
       allowedDirs: ['/work/c12'],
-      capabilities: ['mcp', 'dispatcher', 'honcho'],
+      capabilities: ['mcp', 'dispatcher', 'memory'],
       platformId: 'workbuddy',
       version: 'fake-worker-1',
     },
@@ -164,7 +163,7 @@ test('TAN-11067：第三方 Worker 创建→运行→停止→撤销，受限 cw
   const bystanderReg = await post('/api/agent-worker/register', {
     deviceId: bystanderDevice.id, deviceToken: bystanderDevice.token,
     accountRef: placeholder('acct-bystander'), allowedDirs: ['/work/c12'],
-    capabilities: ['mcp', 'dispatcher', 'honcho'], platformId: 'workbuddy', version: 'fake-worker-1',
+    capabilities: ['mcp', 'dispatcher', 'memory'], platformId: 'workbuddy', version: 'fake-worker-1',
   }, bystanderHeaders);
   assert.equal(bystanderReg.statusCode, 201, bystanderReg.body);
   handle.sqlite.prepare(

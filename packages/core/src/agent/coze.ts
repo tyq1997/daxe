@@ -135,8 +135,8 @@ export const COZE_UNSUPPORTED: readonly string[] = [
 export interface CozeEnableOptions {
   /** 通过 Worker MCP / HTTP 让扣子调用 daxe 工具（claim/report/memory）。 */
   mcp: boolean;
-  /** 同一团队 Honcho 记忆读写（走 daxe MCP 工具）。 */
-  honcho: boolean;
+  /** 同一团队 共享记忆读写（走 daxe MCP 工具）。 */
+  memory: boolean;
   /** 作为调度 Agent 接收周期同步派单。 */
   scheduler: boolean;
 }
@@ -157,7 +157,7 @@ export const COZE_ADAPTER_CONFIG_DEFAULTS: CozeAdapterConfig = {
   mode: 'async',
   pollIntervalMs: 1_000,
   userId: 'daxe',
-  enable: { mcp: true, honcho: true, scheduler: false },
+  enable: { mcp: true, memory: true, scheduler: false },
 };
 
 export const COZE_POLL_INTERVAL_MIN = 500;
@@ -246,7 +246,7 @@ export function parseCozeAdapterConfig(raw: unknown): CozeConfigParseResult {
   const enableInput = asRecord(input['enable']);
   const enable: CozeEnableOptions = {
     mcp: asBoolean(enableInput['mcp'], COZE_ADAPTER_CONFIG_DEFAULTS.enable.mcp),
-    honcho: asBoolean(enableInput['honcho'], COZE_ADAPTER_CONFIG_DEFAULTS.enable.honcho),
+    memory: asBoolean(enableInput['memory'], COZE_ADAPTER_CONFIG_DEFAULTS.enable.memory),
     scheduler: asBoolean(enableInput['scheduler'], COZE_ADAPTER_CONFIG_DEFAULTS.enable.scheduler),
   };
 
@@ -265,7 +265,7 @@ export function parseCozeAdapterConfig(raw: unknown): CozeConfigParseResult {
 
 /** 是否声明了需要团队绑定的能力。 */
 export function cozeNeedsTeam(enable: CozeEnableOptions): boolean {
-  return enable.mcp || enable.honcho || enable.scheduler;
+  return enable.mcp || enable.memory || enable.scheduler;
 }
 
 /**

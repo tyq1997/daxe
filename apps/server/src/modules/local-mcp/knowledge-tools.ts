@@ -1,9 +1,9 @@
 /**
- * TAN-11000：官方 MCP 的知识库、Honcho 团队记忆与 Agent 认领工具。
+ * TAN-11000：官方 MCP 的知识库、团队记忆与 Agent 认领工具。
  *
  * 与 /api/agent-worker/mcp 共用同一批业务 service（DispatcherService、
- * HonchoMemory、KbStore），不复制租约、并发与幂等逻辑。团队隔离由凭据
- * 身份 + kb_collection_acl + Honcho workspace 三层保证。
+ * MemoryEngine、KbStore），不复制租约、并发与幂等逻辑。团队隔离由凭据
+ * 身份 + kb_collection_acl + Daxe Memory workspace 三层保证。
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -13,7 +13,7 @@ import { resolveRole } from '../authz/policy.ts';
 import { can } from '../teams/roles.ts';
 import { resolveTeamReference } from '../teams/reference.ts';
 import type { DispatcherService } from '../dispatcher/service.ts';
-import { personalMemoryWorkspace } from '../agent-memory/honcho.ts';
+import { personalMemoryWorkspace } from '../agent-memory/backend.ts';
 import type { MemoryBackend } from '../agent-memory/backend.ts';
 import type { MemoryAccess } from '../agent-memory/connections.ts';
 import { DAXE_MCP_GUIDE } from '../agent-memory/mcp-guide.ts';
@@ -37,7 +37,7 @@ export interface KnowledgeToolDeps {
   commonMemory?: boolean;
   db: () => DbHandle;
   dispatcher: () => DispatcherService;
-  /** 懒加载：app.ts 中 HonchoMemory 在 MCP 路由注册之后才创建。 */
+  /** 懒加载：app.ts 中 MemoryEngine 在 MCP 路由注册之后才创建。 */
   memory: () => MemoryBackend;
   /**
    * TAN-11026：Agent 身份经官方 MCP 访问团队记忆前校验绑定/停用状态，
@@ -248,10 +248,10 @@ export function registerKnowledgeTools(server: McpServer, deps: KnowledgeToolDep
     },
   );
 
-  // ---- Honcho 团队记忆 ----
+  // ---- 团队记忆 ----
   register(
-    'get_honcho_status',
-    '查询当前团队的 Honcho 配置状态；未启用时返回 configured=false，不影响知识库工具',
+    'get_memory_status',
+    '查询当前团队的 Daxe Memory 引擎状态与工作区',
     z.strictObject({ teamId: TeamRef.optional() }),
     (input, handle, identity) => {
       const teamId = requireTeam(handle, identity, input);
@@ -261,7 +261,7 @@ export function registerKnowledgeTools(server: McpServer, deps: KnowledgeToolDep
 
   register(
     'search_team_memory',
-    '搜索团队 Honcho 共享记忆；未启用时给出明确提示',
+    '搜索已授权的团队或项目共享记忆',
     z.strictObject({
       teamId: TeamRef.optional(),
       query: z.string().trim().min(1).max(1000),
@@ -275,8 +275,8 @@ export function registerKnowledgeTools(server: McpServer, deps: KnowledgeToolDep
       if (!deps.memory().status(teamId).configured) {
         throw appError(
           'VALIDATION_ERROR',
-          'Honcho 尚未启用：请配置 DAEX_HONCHO_API_KEY 与 DAEX_HONCHO_BASE_URL；知识库工具可正常使用',
-          { honchoConfigured: false, teamId },
+          '团队记忆暂不可用，请检查团队绑定和记忆授权',
+          { memoryConfigured: false, teamId },
         );
       }
       const scope = resolveLibraryToolScope(handle, teamId, identity.id, input, access?.scope);
@@ -296,8 +296,8 @@ export function registerKnowledgeTools(server: McpServer, deps: KnowledgeToolDep
       if (!deps.memory().status(teamId).configured) {
         throw appError(
           'VALIDATION_ERROR',
-          'Honcho 尚未启用：请配置 DAEX_HONCHO_API_KEY 与 DAEX_HONCHO_BASE_URL；知识库工具可正常使用',
-          { honchoConfigured: false, teamId },
+          '团队记忆暂不可用，请检查团队绑定和记忆授权',
+          { memoryConfigured: false, teamId },
         );
       }
       const author = access?.sourceIdentity ?? (identity.kind === 'agent' ? `agent:${identity.id}` : `user:${identity.id}`);

@@ -16,9 +16,10 @@ export function acpProgressKind(value: unknown): AcpProgressKind | undefined {
   return key.startsWith('tool:') ? 'tool' : 'text';
 }
 
-export function acpActivity(idleMs = TURN_IDLE_MS, now: () => number = Date.now) {
+export function acpActivity(idleMs?: number, now: () => number = Date.now) {
   const seen = new Set<string>();
   let last = now();
+  const bounded = typeof idleMs === 'number' && Number.isFinite(idleMs) && idleMs > 0;
   return {
     observe(value: unknown): AcpProgressKind | undefined {
       const key = acpProgressKey(value);
@@ -28,7 +29,7 @@ export function acpActivity(idleMs = TURN_IDLE_MS, now: () => number = Date.now)
       last = now();
       return key.startsWith('tool:') ? 'tool' : 'text';
     },
-    stale: () => now() - last >= idleMs,
+    stale: () => (bounded ? now() - last >= idleMs : false),
     lastAt: () => last,
   };
 }

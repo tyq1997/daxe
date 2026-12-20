@@ -4,7 +4,7 @@
  * 只呈现真实存在的能力：
  * - 启动参数由 `@daex/core` 的 buildDshRunArgs 生成，与适配器同一份契约；
  * - MCP 是 DSH 原生 dsh-mcp-client 的 cordis patch（不是通用 mcpServers JSON）；
- * - 团队 / Honcho / 调度前置条件来自 agents 表与 Honcho 配置的真实状态；
+ * - 团队 / Daxe Memory / 调度前置条件来自 agents 表与 Daxe Memory 配置的真实状态；
  * - 没有证据的能力一律进 unsupported，不编造。
  */
 import {
@@ -61,7 +61,7 @@ export interface DshAgentProfile {
   mcp: { options: DshMcpOption[]; note: string };
   team: {
     teamId: string | null;
-    honchoConfigured: boolean;
+    memoryConfigured: boolean;
     canBeDispatcher: boolean;
     dispatcherReason: string;
   };
@@ -73,7 +73,7 @@ export interface DshProfileContext {
   agent: AgentView;
   /** 对外可达的 Daxe 根地址（本机回环或远程 HTTPS）。 */
   origin: string;
-  honchoConfigured: boolean;
+  memoryConfigured: boolean;
   workerKeyPresent: boolean;
 }
 
@@ -174,7 +174,7 @@ export function buildDshProfile(context: DshProfileContext): DshAgentProfile {
     },
     team: {
       teamId: agent.teamId,
-      honchoConfigured: context.honchoConfigured,
+      memoryConfigured: context.memoryConfigured,
       canBeDispatcher,
       dispatcherReason,
     },

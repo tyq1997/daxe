@@ -10,7 +10,7 @@ type Target = Pick<AgentView, 'id' | 'version' | 'enabled' | 'scope' | 'deviceId
   & { platformId?: string | null };
 type Catalog = { version: number; at: number; models: string[]; defaultModel?: string };
 
-/** 只读探测与状态快照分开，避免每次 SSE 广播都拉起 CLI 或访问 Honcho。 */
+/** 只读探测与状态快照分开，避免每次 SSE 广播都拉起 CLI 或访问 Daxe Memory。 */
 export class AgentCapabilityChecks {
   private readonly execution: PatrolExecution;
   private readonly catalogs = new Map<string, Catalog>();

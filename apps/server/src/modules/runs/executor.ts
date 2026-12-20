@@ -389,7 +389,7 @@ export function createAgentExecutor(
 
     const env = parseJson<Record<string, string>>(row.env, {});
     for (const name of Object.keys({ ...process.env, ...env })) {
-      if (/^(DAEX_HONCHO_|DAEX_AUTH_SECRET|AUTH_TOKEN$)/i.test(name)) env[name] = '';
+      if (/^(DAEX_MEMORY_|DAEX_EMBEDDING_|DAEX_.*_API_KEY$|DAEX_AUTH_SECRET|AUTH_TOKEN$)/i.test(name)) env[name] = '';
     }
     // TAN-11214：仅当本次 Run 显式选中 AccountProfile 时注入隔离环境；Profile 变量覆盖注册表 env。
     const selectedProfile = resolveRunProfile(

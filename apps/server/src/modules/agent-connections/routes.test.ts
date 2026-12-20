@@ -88,7 +88,7 @@ function fixture(t: TestContext): {
       .prepare(
         `INSERT INTO agent_connections
            (id, agent_id, platform_id, device_id, account_ref, session_key, state, probe_status,
-            model_state, mcp_state, honcho_state, created_at, updated_at, version)
+            model_state, mcp_state, memory_state, created_at, updated_at, version)
          VALUES (?, ?, 'codex', ?, ?, ?, ?, 'unverified', 'unverified', 'unverified', 'unverified', ?, ?, 1)`,
       )
       .run(id, agentId, deviceId, accountRef, `session-${id}`, state, now, now);

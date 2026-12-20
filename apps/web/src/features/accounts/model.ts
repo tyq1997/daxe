@@ -29,7 +29,7 @@ export const SESSION_SHARE_MODE_LABEL: Record<SessionShareMode, string> = {
 };
 
 export const ACCOUNT_STATE_LABEL: Record<AccountProfileState, string> = {
-  healthy: '健康',
+  healthy: '已登录',
   cooling: '冷却中',
   circuit_open: '已熔断',
 };
@@ -428,9 +428,9 @@ export function loginGuide(profile: Pick<AccountProfile, 'profileDir' | 'provide
     };
   }
   return {
-    title: '原生 CLI 登录',
-    command: `cd ${profile.profileDir} && codex login`,
-    hint: '请在本机终端切换到该 Profile 目录，使用原生 CLI 完成登录。',
+    title: '原生 CLI 网页登录',
+    command: null,
+    hint: '请直接点击「打开网页登录」，由本机 Daxe 自动初始化隔离目录并弹出浏览器完成 OAuth 登录。',
   };
 }
 

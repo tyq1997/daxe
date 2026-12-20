@@ -49,6 +49,8 @@ export interface DshOptions {
   env?: NodeJS.ProcessEnv;
   /** 单轮超时；缺省 10 分钟。 */
   timeoutMs?: number;
+  /** 可选：收到原生 thinking 块时的实时回调（不影响 RunEvent 协议与事项评论）。 */
+  onThinking?: (text: string) => void;
   /** 测试注入：替换 child_process.spawn（受限沙箱无法创建管道时用假进程）。 */
   spawnImpl?: typeof spawn;
 }
@@ -581,6 +583,16 @@ export class DshAdapter implements AgentAdapter {
     }
     if (typeof raw['sessionId'] === 'string' && raw['sessionId']) {
       this.sessions.set(input.runId, raw['sessionId']);
+    }
+    if (raw['type'] === 'thinking' && this.options.onThinking) {
+      const thinkingText = typeof raw['text'] === 'string'
+        ? raw['text']
+        : typeof raw['thinking'] === 'string'
+          ? raw['thinking']
+          : typeof raw['delta'] === 'string'
+            ? raw['delta']
+            : '';
+      if (thinkingText) this.options.onThinking(thinkingText);
     }
     const event = parseDshEvent(trimmed);
     if (event) {

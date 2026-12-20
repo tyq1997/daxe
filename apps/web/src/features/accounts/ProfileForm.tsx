@@ -240,10 +240,6 @@ export function ProfileForm({
               重新生成建议
             </button>
           </span>
-          <small>
-            {profileDir.trim().startsWith('accounts/') ? '相对账号目录根；' : ''}
-            每个 Profile 独立目录，互不重叠；登录态只留在该目录内。
-          </small>
         </label>
         {billingType === 'api_key' && (
           <label className="acct-field acct-field--wide" htmlFor={`${baseId}-apikey`}>
@@ -272,9 +268,6 @@ export function ProfileForm({
           {shownError}
         </p>
       )}
-      <p className="acct-form__hint">
-        采用原生 CLI + Profile 目录隔离，不反代 OAuth；消费级订阅同机自动串行执行。
-      </p>
       <div className="acct-form__actions">
         <button type="button" className="lw-secondary" disabled={busy} onClick={onCancel}>
           取消

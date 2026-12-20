@@ -229,6 +229,7 @@ test('空库迁移成功、重复执行幂等、WAL 与全部表存在', (t) => 
       '0099_memory_vector_deriver.sql',
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
+      '0102_builtin_memory.sql',
     ]);
 
     const second = migrateDatabase(handle);
@@ -284,7 +285,7 @@ test('空库迁移成功、重复执行幂等、WAL 与全部表存在', (t) => 
     ).map((column) => column.name);
     for (const column of [
       'agent_id', 'platform_id', 'device_id', 'account_ref', 'cwd', 'session_key',
-      'upstream_session_id', 'last_run_id', 'last_job_id', 'model_state', 'mcp_state', 'honcho_state',
+      'upstream_session_id', 'last_run_id', 'last_job_id', 'model_state', 'mcp_state', 'memory_state',
     ]) {
       assert.ok(connectionColumns.includes(column), `agent_connections.${column} 未迁移`);
     }
@@ -502,6 +503,7 @@ test('0032 放开状态 CHECK：旧库升级保留事项/关联/FTS，且可写�
       '0099_memory_vector_deriver.sql',
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
+      '0102_builtin_memory.sql',
     ]);
     assert.deepEqual(migrateDatabase(handle, fullDir), []);
     const platformColumns = (handle.sqlite.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>)
@@ -655,6 +657,7 @@ test('0038/0039 旧库升级：桥接凭据到期格式归一，到期前/到期
       '0099_memory_vector_deriver.sql',
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
+      '0102_builtin_memory.sql',
     ]);
     const row = handle.sqlite.prepare(
       'SELECT expires_at AS expiresAt FROM mcp_worker_credentials WHERE id = ?',
@@ -742,6 +745,40 @@ test('SQLite 初始化性能 PRAGMA：WAL / NORMAL / busy_timeout / MEMORY 临�
     assert.equal(handle.sqlite.pragma('temp_store', { simple: true }), 2, 'temp_store=MEMORY');
     assert.equal(handle.sqlite.pragma('cache_size', { simple: true }), -16000, 'cache_size=16MB');
     assert.equal(handle.sqlite.pragma('foreign_keys', { simple: true }), 1, '外键约束保持开启');
+  } finally {
+    closeDatabase(handle);
+  }
+});
+
+test('0102 保留 SQLite 记忆、模型设置与关闭的记忆授权，移除废弃配置', t => {
+  const path = tempDb(t);
+  const old = path + '-schema';
+  mkdirSync(old);
+  const dir = resolve(import.meta.dirname, '../../drizzle');
+  for (const file of readdirSync(dir)) {
+    if (file.endsWith('.sql') && file < '0102') copyFileSync(join(dir, file), join(old, file));
+  }
+  const handle = openDatabase(path);
+  try {
+    migrateDatabase(handle, old);
+    const db = handle.sqlite;
+    db.exec(`
+      INSERT INTO memory_engine_config (id, backend, embedding_model, deriver_enabled, updated_at)
+        VALUES (1, 'builtin', 'existing', 0, datetime('now'));
+      INSERT INTO agents (id, name, adapter_type, adapter_config)
+        VALUES ('memory-test', 'test', 'coze', '{"enable":{"honcho":false,"mcp":true}}');
+      INSERT INTO memory_entries (id, team_id, scope_type, scope_id, session_key, author, content, created_at, updated_at)
+        VALUES ('old', 'team', 'team', 't', 'k', 'a', 'preserved', datetime('now'), datetime('now'));
+      INSERT INTO keys (id, provider, label, ciphertext, iv, tag, masked, last4)
+        VALUES ('retired', 'memory-engine', 'honcho', 'test', 'test', 'test', 'test', 'test');
+    `);
+    migrateDatabase(handle);
+    assert.deepEqual(db.prepare('SELECT * FROM memory_entries').pluck().all(), ['old']);
+    assert.deepEqual(db.prepare('SELECT backend, embedding_model, deriver_enabled FROM memory_engine_config').get(),
+      { backend: 'builtin', embedding_model: 'existing', deriver_enabled: 0 });
+    assert.equal(db.prepare("SELECT id FROM keys WHERE id='retired'").get(), undefined);
+    const config = db.prepare("SELECT adapter_config FROM agents WHERE id='memory-test'").pluck().get() as string;
+    assert.deepEqual(JSON.parse(config).enable, { mcp: true, memory: false });
   } finally {
     closeDatabase(handle);
   }

@@ -186,13 +186,16 @@ export class CodexAppServerChannel {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId++;
     return new Promise<CodexAppServerMessage>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`app-server 请求超时：${method}`));
-      }, timeoutMs);
-      timer.unref?.();
+      const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+      const timer = hasTimeout
+        ? setTimeout(() => {
+            this.pending.delete(id);
+            reject(new Error(`app-server 请求超时：${method}`));
+          }, timeoutMs)
+        : undefined;
+      timer?.unref?.();
       const pending: PendingRequest = { resolve, reject, timer };
-      if (method === 'session/prompt' && typeof params['sessionId'] === 'string') {
+      if (timer && method === 'session/prompt' && typeof params['sessionId'] === 'string') {
         const fresh = turnProgress();
         pending.progress = message => {
           if (message.params?.['sessionId'] === params['sessionId'] &&

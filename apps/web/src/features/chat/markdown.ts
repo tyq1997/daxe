@@ -291,9 +291,11 @@ function safeHref(raw: string): string | null {
 }
 
 /** 行内：`code`、[label](url)、裸 URL、**bold**、~~del~~、*italic*；其余按纯文本返回。 */
-export function renderInline(text: string): ReactNode[] {
+export function renderInline(text: string, depth = 0): ReactNode[] {
+  if (!text || depth > 4) return text ? [text] : [];
   const nodes: ReactNode[] = [];
-  const pattern = /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]+|\([^()\s]*\))+\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
+  // 使用线性无回溯的括号匹配，避免未闭合的 [text](... 触发指数级 ReDoS 卡死渲染进程。
+  const pattern = /(`[^`]+`|\[[^\]\n]+\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
   let lastIndex = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -309,16 +311,21 @@ export function renderInline(text: string): ReactNode[] {
       const href = m?.[2] ? safeHref(m[2]) : null;
       if (href) {
         const isHash = href.startsWith('#/');
+        const isFile = /^file:/i.test(href);
         nodes.push(
           createElement(
             'a',
             {
               key: `a-${key++}`,
-              className: 'md-link',
+              className: isFile ? 'md-link md-file-link' : 'md-link',
               href,
-              ...(isHash ? {} : { target: '_blank', rel: 'noopener noreferrer' }),
+              ...(isFile
+                ? { 'data-file-href': href, title: '点击预览或打开文件' }
+                : isHash
+                  ? {}
+                  : { target: '_blank', rel: 'noopener noreferrer' }),
             },
-            label,
+            isFile ? `📄 ${label}` : label,
           ),
         );
       } else {
@@ -347,11 +354,11 @@ export function renderInline(text: string): ReactNode[] {
         nodes.push(token);
       }
     } else if (token.startsWith('**')) {
-      nodes.push(createElement('strong', { key: `b-${key++}` }, ...renderInline(token.slice(2, -2))));
+      nodes.push(createElement('strong', { key: `b-${key++}` }, ...renderInline(token.slice(2, -2), depth + 1)));
     } else if (token.startsWith('~~')) {
-      nodes.push(createElement('del', { key: `d-${key++}` }, ...renderInline(token.slice(2, -2))));
+      nodes.push(createElement('del', { key: `d-${key++}` }, ...renderInline(token.slice(2, -2), depth + 1)));
     } else {
-      nodes.push(createElement('em', { key: `i-${key++}` }, ...renderInline(token.slice(1, -1))));
+      nodes.push(createElement('em', { key: `i-${key++}` }, ...renderInline(token.slice(1, -1), depth + 1)));
     }
     lastIndex = match.index + token.length;
   }

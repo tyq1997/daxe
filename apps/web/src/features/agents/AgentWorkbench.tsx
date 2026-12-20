@@ -4,9 +4,11 @@ import { TeamAccessPrompt, classifyWorkflowAccess } from '../../components/TeamA
 import { agentTeamHeaders } from './team-auth.ts';
 import { AgentList } from './AgentList.tsx';
 import { ConnectionWizard } from './ConnectionWizard.tsx';
+import { ConnectPromptModal } from './ConnectPromptModal.tsx';
 import { watchAgentRegistry } from '../../lib/agent-registry-events.ts';
 import { readCurrentTeam } from '../teams/team-context.ts';
 import { codexDisplayAgents } from './logic.ts';
+import { formatModelLabel } from './model-display.ts';
 import { RunSessionSidebar } from './RunSessionSidebar.tsx';
 import { AgentHealthMatrix, type AgentHealthDimensionData, type AgentHealthMatrixData } from './AgentHealthMatrix.tsx';
 import { useAgentStatus } from '../../hooks/use-agent-status.ts';
@@ -79,7 +81,7 @@ interface AgentConnectionView {
   probeStatus: string;
   probeDetail: string | null;
   probedAt: string | null;
-  capabilities: { model: string; mcp: string; honcho: string };
+  capabilities: { model: string; mcp: string; memory: string };
   agentName: string;
   teamId: string | null;
   authorization: { accountRef: string; configured: boolean };
@@ -157,7 +159,10 @@ function mapAgents(
     else if (inferred) status = inferred;
     else if (connection?.probeStatus === 'unverified') status = 'unverified';
     else if (connection?.probeStatus === 'ready') status = 'ready';
-    const models = (agent.models?.length ? agent.models : live?.models)?.join('、') || agent.modelRef || live?.defaultModel;
+    const rawModels = agent.models?.length ? agent.models : live?.models;
+    const models = rawModels?.length
+      ? [...new Set(rawModels.map((id) => formatModelLabel(id, undefined, true)))].join('、')
+      : formatModelLabel(agent.modelRef || live?.defaultModel, undefined, true);
     const mcp = mcpViews.get(agent.id) ?? buildMcpView(agent, live, undefined);
     return {
       id: agent.id,
@@ -230,6 +235,7 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [sessionRailOpen, setSessionRailOpen] = useState(false);
   const [healthBusy, setHealthBusy] = useState(false);
+  const [connectPromptOpen, setConnectPromptOpen] = useState(false);
   const [healthOverrides, setHealthOverrides] = useState<Record<string, AgentHealthMatrixData>>({});
   const { items: agentStatuses } = useAgentStatus();
   const [mcpEntries, setMcpEntries] = useState<Record<string, McpApiAgent>>({});
@@ -492,6 +498,14 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
           <p className="muted">管理可执行任务的智能体，以及它们的会话和共享记忆。</p>
         </div>
         <div className="d03-head-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            type="button"
+            className="wb-btn wb-btn-sm"
+            data-testid="open-connect-prompt-btn"
+            onClick={() => setConnectPromptOpen(true)}
+          >
+            提示词一键连接
+          </button>
           <a className="wb-btn wb-btn-sm" href="#/agents?add=1">
             + 添加智能体
           </a>
@@ -744,6 +758,15 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
         </div>
       )}
 
+      <ConnectPromptModal
+        open={connectPromptOpen}
+        onClose={() => setConnectPromptOpen(false)}
+        existingAgents={items.map((item) => ({
+          name: item.name,
+          platform: item.platform,
+          status: item.status,
+        }))}
+      />
     </div>
   );
 }

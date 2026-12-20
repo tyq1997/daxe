@@ -17,7 +17,6 @@
     "db:seed": "node src/scripts/seed.ts",
     "db:backup": "node src/scripts/backup.ts",
     "db:f02": "node src/scripts/f02-migration.ts",
-    "memory:migrate": "node --import tsx src/scripts/migrate-honcho-to-sqlite.ts",
     "db:migrate:pg": "node src/db/pg/migrate.ts",
     "db:check:pg": "node src/db/pg/tenant-check.ts"
   },
@@ -27,7 +26,6 @@
     "@daex/device-agent": "workspace:*",
     "@daex/protocol": "workspace:*",
     "@fastify/websocket": "^11.3.7",
-    "@honcho-ai/sdk": "2.9.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@node-rs/argon2": "^2.2.2",
     "better-sqlite3": "^13.2.0",
