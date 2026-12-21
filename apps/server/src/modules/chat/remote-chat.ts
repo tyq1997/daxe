@@ -1660,20 +1660,32 @@ export class RemoteWorkerChat {
     }));
   }
 
-  async read(id: string): Promise<NativeChatSnapshot> {
+  async read(id: string, cursor?: string): Promise<NativeChatSnapshot> {
     const row = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt
        FROM remote_chat_sessions
        WHERE agent_id = ? AND session_id = ?`,
     ).get(this.agent.id, id) as { id: string; title: string; cwd: string; updatedAt: string } | undefined;
     const now = new Date().toISOString();
+    // Resolve the anchor in this agent/session only. Equal timestamps are common
+    // when a bridge delivers a batch, so created_at alone cannot be a cursor.
+    const anchor = cursor?.startsWith('r:') ? this.db.sqlite.prepare(
+      'SELECT created_at AS at, rowid AS seq FROM remote_chat_messages WHERE agent_id=? AND session_id=? AND id=?',
+    ).get(this.agent.id, id, cursor.slice(2)) as { at: string; seq: number } | undefined : undefined;
+    if (cursor && !anchor) throw new Error('无效的远程会话历史游标，请刷新后重试');
     const msgs = this.db.sqlite.prepare(
       `SELECT id, role, content, created_at AS createdAt
        FROM remote_chat_messages
        WHERE agent_id = ? AND session_id = ?
+       ${anchor ? 'AND (created_at, rowid) < (?, ?)' : ''}
        ORDER BY created_at DESC, rowid DESC
-       LIMIT 200`,
-    ).all(this.agent.id, id) as Array<{ id: string; role: string; content: string; createdAt: string }>;
+       LIMIT 201`,
+    ).all(this.agent.id, id, ...(anchor ? [anchor.at, anchor.seq] : [])) as Array<{
+      id: string; role: string; content: string; createdAt: string;
+    }>;
+    const hasOlder = msgs.length > 200;
+    if (hasOlder) msgs.pop();
+    const historyCursor = hasOlder ? 'r:' + msgs.at(-1)!.id : undefined;
     const pending = this.db.sqlite.prepare(
       `SELECT COUNT(*) AS n, SUM(status='pending') AS queued FROM remote_chat_outbox
        WHERE agent_id = ? AND session_id = ? AND status IN ('pending', 'running')`,
@@ -1691,7 +1703,7 @@ export class RemoteWorkerChat {
       createdAt: m.createdAt,
     }));
     const liveProgress = parseRemoteOutboxProgress(activeStream?.progressJson);
-    if (activeStream && liveProgress) {
+    if (!cursor && activeStream && liveProgress) {
       const liveContent = formatRemoteStreamContent(liveProgress);
       if (liveContent) {
         messages.push({
@@ -1711,6 +1723,7 @@ export class RemoteWorkerChat {
         updatedAt: row?.updatedAt || now,
       },
       messages,
+      ...(historyCursor ? { historyCursor } : {}),
       busy: pending.n > 0,
       hasQueuedMessages: pending.queued > 0,
     };

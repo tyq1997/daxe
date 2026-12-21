@@ -83,7 +83,7 @@ export function fileSignature(file: { mtimeMs: number; size: number }): string {
  */
 export async function* iterateJsonlBackwards(
   path: string,
-  options: { endOffset?: number; chunkBytes?: number } = {},
+  options: { startOffset?: number; endOffset?: number; chunkBytes?: number } = {},
 ): AsyncGenerator<JsonlLine> {
   const chunkBytes = Math.max(1024, Math.floor(options.chunkBytes ?? JSONL_TAIL_CHUNK_BYTES));
   const handle = await open(path, 'r');
@@ -93,8 +93,10 @@ export async function* iterateJsonlBackwards(
     if (!stat.isFile()) return;
     let readEnd = Math.min(Math.max(0, Math.floor(options.endOffset ?? stat.size)), stat.size);
     let leftover: Buffer = Buffer.alloc(0);
-    while (readEnd > 0) {
-      const start = Math.max(0, readEnd - chunkBytes);
+    // Discard the partial first line when the byte budget ends inside a record.
+    const floor = Math.max(0, Math.floor(options.startOffset ?? 0));
+    while (readEnd > floor) {
+      const start = Math.max(floor, readEnd - chunkBytes);
       const length = readEnd - start;
       const buffer = Buffer.alloc(length);
       const { bytesRead } = await handle.read(buffer, 0, length, start);

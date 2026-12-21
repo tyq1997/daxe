@@ -1,4 +1,5 @@
-import type { RemoteBridgePlatform, RemoteWorkBuddyCommands } from './remote-bridge-prompts.ts';
+import type { RemoteBridgePlatform } from './remote-platforms.ts';
+import type { RemoteWorkBuddyCommands } from './remote-bootstrap.ts';
 
 export interface PendingRemoteSetup {
   agentId: string;

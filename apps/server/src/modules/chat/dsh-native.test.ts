@@ -333,7 +333,7 @@ test('原生聊天保留历史，DSH 启动验证失败时关闭创建、设置�
 
 test('DSH 保留占用原因，并在写入权释放后续接同一会话', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'daex-dsh-writer-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
   const id = sessionId(1);
   await session(root, root, 1, 4, started, 'fixture');
   const script = join(root, 'acp.cjs');
@@ -380,9 +380,10 @@ test('DSH 保留占用原因，并在写入权释放后续接同一会话', asyn
   const db = openDatabase(dbPath);
   const auth = 'dsh-writer-test-token';
   const headers = { 'x-daex-token': auth };
-  const app = buildApp({ env: { DAEX_DB_PATH: dbPath, ELECTRON_RUN_AS_NODE: '1', AUTH_TOKEN: auth, LOG_LEVEL: 'silent' } });
+  migrateDatabase(db);
+  const app = buildApp({ dbHandle: db, env: { NODE_ENV: 'test', DAEX_DB_PATH: dbPath,
+    ELECTRON_RUN_AS_NODE: '1', AUTH_TOKEN: auth, LOG_LEVEL: 'silent' } });
   try {
-    migrateDatabase(db);
     db.db.insert(agents).values({ id: 'writer', name: 'DSH', adapterType: 'dsh', scope: 'local',
       command: launcher, cwd: root, health: 'connected', enabled: true, env: JSON.stringify({ DSH_HOME: root }) }).run();
     const base = '/api/chat/native/writer';

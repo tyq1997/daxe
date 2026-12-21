@@ -153,6 +153,44 @@ test('外部客户端追加消息时，即使列表更新时间没有变化，�
   }
 });
 
+test('会话同步先核对短暂回退和空结果，二次确认后允许真实撤回', async () => {
+  const session = { id: 'tail', title: '外部会话', cwd: '/', updatedAt: '2026-01-01' };
+  const messages = ['早先答复', '本轮请求', '新一轮答复'].map((content, i) => ({
+    id: 'm' + i, role: i === 1 ? 'user' : 'assistant', content, status: 'done', createdAt: session.updatedAt,
+  }));
+  let length = 3;
+  let reads = 0;
+  const { window, root, container, outDir } = await renderPage('#/chat?agent=agent-2&session=tail', [], true, undefined,
+    (_, url) => Response.json({ items: url.includes('/agent-2/') ? [session] : [], mode: 'native', canSend: true }),
+    url => {
+      if (!url.includes('/sessions/tail')) return;
+      reads++;
+      return Response.json({ session, busy: false, messages: messages.slice(0, length) });
+    });
+  try {
+    const refresh = async (count: number) => {
+      length = count;
+      const before = reads;
+      window.dispatchEvent(new window.Event('focus'));
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.ok(reads > before);
+    };
+    const visible = () => container.textContent?.includes('新一轮答复');
+    assert.ok(visible());
+    await refresh(1);
+    assert.ok(visible());
+    await refresh(3);
+    await refresh(0);
+    assert.ok(visible());
+    await refresh(0);
+    assert.equal(visible(), false);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('回到会话页恢复智能体和会话，支持粘贴图片和拖入文档', async () => {
   const session = { id: 'thread-b', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
   const list = (_query: URLSearchParams, url: string) => Response.json({

@@ -55,6 +55,22 @@ export interface NativeCachedHistory {
   stale: boolean;
 }
 
+// A provider may be rewriting its transcript or still persisting the last
+// reply. Confirm a backwards move once, without pinning deleted history forever.
+export function historyNeedsConfirmation(
+  current: NativeCachedHistory | undefined,
+  incoming: readonly Pick<ChatMessage, 'id' | 'content' | 'status'>[],
+): boolean {
+  if (!current || current.stale) return false;
+  const previous = current.messages;
+  const last = previous.at(-1);
+  if (!last || last.status !== 'done') return false;
+  const next = incoming.at(-1);
+  if (!next) return true;
+  if (last.id === next.id) return next.status === 'streaming' && last.content.length > next.content.length;
+  return !incoming.some(row => row.id === last.id) && previous.some(row => row.id === next.id);
+}
+
 export interface NativeActiveTurnRecord {
   controller: AbortController;
   user: ChatMessage;

@@ -331,23 +331,25 @@ async function ensureBrainTail(
 
 const BRAIN_ACTIVE_WINDOW_MS = 3 * 60_000;
 
-async function isBrainTranscriptActivelyRunning(file: string, mtimeIso: string): Promise<boolean> {
+const brainActivityCache = new BoundedLru<string, { signature: string; running: boolean }>(BRAIN_CACHE_MAX);
+
+async function isBrainTranscriptActivelyRunning({ path: file, signature, mtimeIso }: BrainFile): Promise<boolean> {
   const mtimeMs = Date.parse(mtimeIso);
   if (!Number.isFinite(mtimeMs) || Date.now() - mtimeMs > BRAIN_ACTIVE_WINDOW_MS) return false;
+  const cached = brainActivityCache.get(file);
+  if (cached?.signature === signature) return cached.running;
   try {
     for await (const line of iterateJsonlBackwards(file, { chunkBytes: 16 * 1024 })) {
       if (!line.text.trim()) continue;
       let row: Record<string, unknown>;
       try { row = JSON.parse(line.text) as Record<string, unknown>; } catch { return false; }
       const type = row['type'];
-      if (type === 'PLANNER_RESPONSE') {
-        const hasToolCalls = Array.isArray(row['tool_calls']) && row['tool_calls'].length > 0;
-        return row['status'] !== 'DONE' || hasToolCalls;
-      }
-      // Any non-PLANNER_RESPONSE trailing step (USER_INPUT, tool execution, checkpoint, etc.)
-      // means the model has not produced its final reply yet — even if that tool step is DONE.
-      // Returning false on a DONE tool step caused busy & live trace to flicker off between steps.
-      return true;
+      // A completed tool step can still be followed by more work. Only the final
+      // planner reply closes this turn. The time window above still expires on cache hits.
+      const hasToolCalls = Array.isArray(row['tool_calls']) && row['tool_calls'].length > 0;
+      const running = type !== 'PLANNER_RESPONSE' || row['status'] !== 'DONE' || hasToolCalls;
+      brainActivityCache.set(file, { signature, running });
+      return running;
     }
   } catch {
     return false;
@@ -457,7 +459,7 @@ export class AntigravityChat {
         throw appError('NOT_FOUND', '该 Antigravity 会话不在此智能体的授权范围内');
       }
       if (!busy && nativeChat.file.folder === 'antigravity') {
-        busy = await isBrainTranscriptActivelyRunning(nativeChat.file.path, nativeChat.file.mtimeIso);
+        busy = await isBrainTranscriptActivelyRunning(nativeChat.file);
       }
       return { session: nativeChat.summary, messages: nativeChat.messages, busy };
     }
@@ -481,7 +483,7 @@ export class AntigravityChat {
       };
     }
     if (!busy && resolved.file.folder === 'antigravity') {
-      busy = await isBrainTranscriptActivelyRunning(resolved.file.path, resolved.file.mtimeIso);
+      busy = await isBrainTranscriptActivelyRunning(resolved.file);
     }
     let entry = brainRecentCache.get(resolved.file.path);
     const cacheSig = `${resolved.file.signature}:${busy ? '1' : '0'}`;

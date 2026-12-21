@@ -33,6 +33,7 @@ import {
 import {
   defaultNativeRegistry,
   formatSessionAge,
+  historyNeedsConfirmation,
   nativeTurnSlot,
   readChatDraft,
   writeChatDraft,
@@ -647,7 +648,7 @@ function NativeWorkspace({
     void api
       .get<{ items: MyDeviceView[] }>('/api/agents/my-devices', { retries: 0 })
       .then((res) => {
-        if (activeFlag) setMyDevices(res.items ?? []);
+        if (activeFlag) setMyDevices(Array.isArray(res?.items) ? res.items.filter(item => Array.isArray(item?.agents)) : []);
       })
       .catch(() => {
         // Non-blocking fallback when server is upgrading.
@@ -967,6 +968,7 @@ function NativeWorkspace({
         if (controller.signal.aborted || !alive.current) return;
         const bucket = defaultNativeRegistry.bucket(JSON.stringify([scope, teamId, item.agent.id]));
         if (bucket.runningTurns.has(item.session.id)) continue;
+        const before = bucket.histories.get(item.session.id);
         try {
           const result = await api.get<{
             session: NativeSession;
@@ -992,6 +994,9 @@ function NativeWorkspace({
               : row,
           );
           const paged = bucket.histories.get(item.session.id);
+          // Background prefetch must not overwrite a newer foreground read or send.
+          if (paged !== before || paged?.olderMessages.length || bucket.runningTurns.has(item.session.id) ||
+              accessDeniedRef.current.has(item.agent.id) || historyNeedsConfirmation(paged, saved)) continue;
           bucket.histories.set(item.session.id, {
             messages: saved,
             olderMessages: paged?.olderMessages ?? [],

@@ -9,7 +9,7 @@ import {
   codexAppServerTurnStartParams, type CodexApproval, type CodexSandbox,
 } from '@daex/core/codex-cli';
 import { CodexAppServerChannel, type CodexAppServerMessage } from './codex-app-server.ts';
-import { hasActiveCodexTurn } from './codex-chat-activity.ts';
+import { hasActiveCodexTurn, latestCodexTurn, type CodexTailTurn } from './codex-chat-activity.ts';
 import { resolveExecutable } from './detect.ts';
 import { buildSpawnSpec } from './gemini.ts';
 import { killProcessTree } from './supervisor.ts';
@@ -326,6 +326,27 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
   };
 }
 
+// Preserve the server's item IDs, attachments and trace. Only fill a verified
+// missing suffix. The next complete API page replaces these provisional items.
+function supplementTurn(current: NativeChatSnapshot, turns: Record<string, unknown>[], tail: CodexTailTurn) {
+  const last = turns.at(-1);
+  const same = last?.['id'] === tail.id;
+  if (!same && last && (turns.some(turn => turn['id'] === tail.id) ||
+      typeof last['startedAt'] !== 'number' || tail.startedAt <= last['startedAt'] * 1000)) return;
+  const visible = tail.messages.map(({ role, text }) =>
+    role === 'user' ? { role, ...readCodexUserMessage([{ text }]) } : { role, content: text });
+  const known = same ? snapshot({}, [last!]).messages.filter(item => item.content || item.imagePaths?.length) : [];
+  if (known.some((item, i) => item.role !== visible[i]?.role || item.content.trim() !== visible[i]?.content.trim())) return;
+  for (let i = known.length; i < visible.length; i++) {
+    current.messages.push({ ...visible[i]!, id: 'rollout-' + tail.id + '-' + i,
+      status: 'done', createdAt: new Date(tail.startedAt).toISOString() });
+  }
+  if (tail.active) current.busy = true;
+  if (tail.modifiedAt > Date.parse(current.session.updatedAt) && tail.modifiedAt <= Date.now()) {
+    current.session.updatedAt = new Date(tail.modifiedAt).toISOString();
+  }
+}
+
 type Reader = {
   ready: Promise<CodexAppServerChannel>;
   users: number;
@@ -602,32 +623,43 @@ export class CodexChat {
     return thread;
   }
 
-  private async readThread(channel: CodexAppServerChannel, threadId: string, cursor?: string, includeLocalActivity = false, limit = 30) {
-    const thread = await this.threadMetadata(channel, threadId);
+  private async readThread(channel: CodexAppServerChannel, threadId: string, cursor?: string, includeLocalActivity = false, limit = 30, checkTail = false) {
+    let thread = await this.threadMetadata(channel, threadId);
+    let turns: Record<string, unknown>[];
+    let nextCursor: string | undefined;
     try {
       const result = record((await channel.request('thread/turns/list', {
         threadId, limit, sortDirection: 'desc', itemsView: 'full',
         ...(cursor ? { cursor } : {}),
       })).result);
       if (!Array.isArray(result['data'])) throw new Error('Codex 没有返回有效的会话记录');
-      const current = snapshot(thread, result['data'].map(record).reverse(), string(result['nextCursor']));
-      if (includeLocalActivity && !current.busy) current.busy = await this.liveActivity(thread);
-      return current;
+      turns = result['data'].map(record).reverse();
+      nextCursor = string(result['nextCursor']);
     } catch (error) {
       if (cursor || !(error instanceof Error) ||
           !/method not found|unknown (?:method|variant)|unsupported method|does not support.*(?:turn|paginat)/i.test(error.message)) {
         throw error;
       }
-      const legacy = await this.threadMetadata(channel, threadId, true);
-      const current = snapshot(legacy, Array.isArray(legacy['turns']) ? legacy['turns'].map(record) : []);
-      if (includeLocalActivity && !current.busy) current.busy = await this.liveActivity(legacy);
-      return current;
+      thread = await this.threadMetadata(channel, threadId, true);
+      turns = Array.isArray(thread['turns']) ? thread['turns'].map(record) : [];
     }
+    const current = snapshot(thread, turns, nextCursor);
+    if (checkTail && !cursor) {
+      const home = this.options.env['CODEX_HOME'] || join(homedir(), '.codex');
+      const last = turns.at(-1);
+      const reply = current.messages.at(-1);
+      const completed = last?.['status'] === 'completed' && reply?.role === 'assistant'
+        ? { id: string(last['id']), answer: reply.content } : undefined;
+      const tail = await latestCodexTurn(string(thread['path']), join(home, 'sessions'), threadId, completed);
+      if (tail) supplementTurn(current, turns, tail);
+    }
+    if (includeLocalActivity && !current.busy) current.busy = await this.liveActivity(thread);
+    return current;
   }
 
   async read(threadId: string, cursor?: string, latestLimit = 30): Promise<NativeChatSnapshot> {
     return this.withReader(async (channel) => {
-      const current = await this.readThread(channel, threadId, cursor, !cursor, cursor ? 30 : latestLimit);
+      const current = await this.readThread(channel, threadId, cursor, !cursor, cursor ? 30 : latestLimit, true);
       if (cursor) return current;
       const queued = await channel.request('thread/queue/list', { threadId, limit: 1 }, 2500)
         .then(({ result }) => record(result)['data'], () => undefined);

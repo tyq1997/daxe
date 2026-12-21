@@ -437,8 +437,9 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
 
   const contentRef = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     restored.current = false;
+    lastTailIdRef.current = '';
     followRef.current = true;
     setFollow(true);
     prependAnchor.current = null;
@@ -479,10 +480,11 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
     }
     if (!restored.current) {
       restored.current = true;
+      lastTailIdRef.current = messages.at(-1)?.id ?? '';
       followRef.current = true;
       setFollow(true);
       element.scrollTop = element.scrollHeight;
-      const raf = requestAnimationFrame(() => {
+      const raf = window.requestAnimationFrame(() => {
         if (followRef.current && scrollRef.current) {
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
@@ -493,7 +495,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
         }
       }, 120);
       return () => {
-        cancelAnimationFrame(raf);
+        window.cancelAnimationFrame(raf);
         clearTimeout(settle);
       };
     }

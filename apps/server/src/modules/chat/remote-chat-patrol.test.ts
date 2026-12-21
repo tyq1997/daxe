@@ -148,3 +148,24 @@ test('远程会话批量同步按小批次提交，并在批次间让出事件�
     .get(agent.id) as { n: number };
   assert.equal(after.n, 120);
 });
+
+test('远端长会话可读超过 200 条，同秒追加、跨会话游标不会漏读或串线', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  const add = db.sqlite.prepare(`INSERT INTO remote_chat_messages (id, agent_id, session_id, role, content, created_at)
+    VALUES (?, ?, ?, 'assistant', ?, '2026-12-20T00:00:00.000Z')`);
+  const insert = (i: number) => add.run('m' + i, agent.id, 's', String(i));
+  db.sqlite.transaction(() => { for (let i = 0; i < 405; i++) insert(i); })();
+  const first = await chat.read('s');
+  assert.equal(first.messages.length, 200);
+  assert.ok(first.historyCursor);
+  insert(405);
+  const second = await chat.read('s', first.historyCursor);
+  assert.ok(second.historyCursor);
+  const third = await chat.read('s', second.historyCursor);
+  assert.equal(third.historyCursor, undefined);
+  assert.deepEqual([...third.messages, ...second.messages, ...first.messages].map(m => m.content),
+    Array.from({ length: 405 }, (_, i) => String(i)));
+  await assert.rejects(chat.read('other', first.historyCursor), /游标/);
+  await assert.rejects(new RemoteWorkerChat(db, { ...agent, id: 'other' }).read('s', first.historyCursor), /游标/);
+});

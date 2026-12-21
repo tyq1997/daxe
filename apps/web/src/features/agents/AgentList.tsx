@@ -554,7 +554,7 @@ export function AgentList({
         onClose={() => setConnectPromptOpen(false)}
         existingAgents={displayAgents.map((agent) => ({
           name: agent.name,
-          platform: agentPlatformLabel(agent),
+          platform: agentPlatformLabel(agent) ?? agent.adapterType,
           status: HEALTH_LABEL[agent.health] ?? agent.health,
         }))}
       />
@@ -619,7 +619,7 @@ export function AgentList({
             agent.scope === 'remote' &&
             Boolean(agent.remotePlatform) &&
             (Boolean(savedPending) ||
-              Boolean(remoteLoginNeeds(agent)) ||
+              Boolean(remoteLoginNeeds(agent, status)) ||
               !(healthOverrides[agent.id] ?? status?.healthMatrix)?.allReady);
           const resumePayload: PendingRemoteSetup | null = isUnfinishedRemote
             ? savedPending ?? {

@@ -131,6 +131,23 @@ function remoteBridgeBootstrap(
 }
 
 /**
+ * 登录型远程桥接共用的后台常驻守护说明：
+ * 明确要求 Windows 通过 wscript.exe + start-bridge.vbs（SW_HIDE）隐式后台启动，
+ * 避免在桌面或任务栏弹出 node.exe / cmd.exe 黑框窗口导致误关。
+ */
+function remoteDaemonInstruction(dirName: string, bridgeFile: string): string {
+  return [
+    '配置完全隐式的后台常驻守护并立即启动（不要在桌面或任务栏弹出任何黑框/node 窗口，避免误关）：',
+    `Windows 请先停止旧的 ${bridgeFile} 桥接进程，在同目录 ~/.daxe/${dirName} 生成无窗口启动脚本 start-bridge.vbs（UTF-16 LE 编码，使用 WScript.Shell.Run 以窗口样式 0 即 SW_HIDE 静默启动 cmd.exe /d /s /c ""node.exe绝对路径" "桥接脚本绝对路径" >> "同目录bridge.log" 2>&1""，不等待返回），`,
+    `再用计划任务（登录时触发，动作执行 wscript.exe，参数 //B //NoLogo "<start-bridge.vbs绝对路径>"，工作目录 ~/.daxe/${dirName}）或启动目录 .vbs 实现开机隐式后台自启；`,
+    '严禁在计划任务或 .cmd/.bat 中直接运行 node.exe、cmd.exe、powershell.exe 或 start /min，也不要只依赖计划任务的 Hidden 选项（它不会隐藏控制台窗口）。',
+    '立即启动时直接运行 wscript.exe //B //NoLogo "<start-bridge.vbs绝对路径>"，并确认后台 node.exe 进程存活且 MainWindowHandle 为 0（无桌面/任务栏窗口）。',
+    `macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护，使用 node 的绝对路径和工作目录 ~/.daxe/${dirName}，日志写入同目录 bridge.log。`,
+    '不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
+  ].join('');
+}
+
+/**
  * 远程 WorkBuddy 接入提示词：引导远端 AI 复用 Relay v4 下载并校验
  * bridge-workbuddy，写入仅当前用户可读的配置并配置后台常驻守护。
  */
@@ -152,7 +169,7 @@ export function remoteWorkBuddyPrompt(
     '2. 验证通过后保存为 ~/.daxe/workbuddy-remote/workbuddy-remote-bridge.mjs（Windows 为 %USERPROFILE%\\.daxe\\workbuddy-remote\\workbuddy-remote-bridge.mjs）。需要 Node.js >= 22。',
     '将下一行写入同目录 workbuddy-remote.json（UTF-8 无 BOM，仅当前用户可读：Windows 使用 icacls 移除继承并只授权当前用户，macOS/Linux 使用 chmod 600）。',
     JSON.stringify(config),
-    '3. 配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/workbuddy-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
+    '3. ' + remoteDaemonInstruction('workbuddy-remote', 'workbuddy-remote-bridge.mjs'),
     '4. 验证心跳在线并完成 WorkBuddy 登录：启动后等待至少 25 秒（桥接默认每 20 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接。',
     '5. 若远端 WorkBuddy CLI 尚未登录：请直接执行 `node workbuddy-remote-bridge.mjs --login --config <同目录 workbuddy-remote.json>`（若仍报 Authentication required 或未返回链接，可直接运行 `codebuddy login`），在远端打开官方登录网页，并把获取到的官方登录网址（`https://copilot.tencent.com/login...`）直接输出在你的回复结果中，方便用户自行打开并扫码完成登录（注意：只输出官方登录网页地址，严禁输出任何密钥或 JSON 配置）。',
   ].join('\n');
@@ -187,7 +204,7 @@ export function remoteCodexPrompt(
       ? '配置中的 codexHome 指向已有的远端 Codex 主目录；桥接会复用其中的登录（auth.json）与配置，请勿清空或覆盖该目录。'
       : '未指定 codexHome：桥接会自动沿用远端 CODEX_HOME 环境变量或默认 ~/.codex 目录。',
     '3. 确认远端已安装官方 Codex CLI（codex --version），并保留远端已有登录（CODEX_HOME 下的 auth.json，或远端环境变量中的 OPENAI_API_KEY）。',
-    '配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/codex-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
+    remoteDaemonInstruction('codex-remote', 'codex-remote-bridge.mjs'),
     '4. 启动后等待至少 25 秒（桥接默认每 20 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步模型。',
     '5. 若远端 Codex CLI 尚未登录：可直接运行 `codex login --device-auth`（或 `node codex-remote-bridge.mjs --login --config <同目录 codex-remote.json>`），在远端打开官方验证网页，并将官方登录验证网址与一次性设备码直接输出在你的回复结果中，方便用户在任意设备浏览器打开完成登录（注意：严禁输出 `codex-remote.json` 中的任何密钥或配置）。若远端已有 Codex 登录凭据或 API Key，桥接会直接复用，无需重复登录。',
   ].join('\n');
@@ -216,7 +233,7 @@ export function remoteAntigravityPrompt(
     '将下一行写入同目录 antigravity-remote.json（UTF-8 无 BOM，仅当前用户可读：Windows 使用 icacls 移除继承并只授权当前用户，macOS/Linux 使用 chmod 600）。',
     JSON.stringify(config),
     '3. 确认远端已安装官方 Antigravity CLI（agy --version）。桥接会自动复用远端桌面端或 agy login 的登录态，不要删除或覆盖远端已有登录凭据。',
-    '配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/antigravity-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
+    remoteDaemonInstruction('antigravity-remote', 'antigravity-remote-bridge.mjs'),
     '4. 启动后等待至少 65 秒（桥接默认每 60 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步模型与登录态。',
     '5. 若远端尚未登录：请直接执行 `agy login`（或在远端打开 Antigravity 桌面端登录），在远端打开官方登录网页，并将获取到的官方登录网址直接输出在你的回复结果中，方便用户自行打开完成登录（注意：严禁输出任何密钥或 JSON 配置）；完成登录后 Daxe 轮询心跳会自动变绿。',
   ].join('\n');
@@ -246,7 +263,7 @@ export function remoteTraePrompt(
     '将下一行写入同目录 trae-remote.json（UTF-8 无 BOM，仅当前用户可读：Windows 使用 icacls 移除继承并只授权当前用户，macOS/Linux 使用 chmod 600）。',
     JSON.stringify(config),
     '3. 确认远端已安装官方 TRAE CLI 2.0（运行 traecli --version；找不到时设置 TRAECLI_BIN 或加入 PATH）。桥接通过 `traecli acp serve` 的 stdio JSON-RPC 执行本机会话，并自动同步远端可用模型。',
-    '4. 配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/trae-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
+    '4. ' + remoteDaemonInstruction('trae-remote', 'trae-remote-bridge.mjs'),
     '5. 启动后等待至少 45 秒（桥接默认每 30 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步登录态与模型。',
     '6. 若远端 Trae CLI 尚未登录（TRAE IDE 的登录与 traecli 不共享）：请直接执行 `traecli login`（或 `node trae-remote-bridge.mjs --login --config <同目录 trae-remote.json>`），在远端打开官方登录网页，并将获取到的官方登录网址直接输出在你的回复结果中，方便用户自行打开并扫码/授权完成登录（注意：严禁输出任何密钥或 JSON 配置）。桥接探测到 `traecli login status` 通过后 Daxe 会自动变绿。',
   ].join('\n');
@@ -267,6 +284,7 @@ interface RemoteInstallSpec {
   configFile: string;
   packet: 'bridge-workbuddy' | 'bridge-codex' | 'bridge-antigravity' | 'bridge-trae';
   startupFile: string;
+  legacyStartupFile: string;
   serviceName: string;
   unitDescription: string;
   heredoc: string;
@@ -280,7 +298,8 @@ const REMOTE_INSTALL_SPECS: Record<'workbuddy' | 'codex' | 'antigravity' | 'trae
     bridgeFile: 'workbuddy-remote-bridge.mjs',
     configFile: 'workbuddy-remote.json',
     packet: 'bridge-workbuddy',
-    startupFile: 'DaxeWorkBuddyRemote.cmd',
+    startupFile: 'DaxeWorkBuddyRemote.vbs',
+    legacyStartupFile: 'DaxeWorkBuddyRemote.cmd',
     serviceName: 'daxe-workbuddy-remote.service',
     unitDescription: 'Daxe remote WorkBuddy bridge',
     heredoc: 'DAEX_WORKBUDDY_CONFIG',
@@ -292,7 +311,8 @@ const REMOTE_INSTALL_SPECS: Record<'workbuddy' | 'codex' | 'antigravity' | 'trae
     bridgeFile: 'codex-remote-bridge.mjs',
     configFile: 'codex-remote.json',
     packet: 'bridge-codex',
-    startupFile: 'DaxeCodexRemote.cmd',
+    startupFile: 'DaxeCodexRemote.vbs',
+    legacyStartupFile: 'DaxeCodexRemote.cmd',
     serviceName: 'daxe-codex-remote.service',
     unitDescription: 'Daxe remote Codex bridge',
     heredoc: 'DAEX_CODEX_CONFIG',
@@ -304,7 +324,8 @@ const REMOTE_INSTALL_SPECS: Record<'workbuddy' | 'codex' | 'antigravity' | 'trae
     bridgeFile: 'antigravity-remote-bridge.mjs',
     configFile: 'antigravity-remote.json',
     packet: 'bridge-antigravity',
-    startupFile: 'DaxeAntigravityRemote.cmd',
+    startupFile: 'DaxeAntigravityRemote.vbs',
+    legacyStartupFile: 'DaxeAntigravityRemote.cmd',
     serviceName: 'daxe-antigravity-remote.service',
     unitDescription: 'Daxe remote Antigravity bridge',
     heredoc: 'DAEX_ANTIGRAVITY_CONFIG',
@@ -316,7 +337,8 @@ const REMOTE_INSTALL_SPECS: Record<'workbuddy' | 'codex' | 'antigravity' | 'trae
     bridgeFile: 'trae-remote-bridge.mjs',
     configFile: 'trae-remote.json',
     packet: 'bridge-trae',
-    startupFile: 'DaxeTraeRemote.cmd',
+    startupFile: 'DaxeTraeRemote.vbs',
+    legacyStartupFile: 'DaxeTraeRemote.cmd',
     serviceName: 'daxe-trae-remote.service',
     unitDescription: 'Daxe remote Trae bridge',
     heredoc: 'DAEX_TRAE_CONFIG',
@@ -365,11 +387,19 @@ function bridgePowerShellCommand(
     "$node = (Get-Command node.exe -ErrorAction Stop).Source",
     "$log = Join-Path $dir 'bridge.log'",
     "$errLog = Join-Path $dir 'bridge.err.log'",
+    `Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*${spec.bridgeFile}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    "$vbs = Join-Path $dir 'start-bridge.vbs'",
+    "$vbsBody = @(",
+    "  'Set sh = CreateObject(\"WScript.Shell\")',",
+    "  ('sh.CurrentDirectory = \"' + $dir.Replace('\"', '\"\"') + '\"'),",
+    "  ('sh.Run \"cmd.exe /d /s /c \"\"\"\"' + $node.Replace('\"', '\"\"') + '\"\" \"\"' + $bridge.Replace('\"', '\"\"') + '\"\" >> \"\"' + $log.Replace('\"', '\"\"') + '\"\" 2>&1\"\"\", 0, False')",
+    ") -join \"`r`n\"",
+    '[System.IO.File]::WriteAllText($vbs, $vbsBody, [System.Text.Encoding]::Unicode)',
     "$startup = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Startup'",
     "New-Item -ItemType Directory -Force -Path $startup | Out-Null",
+    `Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $startup '${spec.legacyStartupFile}')`,
     `$launcher = Join-Path $startup '${spec.startupFile}'`,
-    '$launch = "@echo off`r`nstart `"`" /min `"$node`" `"$bridge`" >> `"$log`" 2>&1`r`n"',
-    '[System.IO.File]::WriteAllText($launcher, $launch, [System.Text.Encoding]::ASCII)',
+    '[System.IO.File]::WriteAllText($launcher, $vbsBody, [System.Text.Encoding]::Unicode)',
     "$p = Start-Process -FilePath $node -ArgumentList ('\"' + $bridge + '\"') -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errLog",
     `Start-Sleep -Seconds ${spec.waitSeconds}`,
     `if ($p.HasExited) { throw '${spec.displayName} bridge exited during startup; see bridge.log' }`,

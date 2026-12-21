@@ -68,6 +68,10 @@ test('WorkBuddy 提示词：Relay v4 下载 packet、SHA-256、配置权限与�
   assert.match(text, /Node\.js >= 22/);
   assert.match(text, /心跳/);
   assert.match(text, /守护/);
+  assert.match(text, /start-bridge\.vbs/);
+  assert.match(text, /wscript\.exe/);
+  assert.match(text, /SW_HIDE/);
+  assert.match(text, /MainWindowHandle/);
   assert.ok(text.indexOf('192.168.1.9') < text.indexOf('https://www.daxe.online'));
   assert.equal(text.split(relay.key).length, 2, '主密钥只能在配置 JSON 出现一次');
   assert.equal(text.split(relay.mcpKey).length, 2, 'MCP 密钥只能在配置 JSON 出现一次');
@@ -113,6 +117,10 @@ test('WorkBuddy 一键命令：PowerShell 与 Bash 下载、校验、限权并�
   assert.match(commands.powershell, /Get-Command node\.exe/);
   assert.match(commands.powershell, /Start-Process/);
   assert.match(commands.powershell, /Startup/);
+  assert.match(commands.powershell, /DaxeWorkBuddyRemote\.vbs/);
+  assert.match(commands.powershell, /start-bridge\.vbs/);
+  assert.match(commands.powershell, /WScript\.Shell/);
+  assert.ok(!commands.powershell.includes('start "" /min'), 'Windows 开机自启不应使用会显示任务栏窗口的 /min');
   assert.match(commands.powershell, /Start-Sleep -Seconds 25/);
   assert.match(commands.powershell, /Remove-Item .*\$bridge/);
   assert.match(commands.bash, /curl -fsS/);
@@ -169,6 +177,10 @@ test('Codex 提示词：Relay v4 packet、SHA-256、codexHome 与零密钥泄露
   assert.match(text, /Node\.js >= 22/);
   assert.match(text, /心跳/);
   assert.match(text, /守护/);
+  assert.match(text, /start-bridge\.vbs/);
+  assert.match(text, /wscript\.exe/);
+  assert.match(text, /SW_HIDE/);
+  assert.match(text, /MainWindowHandle/);
   assert.ok(!text.includes('Authorization'));
   assert.equal(text.split(relay.key).length, 2, '主密钥只能在配置 JSON 出现一次');
   assert.equal(text.split(relay.mcpKey).length, 2, 'MCP 密钥只能在配置 JSON 出现一次');
@@ -208,7 +220,9 @@ test('Codex 一键命令：PowerShell / Bash 下载、校验、codexHome、守�
   assert.match(commands.powershell, /icacls \$config .*\(R,W\)/);
   assert.match(commands.powershell, /Get-Command node\.exe/);
   assert.match(commands.powershell, /Start-Process/);
-  assert.match(commands.powershell, /DaxeCodexRemote\.cmd/);
+  assert.match(commands.powershell, /DaxeCodexRemote\.vbs/);
+  assert.match(commands.powershell, /start-bridge\.vbs/);
+  assert.ok(!commands.powershell.includes('start "" /min'));
   assert.match(commands.powershell, /Start-Sleep -Seconds 25/);
   assert.match(commands.bash, /curl -fsS/);
   assert.match(commands.bash, /sha256sum/);
@@ -257,6 +271,10 @@ test('Antigravity 提示词与一键命令：Relay v4、SHA-256、agy login 引�
   assert.match(text, /Node\.js >= 22/);
   assert.match(text, /心跳/);
   assert.match(text, /守护/);
+  assert.match(text, /start-bridge\.vbs/);
+  assert.match(text, /wscript\.exe/);
+  assert.match(text, /SW_HIDE/);
+  assert.match(text, /MainWindowHandle/);
   assert.ok(!text.includes('Authorization'));
   assert.equal(text.split(relay.key).length, 2, '主密钥只能在配置 JSON 出现一次');
   assert.equal(text.split(relay.mcpKey).length, 2, 'MCP 密钥只能在配置 JSON 出现一次');
@@ -283,7 +301,9 @@ test('Antigravity 提示词与一键命令：Relay v4、SHA-256、agy login 引�
   assert.match(commands.powershell, /Invoke-WebRequest/);
   assert.match(commands.powershell, /Get-FileHash -Algorithm SHA256/);
   assert.match(commands.powershell, /icacls \$config .*\(R,W\)/);
-  assert.match(commands.powershell, /DaxeAntigravityRemote\.cmd/);
+  assert.match(commands.powershell, /DaxeAntigravityRemote\.vbs/);
+  assert.match(commands.powershell, /start-bridge\.vbs/);
+  assert.ok(!commands.powershell.includes('start "" /min'));
   assert.match(commands.powershell, /Start-Sleep -Seconds 65/);
   assert.match(commands.bash, /curl -fsS/);
   assert.match(commands.bash, /sha256sum/);
@@ -323,6 +343,10 @@ test('Trae 提示词与一键命令：Relay v4、SHA-256、traecli login 引导�
   assert.match(text, /Node\.js >= 22/);
   assert.match(text, /心跳/);
   assert.match(text, /守护/);
+  assert.match(text, /start-bridge\.vbs/);
+  assert.match(text, /wscript\.exe/);
+  assert.match(text, /SW_HIDE/);
+  assert.match(text, /MainWindowHandle/);
   assert.ok(!text.includes('Authorization'));
   assert.equal(text.split(relay.key).length, 2, '主密钥只能在配置 JSON 出现一次');
   assert.equal(text.split(relay.mcpKey).length, 2, 'MCP 密钥只能在配置 JSON 出现一次');
@@ -349,7 +373,9 @@ test('Trae 提示词与一键命令：Relay v4、SHA-256、traecli login 引导�
   assert.match(commands.powershell, /Invoke-WebRequest/);
   assert.match(commands.powershell, /Get-FileHash -Algorithm SHA256/);
   assert.match(commands.powershell, /icacls \$config .*\(R,W\)/);
-  assert.match(commands.powershell, /DaxeTraeRemote\.cmd/);
+  assert.match(commands.powershell, /DaxeTraeRemote\.vbs/);
+  assert.match(commands.powershell, /start-bridge\.vbs/);
+  assert.ok(!commands.powershell.includes('start "" /min'));
   assert.match(commands.powershell, /Start-Sleep -Seconds 45/);
   assert.match(commands.bash, /curl -fsS/);
   assert.match(commands.bash, /sha256sum/);

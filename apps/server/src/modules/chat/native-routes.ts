@@ -325,9 +325,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   };
   const invalidateAgentCache = (agentId: string, sessionId?: string) => {
     invalidateListCache(agentId);
-    for (const k of readCache.keys()) {
-      if (sessionId ? k.startsWith(`${agentId}|${sessionId}|`) : k.startsWith(`${agentId}|`)) readCache.delete(k);
-    }
+    const prefix = sessionId ? `${agentId}|${sessionId}|` : `${agentId}|`;
+    for (const key of readCache.keys()) if (key.startsWith(prefix)) readCache.delete(key);
+    for (const key of readInflight.keys()) if (key.startsWith(prefix)) readInflight.delete(key);
     settingsCache.deleteIf((k) => sessionId ? k === `${agentId}|${sessionId}` : k.startsWith(`${agentId}|`));
   };
 
@@ -643,11 +643,17 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           if (!inflightRead) {
             inflightRead = provider.read(id, undefined, compact ? 8 : undefined);
             readInflight.set(readKey, inflightRead);
-            void inflightRead.finally(() => { if (readInflight.get(readKey) === inflightRead) readInflight.delete(readKey); });
           }
-          snapshot = await inflightRead;
-          readCache.set(readKey, { at: Date.now(), snapshot });
-          if (readCache.size > 64) readCache.delete(readCache.keys().next().value!);
+          try {
+            snapshot = await inflightRead;
+            // An intervening send or completion invalidates even an unfinished read.
+            if (readInflight.get(readKey) === inflightRead) {
+              readCache.set(readKey, { at: Date.now(), snapshot });
+              if (readCache.size > 64) readCache.delete(readCache.keys().next().value!);
+            }
+          } finally {
+            if (readInflight.get(readKey) === inflightRead) readInflight.delete(readKey);
+          }
         }
       } else {
         snapshot = await provider.read(id, query.data.cursor, compact ? 8 : undefined);

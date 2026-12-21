@@ -21,6 +21,7 @@ import { MessageList } from './MessageList.tsx';
 import {
   defaultNativeRegistry,
   formatThinkingElapsed,
+  historyNeedsConfirmation,
   nativeTurnSlot,
   readChatDraft,
   visibleUserText,
@@ -491,11 +492,12 @@ export function NativeChatPane({
     let reading = false;
     let revision: string | undefined;
     let lastFullRead = 0;
+    let confirmingHistory = false;
     const schedule = () => {
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
       const listed = latestListRef.current?.items.find(item => item.id === active);
-      timer = setTimeout(() => void sync(), entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
+      timer = setTimeout(() => void sync(), confirmingHistory || entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
     };
     const sync = async (first = false) => {
       if (reading || controller.signal.aborted) return;
@@ -513,6 +515,12 @@ export function NativeChatPane({
             setSessionError('');
             return;
           }
+          if (!confirmingHistory && !pending.current && historyNeedsConfirmation(cache.get(active), result.messages)) {
+            confirmingHistory = true;
+            revision = undefined;
+            return;
+          }
+          confirmingHistory = false;
           revision = result.revision;
           lastFullRead = Date.now();
           const saved = result.messages.map((item) =>
