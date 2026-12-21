@@ -1,0 +1,163 @@
+name: Windows release build
+
+# 先只做「构建能否跑通」验证，不接 SignPath。
+# 验证通过后再追加签名步骤，避免两个变量同时排查。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 0.2.52）。留空则用 package.json 中的版本'
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Report environment
+        shell: pwsh
+        run: |
+          Write-Host "runner: $env:RUNNER_OS"
+          Write-Host "node: $(node -v)"
+          Write-Host "pnpm: $(pnpm -v)"
+          Write-Host "cores: $env:NUMBER_OF_PROCESSORS"
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("RAM: {0:N1} GB (free {1:N1} GB)" -f `
+            ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB))
+          Write-Host ("Disk: {0:N1} GB free" -f `
+            ((Get-PSDrive C).Free/1GB))
+
+      - name: Optional version bump
+        if: inputs.version != ''
+        shell: pwsh
+        run: |
+          node -e "
+            const fs=require('fs');
+            const v=process.env.TARGET_VERSION;
+            for (const f of ['package.json','apps/desktop/package.json']) {
+              const raw=fs.readFileSync(f,'utf8');
+              fs.writeFileSync(f, raw.replace(/(\"version\"\s*:\s*)\"0\.\d+\.\d+\"/, `\$1\"\${v}\"`));
+              console.log(f, '->', JSON.parse(fs.readFileSync(f,'utf8')).version);
+            }
+          "
+        env:
+          TARGET_VERSION: ${{ inputs.version }}
+
+      - name: Install dependencies
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure electron binary
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'node_modules/electron/dist/electron.exe')) {
+            Write-Host 'electron binary missing, downloading...'
+            Push-Location node_modules/electron
+            node install.js
+            Pop-Location
+          }
+          if (-not (Test-Path 'node_modules/electron/dist/electron.exe')) {
+            throw 'electron.exe still missing after install'
+          }
+          Write-Host 'electron binary OK'
+
+      - name: Build server (+ deps)
+        shell: pwsh
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          CI: 'true'
+        run: |
+          pnpm --filter '@daex/server...' build
+          if ($LASTEXITCODE -ne 0) { throw "server build failed: $LASTEXITCODE" }
+
+      - name: Build web + desktop
+        shell: pwsh
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          CI: 'true'
+        run: |
+          pnpm --filter '@daex/web' --filter '@daex/desktop' build
+          if ($LASTEXITCODE -ne 0) { throw "web/desktop build failed: $LASTEXITCODE" }
+
+      - name: Verify build artifacts
+        shell: pwsh
+        run: |
+          $paths = @(
+            'apps/server/dist/server.js',
+            'apps/web/dist/main.js',
+            'apps/desktop/dist/main.js'
+          )
+          foreach ($p in $paths) {
+            if (-not (Test-Path $p)) { throw "missing artifact: $p" }
+            Write-Host "OK $p"
+          }
+
+      - name: Package installer (NSIS)
+        shell: pwsh
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          CI: 'true'
+        run: |
+          Remove-Item '.deploy-*' -Recurse -Force -ErrorAction SilentlyContinue
+          node scripts/package.mjs
+          if ($LASTEXITCODE -ne 0) { throw "package.mjs failed: $LASTEXITCODE" }
+
+      - name: List package output
+        shell: pwsh
+        run: |
+          Get-ChildItem apps/desktop/dist -Filter '*.exe' |
+            Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} |
+            Format-Table -AutoSize | Out-String | Write-Host
+          Get-ChildItem apps/desktop/dist -Filter '*.blockmap' |
+            Select-Object Name, @{n='KB';e={[math]::Round($_.Length/1KB,1)}} |
+            Format-Table -AutoSize | Out-String | Write-Host
+
+      - name: Compute checksums
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem apps/desktop/dist -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'no installer produced' }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($exe.Name)" | Set-Content "$($exe.FullName).sha256" -Encoding ASCII -NoNewline
+          Write-Host "installer: $($exe.Name)"
+          Write-Host "size:      $($exe.Length) bytes"
+          Write-Host "sha256:    $hash"
+          Write-Host "--- verify metadata (SignPath requirement) ---"
+          $vi = $exe.VersionInfo
+          Write-Host "ProductName:    $($vi.ProductName)"
+          Write-Host "ProductVersion: $($vi.ProductVersion)"
+          Write-Host "FileVersion:    $($vi.FileVersion)"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: daxe-windows-installer
+          path: |
+            apps/desktop/dist/*-setup.exe
+            apps/desktop/dist/*-setup.exe.blockmap
+            apps/desktop/dist/*-setup.exe.sha256
+            apps/desktop/dist/latest.yml
+          if-no-files-found: error
+          retention-days: 7
