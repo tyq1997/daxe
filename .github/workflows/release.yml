@@ -92,14 +92,39 @@ jobs:
           pnpm --filter '@daex/server...' build
           if ($LASTEXITCODE -ne 0) { throw "server build failed: $LASTEXITCODE" }
 
+      # @daex/installer is a dependency of @daex/web (resolved via its
+      # "main": "./dist/index.js") but it is NOT in the @daex/server...
+      # dependency graph, so it must be built explicitly. On a clean
+      # checkout the web build fails without this.
+      - name: Build installer package
+        shell: pwsh
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          CI: 'true'
+        run: |
+          pnpm --filter '@daex/installer' build
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed: $LASTEXITCODE" }
+          if (-not (Test-Path 'packages/installer/dist/index.js')) {
+            throw 'installer dist/index.js not produced'
+          }
+          Write-Host 'installer dist OK'
+
       - name: Build web + desktop
         shell: pwsh
         env:
           NODE_OPTIONS: '--max-old-space-size=8192'
           CI: 'true'
         run: |
-          pnpm --filter '@daex/web' --filter '@daex/desktop' build
-          if ($LASTEXITCODE -ne 0) { throw "web/desktop build failed: $LASTEXITCODE" }
+          $log = 'build-web.log'
+          pnpm --filter '@daex/web' --filter '@daex/desktop' build 2>&1 |
+            Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "=== web/desktop build failed (exit $code) ==="
+            Write-Host "--- last 80 lines ---"
+            Get-Content $log -Tail 80 | Write-Host
+            throw "web/desktop build failed: $code"
+          }
 
       - name: Verify build artifacts
         shell: pwsh
