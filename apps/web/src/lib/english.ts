@@ -1,5 +1,9 @@
 // Interface copy only. The original Chinese label is also the fallback.
 export const english: Readonly<Record<string, string>> = {
+  "播放动画": "Play animation",
+  "暂停动画": "Pause animation",
+  "优先排队，当前回复结束后发送": "Send next when the current reply finishes",
+  "复制失败，已选中提示词，请按 Ctrl+C 或 ⌘C 复制。": "Copy failed. The prompt is selected. Press Ctrl+C or ⌘C to copy.",
   "已完成": "Done",
   "取消": "Cancel",
   "项目": "Projects",
@@ -751,6 +755,12 @@ export const english: Readonly<Record<string, string>> = {
   "按设备负载自动调整": "Adapt to device load",
   "打开会话，收到回复后自动验证。": "Open a session to verify the first reply.",
   "按钮": "Button",
+  "正在检查账号登录状态…": "Checking sign-in status…",
+  "请先在远程电脑上登录此智能体，并确保远程桥接在线。": "Sign in to this agent on the remote computer and keep the bridge online.",
+  "请先在账号池中添加并登录此智能体的账号。": "Add an account for this agent to the account pool and sign in first.",
+  "暂时无法读取账号状态，请重试。": "Could not check sign-in status. Try again.",
+  "前往账号管理": "Manage accounts",
+  "刷新账号状态": "Refresh account status",
   "新建会话": "New session",
   "会话列表": "Sessions",
   "设置模型": "Configure models",

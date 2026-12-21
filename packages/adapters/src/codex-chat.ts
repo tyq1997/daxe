@@ -9,7 +9,7 @@ import {
   codexAppServerTurnStartParams, type CodexApproval, type CodexSandbox,
 } from '@daex/core/codex-cli';
 import { CodexAppServerChannel, type CodexAppServerMessage } from './codex-app-server.ts';
-import { hasActiveCodexTurn, latestCodexTurn, type CodexTailTurn } from './codex-chat-activity.ts';
+import { hasActiveCodexTurn, latestCodexTurns, type CodexTailTurn } from './codex-chat-activity.ts';
 import { resolveExecutable } from './detect.ts';
 import { buildSpawnSpec } from './gemini.ts';
 import { killProcessTree } from './supervisor.ts';
@@ -326,24 +326,49 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
   };
 }
 
-// Preserve the server's item IDs, attachments and trace. Only fill a verified
-// missing suffix. The next complete API page replaces these provisional items.
-function supplementTurn(current: NativeChatSnapshot, turns: Record<string, unknown>[], tail: CodexTailTurn) {
+// Supplement a lagging page without duplicating turns when the CLI catches up.
+// Public item IDs remain stable across live events, saved history and pagination.
+function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unknown>[], tails: CodexTailTurn[]) {
   const last = turns.at(-1);
-  const same = last?.['id'] === tail.id;
-  if (!same && last && (turns.some(turn => turn['id'] === tail.id) ||
-      typeof last['startedAt'] !== 'number' || tail.startedAt <= last['startedAt'] * 1000)) return;
-  const visible = tail.messages.map(({ role, text }) =>
-    role === 'user' ? { role, ...readCodexUserMessage([{ text }]) } : { role, content: text });
-  const known = same ? snapshot({}, [last!]).messages.filter(item => item.content || item.imagePaths?.length) : [];
-  if (known.some((item, i) => item.role !== visible[i]?.role || item.content.trim() !== visible[i]?.content.trim())) return;
-  for (let i = known.length; i < visible.length; i++) {
-    current.messages.push({ ...visible[i]!, id: 'rollout-' + tail.id + '-' + i,
-      status: 'done', createdAt: new Date(tail.startedAt).toISOString() });
-  }
-  if (tail.active) current.busy = true;
-  if (tail.modifiedAt > Date.parse(current.session.updatedAt) && tail.modifiedAt <= Date.now()) {
-    current.session.updatedAt = new Date(tail.modifiedAt).toISOString();
+  const seen = new Set(turns.map(t => t['id']));
+  for (const tail of tails) {
+    const same = last?.['id'] === tail.id;
+    if (!same && last && (seen.has(tail.id) || typeof last['startedAt'] !== 'number' ||
+        tail.startedAt <= last['startedAt'] * 1000)) continue;
+    const visible: NativeChatMessage[] = tail.messages.map(({ id, role, text, streaming }, i) => ({
+      id: id || 'rollout-' + tail.id + '-' + i, role, status: streaming ? 'streaming' : 'done',
+      createdAt: new Date(tail.startedAt).toISOString(),
+      ...(role === 'user' ? readCodexUserMessage([{ text }]) : { content: text }),
+    }));
+    if (same) {
+      const count = snapshot({}, [last!]).messages.length;
+      const known = current.messages.slice(current.messages.length - count).filter(m => m.content || m.imagePaths?.length);
+      let pos = 0;
+      let extended = false;
+      for (const message of visible) {
+        const saved = known[pos];
+        if (!saved || saved.role !== message.role) continue;
+        if (saved.id !== message.id && saved.content.trim() !== message.content.trim()) continue;
+        if (tail.active && message.role === 'assistant' && message.id === saved.id &&
+            message.content.length > saved.content.length && message.content.startsWith(saved.content)) {
+          const { content, status } = message;
+          Object.assign(message, saved, { content, status });
+          extended = true;
+        } else Object.assign(message, saved);
+        pos++;
+      }
+      // A mismatch can be an edit or rollback. Do not replace authoritative content.
+      if (pos !== known.length || (!extended && visible.length === known.length)) continue;
+      if (known.length && !tail.messages.every(m => m.id) &&
+          known.some((m, i) => visible[i]?.id !== m.id)) continue;
+      current.messages.splice(current.messages.length - count, count, ...visible);
+    } else {
+      current.messages.push(...visible);
+    }
+    if (tail.active) current.busy = true;
+    if (tail.modifiedAt > Date.parse(current.session.updatedAt) && tail.modifiedAt <= Date.now()) {
+      current.session.updatedAt = new Date(tail.modifiedAt).toISOString();
+    }
   }
 }
 
@@ -646,12 +671,8 @@ export class CodexChat {
     const current = snapshot(thread, turns, nextCursor);
     if (checkTail && !cursor) {
       const home = this.options.env['CODEX_HOME'] || join(homedir(), '.codex');
-      const last = turns.at(-1);
-      const reply = current.messages.at(-1);
-      const completed = last?.['status'] === 'completed' && reply?.role === 'assistant'
-        ? { id: string(last['id']), answer: reply.content } : undefined;
-      const tail = await latestCodexTurn(string(thread['path']), join(home, 'sessions'), threadId, completed);
-      if (tail) supplementTurn(current, turns, tail);
+      const tails = await latestCodexTurns(string(thread['path']), join(home, 'sessions'), threadId, string(turns.at(-1)?.['id']));
+      if (tails.length) supplementTurns(current, turns, tails);
     }
     if (includeLocalActivity && !current.busy) current.busy = await this.liveActivity(thread);
     return current;

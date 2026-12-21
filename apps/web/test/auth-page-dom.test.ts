@@ -96,6 +96,18 @@ test('DOM 注册/登录：注册后验证码验证、重复邮箱友好提示', 
   window.document.documentElement.dispatchEvent(new window.Event('pointerleave'));
   assert.equal(orbit.style.getPropertyValue('--orbit-x'), '', '离开窗口后恢复居中');
 
+  const toggle = container.querySelector<HTMLButtonElement>('.auth-motion')!;
+  toggle.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(orbit.parentElement?.dataset.paused, 'true');
+  window.dispatchEvent(moveOverForm);
+  assert.equal(orbit.style.getPropertyValue('--orbit-x'), '');
+  toggle.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(orbit.parentElement?.dataset.paused, 'false');
+  window.dispatchEvent(moveOverForm);
+  assert.ok(parseFloat(orbit.style.getPropertyValue('--orbit-x')) < -40);
+
   const setInput = (selector: string, value: string): void => {
     const input = container.querySelector<HTMLInputElement>(selector)!;
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, value);

@@ -1,29 +1,5 @@
 /* TAN-11227：teams 路由按需样式（自 input.css / 对应 feature 样式表拆分，顺序与原文件一致）。 */
 
-.create-team-dialog { width:min(430px,calc(100vw - 48px)); display:flex; flex-direction:column; gap:10px; padding:20px; border:1px solid var(--border); border-radius:14px; background:var(--panel); box-shadow:0 24px 70px rgba(16,20,33,.18); }
-
-.create-team-dialog header { display:flex; align-items:center; justify-content:space-between; }
-
-.create-team-dialog header strong { font-size:15px; }
-
-.create-team-dialog header button { border:0; background:transparent; color:var(--muted); font-size:20px; cursor:pointer; }
-
-.create-team-dialog p { margin:0; color:var(--muted); font-size:12px; line-height:1.6; }
-
-.create-team-dialog label { display:flex; flex-direction:column; gap:5px; color:var(--muted); font-size:12px; }
-
-.create-team-dialog input { width:100%; height:34px; padding:0 9px; border:1px solid var(--border); border-radius:7px; background:var(--panel); color:var(--text); }
-
-.create-team-dialog footer { display:flex; justify-content:flex-end; gap:8px; }
-
-.create-team-dialog footer button { height:32px; padding:0 14px; border:1px solid var(--border); border-radius:8px; background:var(--panel); color:var(--text); font-size:12px; cursor:pointer; }
-
-.create-team-dialog footer button.is-primary { border-color:var(--accent); background:var(--accent); color:var(--on-accent); }
-
-.create-team-dialog { border-radius: var(--radius-card) !important; }
-
-.create-team-dialog footer button { border-radius: var(--radius-btn) !important; }
-
 .team-settings { width:min(900px, 100%); margin:0 auto; padding:28px clamp(16px, 3vw, 36px) 56px; color:var(--text); }
 
 .team-settings__header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-bottom:18px; border-bottom:1px solid var(--border); margin-bottom:24px; }

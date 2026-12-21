@@ -160,19 +160,37 @@ export function resolveConnectionOwner(
   db: DbHandle,
   auth: AuthzRoutesDeps['auth'],
   request: FastifyRequest,
+  options: { deviceWide?: boolean } = {},
 ): ConnectionOwnerContext {
   const actor = actorIdFromRequest(request, auth);
   const team = headerTeam(request);
+  const deviceWide = Boolean(options.deviceWide);
+  const withDeviceOwners = (base: string[]): string[] => {
+    if (!deviceWide) return base;
+    try {
+      const rows = db.sqlite
+        .prepare('SELECT DISTINCT owner_key AS ownerKey FROM model_connections')
+        .all() as Array<{ ownerKey: string }>;
+      return [...new Set([...base, ...rows.map((row) => row.ownerKey).filter(Boolean)])];
+    } catch {
+      return base;
+    }
+  };
   if (!actor) {
-    if (team) throw appError('UNAUTHORIZED', '需要登录');
-    return { actorId: null, teamId: null, ownerKeys: [`personal:${LOCAL_ACTOR}`] };
+    if (team && !deviceWide) throw appError('UNAUTHORIZED', '需要登录');
+    return {
+      actorId: null,
+      teamId: null,
+      ownerKeys: withDeviceOwners([`personal:${LOCAL_ACTOR}`]),
+    };
   }
   if (team) {
-    if (!resolveRole(db, team, actor)) throw appError('FORBIDDEN', '不是该团队成员');
+    const member = Boolean(resolveRole(db, team, actor));
+    if (!member && !deviceWide) throw appError('FORBIDDEN', '不是该团队成员');
     return {
       actorId: actor,
-      teamId: team,
-      ownerKeys: [`personal:${actor}`, `team:${team}`],
+      teamId: member ? team : null,
+      ownerKeys: withDeviceOwners(member ? [`personal:${actor}`, `team:${team}`] : [`personal:${actor}`]),
     };
   }
   const teams = db.sqlite
@@ -181,7 +199,7 @@ export function resolveConnectionOwner(
   return {
     actorId: actor,
     teamId: null,
-    ownerKeys: [`personal:${actor}`, ...teams.map((row) => `team:${row.teamId}`)],
+    ownerKeys: withDeviceOwners([`personal:${actor}`, ...teams.map((row) => `team:${row.teamId}`)]),
   };
 }
 

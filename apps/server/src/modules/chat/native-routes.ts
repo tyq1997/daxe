@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync, symlinkSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { CodexWriterBusyError, DshWriterBusyError, mergeTraceStep, type NativeChatSettings, type NativeChatSnapshot, type NativeChatTraceStep } from '@daex/adapters';
@@ -15,8 +14,8 @@ import { WorkBuddyLogin } from './workbuddy-cli-login.ts';
 import { WorkBuddyDesktopChat } from './workbuddy-desktop.ts';
 import { launchWorkBuddyDesktopTask } from './workbuddy-desktop-launch.ts';
 import { detectWorkBuddyDesktop } from '../agents/workbuddy-detection.ts';
-import { activateAntigravityAccount, getActiveAntigravityEmail, readAntigravityVaultMeta } from '../agents/antigravity-vault.ts';
-import { clearProfileUsageCache } from '../agents/account-usage.ts';
+import { chatAccounts, chatAccountScope, requireChatAccount, codexProfileForThread, historyAgent, profileThreads, rememberCodexProfile } from './chat-accounts.ts';
+import type { SecretVault } from '../secrets/vault.ts';
 import { ChatAttachments, Upload } from './attachments.ts';
 import { parseJson } from '../agents/view.ts';
 import { SwrCache } from './model-catalog-cache.ts';
@@ -138,6 +137,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   workBuddyLogin?: WorkBuddyLogin;
   visibleAgentIds(request: FastifyRequest): Set<string>;
   db(): DbHandle;
+  vault?: () => SecretVault;
   env: NodeJS.ProcessEnv;
   projectContext?: (request: FastifyRequest, agent: AgentRecord, prompt: string) => Promise<string[]>;
   archiveMemory?: (request: FastifyRequest, agent: AgentRecord, snapshot: NativeChatSnapshot) => void;
@@ -331,6 +331,12 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     settingsCache.deleteIf((k) => sessionId ? k === `${agentId}|${sessionId}` : k.startsWith(`${agentId}|`));
   };
 
+  app.get(`${prefix}/accounts`, async (request, reply) => {
+    const { agent } = source(request);
+    const { refresh } = request.query as { refresh?: string };
+    return reply.header('cache-control', 'no-store').send({ profiles: await chatAccounts(deps, agent, refresh === '1') });
+  });
+
   app.get(`${prefix}/sessions`, async (request, reply) => {
     const { agent } = source(request);
     const query = z.object({
@@ -342,6 +348,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     const provider = nativeChatProvider(deps.db(), agent, deps.env);
     reply.header('cache-control', 'no-store');
     if (!provider) return {
+      accountScope: chatAccountScope(deps.db(), agent)?.scope,
       items: [], canCreate: false, canSend: false, mode: 'unavailable',
       detail: agent.adapterType === 'workbuddy'
         ? agent.scope === 'remote' || agent.deviceId
@@ -369,7 +376,10 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         );
         const showArchived = Boolean(query.data.includeArchived);
         const sidebar = await provider.sidebar?.(query.data.currentSessionId, query.data.groupId);
-        const rawList = (sidebar?.items ?? await provider.list(false, query.data.currentSessionId)).map((session) =>
+        const nativeList = sidebar?.items ?? await provider.list(false, query.data.currentSessionId);
+        const boundThreads = profileThreads(deps.db(), agent);
+        const boundProfiles = new Map(boundThreads.map((thread) => [thread.id, thread.accountProfileId]));
+        const rawList = [...nativeList, ...boundThreads].map((session) =>
           active.has(`${agent.adapterType}:${session.id}`) ? { ...session, busy: true } : session);
         const dedupedMap = new Map<string, (typeof rawList)[number]>();
         for (const session of rawList) {
@@ -396,6 +406,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
             return {
               ...session,
               category,
+              accountProfileId: boundProfiles.get(session.id),
               ...(pref?.customTitle ? { title: pref.customTitle } : {}),
               ...(pref?.pinnedAt ? { pinned: true, pinnedAt: pref.pinnedAt } : { pinned: false }),
               ...(pref?.archivedAt ? { archived: true } : { archived: false }),
@@ -412,6 +423,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           (!(['dsh', 'antigravity'].includes(agent.adapterType) ||
             isGrokAgent(agent) || agent.platformId === 'trae') || provider.canCreate);
         const payload = { items, ...(sidebar && { groups: sidebar.groups, groupId: sidebar.groupId }),
+          accountScope: chatAccountScope(deps.db(), agent)?.scope,
           canCreate: provider.canCreate && Boolean(agent.enabled),
           canOpenDesktopTask: Boolean(agent.enabled && provider instanceof WorkBuddyDesktopChat && provider.canOpenDesktopTask),
           preparesNewSession: Boolean(provider.prepareNewSession && agent.enabled),
@@ -484,13 +496,14 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
 
   app.post(`${prefix}/sessions`, async (request, reply) => {
     const { agent } = source(request);
-    const body = z.object({ cwd: z.string().trim().min(1).max(1024).optional() }).strict().safeParse(request.body ?? {});
+    const body = z.object({ accountProfileId: Id.optional(), cwd: z.string().trim().min(1).max(1024).optional() }).strict().safeParse(request.body ?? {});
     if (!body.success) throw appError('VALIDATION_ERROR', '无效的新建会话参数');
     const requestedCwd = body.data.cwd;
     if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path)) {
       throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     }
-    const provider = nativeChatProvider(deps.db(), agent, deps.env, {
+    const scoped = await requireChatAccount(deps, agent, body.data.accountProfileId);
+    const provider = nativeChatProvider(deps.db(), scoped, deps.env, {
       forceDshProbe: true,
       ...(requestedCwd ? { cwd: requestedCwd } : {}),
     });
@@ -500,6 +513,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     active.add(key);
     try {
       const prepared = await provider.prepareNewSession();
+      rememberCodexProfile(deps.db(), scoped, prepared.session);
+      invalidateListCache(agent.id);
       settingsCache.set(settingsCacheKey(agent, provider, prepared.session.id), prepared.settings);
       return reply.header('cache-control', 'no-store').status(201).send(prepared);
     } catch (error) {
@@ -624,7 +639,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   });
 
   app.get(`${prefix}/sessions/:id`, async (request, reply) => {
-    const { agent, id, attachments } = source(request);
+    const { agent: originalAgent, id, attachments } = source(request);
+    const agent = historyAgent(deps, originalAgent, id);
     const provider = nativeChatProvider(deps.db(), agent, deps.env);
     if (!provider || !id) throw appError('NOT_FOUND', '未连接该智能体的会话服务');
     const query = HistoryQuery.safeParse(request.query);
@@ -730,7 +746,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         : undefined;
       if (revision && revision === query.data.revision) return reply.code(204).send();
       if (!query.data.cursor && snapshot.session.id === id) {
-        try { recordHistoryReply(agent, snapshot); }
+        try { recordHistoryReply(originalAgent, snapshot); }
         catch { request.log.warn('无法记录历史会话的验证时间'); }
       }
       deps.archiveMemory?.(request, agent, snapshot);
@@ -777,47 +793,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path)) {
       throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     }
-    let agentForTurn = agent;
-    if (accountProfileId) {
-      try {
-        const row = deps.db().sqlite.prepare(
-          'SELECT provider, profile_dir AS profileDir, session_share_mode AS sessionShareMode FROM agent_account_profiles WHERE id = ? AND agent_id = ? AND enabled = 1',
-        ).get(accountProfileId, agent.id) as { provider: string; profileDir: string; sessionShareMode?: string } | undefined;
-        if (row?.profileDir) {
-          const profilesRoot = deps.env['DAEX_ACCOUNT_PROFILES_DIR']?.trim()
-            ? resolve(deps.env['DAEX_ACCOUNT_PROFILES_DIR']!.trim())
-            : resolve(dirname(deps.db().path), 'account-profiles');
-          const resolvedDir = resolve(profilesRoot, row.profileDir);
-          const platform = (row.provider !== 'api_key' ? row.provider : agent.adapterType).toLowerCase();
-          const envMap = parseJson<Record<string, string>>(agent.env, {});
-          if (platform === 'codex') {
-            if (row.sessionShareMode !== 'isolated') {
-              const defaultCodexHome = deps.env['CODEX_HOME']?.trim() || join(homedir(), '.codex');
-              const srcSessions = join(defaultCodexHome, 'sessions');
-              const dstSessions = join(resolvedDir, 'sessions');
-              if (existsSync(srcSessions) && !existsSync(dstSessions)) {
-                try { symlinkSync(srcSessions, dstSessions, process.platform === 'win32' ? 'junction' : 'dir'); } catch { /* ignore */ }
-              }
-            }
-            envMap['CODEX_HOME'] = resolvedDir;
-          }
-          else if (platform === 'antigravity' || platform === 'anti-gravity') {
-            const vaultMeta = readAntigravityVaultMeta(resolvedDir);
-            if (vaultMeta) {
-              const currentEmail = await getActiveAntigravityEmail();
-              if (!currentEmail || currentEmail.toLowerCase() !== vaultMeta.email.toLowerCase()) {
-                await activateAntigravityAccount(resolvedDir).catch(() => {});
-                clearProfileUsageCache();
-              }
-            }
-          }
-          else if (platform === 'claude') envMap['CLAUDE_CONFIG_DIR'] = resolvedDir;
-          else if (platform === 'gemini') envMap['GEMINI_CLI_HOME'] = resolvedDir;
-          else if (platform === 'workbuddy') envMap['WORKBUDDY_HOME'] = resolvedDir;
-          agentForTurn = { ...agent, env: JSON.stringify(envMap) };
-        }
-      } catch { /* fallback to default agent env */ }
-    }
+    const agentForTurn = await requireChatAccount(deps, agent, accountProfileId ?? codexProfileForThread(deps.db(), agent, sessionId));
     const provider = nativeChatProvider(deps.db(), agentForTurn, deps.env, {
       forceDshProbe: true,
       ...(requestedCwd && !sessionId ? { cwd: requestedCwd } : {}),
@@ -935,6 +911,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           active.add(bound);
           if (session.cwd) activeTurnCwds.set(bound, session.cwd);
           invalidateAgentCache(agent.id, session.id);
+          rememberCodexProfile(deps.db(), agentForTurn, session);
           write({ type: 'session', session });
         },
         onDelta: (text) => {

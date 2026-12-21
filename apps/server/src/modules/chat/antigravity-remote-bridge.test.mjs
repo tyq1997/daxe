@@ -488,3 +488,21 @@ test('bridge task claim renews the lease and reports a classified soft rejection
   assert.equal(turn.argv[turn.argv.indexOf('--mode') + 1], 'accept-edits');
   assert.ok(!turn.argv.join(' ').includes('SOFT_REFUSE'));
 });
+
+test('Antigravity remote quota reads the signed-in account and Gemini windows', async () => {
+  const { agyAccountUsage } = await import('./antigravity-remote-bridge.mjs');
+  const usage = await agyAccountUsage('agy', {}, async (_, args) => ({
+    stdout: args.includes('--status') ? 'Signed in as a@example.org (Google)' : JSON.stringify({
+      command: { data: { groups: [{ name: 'Gemini', buckets: [
+        { window: '5h', remaining_fraction: 0.47 }, { window: 'weekly', remaining_fraction: 0 },
+      ] }] } },
+    }),
+  }));
+  assert.equal(usage.accountEmail, 'a@example.org');
+  assert.equal(usage.primary.remainingPercent, 47);
+  assert.equal(usage.secondary.remainingPercent, 0);
+  assert.equal(await agyAccountUsage('agy', {}, async () => ({ stdout: 'Not signed in' })), null);
+  assert.equal(await agyAccountUsage('agy', {}, async () => {
+    throw Object.assign(new Error('exit 1'), { stderr: 'Not signed in' });
+  }), null);
+});

@@ -20,12 +20,14 @@ import { parseJson } from '../agents/view.ts';
 import { dshProbeEnv, dshRuntimeEnv, resolveLocalDsh, unwrapDshLauncher } from '../agents/dsh-runtime.ts';
 import { buildDshMcpPatch, parseDshRunArgs } from '@daex/core/dsh-cli';
 import { AntigravityChat } from './antigravity-chat.ts';
+import { ClaudeChat } from './claude-chat.ts';
 import { GrokChat } from './grok-chat.ts';
 import { DshDesktopBridge } from './dsh-desktop-bridge.ts';
 import { RemoteWorkerChat } from './remote-chat.ts';
 import { TraeChat } from './trae-chat.ts';
 
 export interface AgentRecord {
+  chatProfileId?: string;
   id: string;
   adapterType: string;
   /** TAN-11241：平台选择器 ID（Trae 与 Grok 都是 adapterType=acp，需要靠它区分）。 */
@@ -489,7 +491,7 @@ export function nativeChatProvider(
   const isTrae = agent.platformId === 'trae' ||
     (!agent.platformId && agent.adapterType === 'acp' &&
       /^(?:traecli|traex)(?:\.(?:cmd|exe|bat))?$/i.test(basename(agent.command?.trim() || '')));
-  if (!isGrok && !isTrae && !['codex', 'dsh', 'antigravity'].includes(agent.adapterType)) return null;
+  if (!isGrok && !isTrae && !['codex', 'dsh', 'antigravity', 'claude'].includes(agent.adapterType)) return null;
   if (agent.deviceId ||
       (agent.adapterType !== 'codex' && !isGrok && !isTrae && agent.scope === 'remote')) return null;
   if ((isGrok || isTrae) && agent.scope === 'remote') return null;
@@ -505,6 +507,15 @@ export function nativeChatProvider(
   }
   const cwd = cwdOverride?.trim() || agent.cwd?.trim() || join(dirname(db.path), 'agent-chat');
   if (!cwdOverride && !agent.cwd) mkdirSync(cwd, { recursive: true });
+  if (agent.adapterType === 'claude') {
+    const command = resolveExecutable(agent.command?.trim() || 'claude');
+    const scoped = parseJson<Record<string, string>>(agent.env, {});
+    return new ClaudeChat(db, agent.id, cwd, acceptCwd, {
+      command: command || 'claude',
+      env: safeEnv({ ...env, ...scoped, ANTHROPIC_API_KEY: scoped['ANTHROPIC_API_KEY'], ANTHROPIC_AUTH_TOKEN: undefined }),
+      ...(agent.modelRef ? { model: agent.modelRef } : {}),
+    }, Boolean(command && agent.enabled));
+  }
   if (isGrok) {
     const overrides = parseJson<Record<string, string>>(agent.env, {});
     const mergedEnv = safeEnv({ ...env, ...overrides });
@@ -513,8 +524,7 @@ export function nativeChatProvider(
     const args = parseJson<string[]>(agent.args, []);
     const defaults = findAgentPlatform('grok');
     const canCreate = Boolean(
-      agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated' &&
-      existsSync(binary),
+      agent.enabled && existsSync(binary),
     );
     return new GrokChat(db, agent.id, cwd, acceptCwd, {
       command: binary,
@@ -537,10 +547,11 @@ export function nativeChatProvider(
       }),
       model: agent.modelRef || options.model,
       mode: options.mode, effort: options.effort, sandbox: options.sandbox, skipPermissions: options.skipPermissions,
-    }, Boolean(binary && existsSync(binary) && agent.enabled && agent.health !== 'missing' && agent.health !== 'unauthenticated'),
+    }, Boolean(binary && existsSync(binary) && agent.enabled),
     profile?.home ?? undefined);
   }
   const { options } = parseCodexExecArgs(parseJson<string[]>(agent.args, []));
+  const codexEnv = parseJson<Record<string, string>>(agent.env, {});
   const native = new CodexChat({
     readerScope: JSON.stringify([db.path, agent.id]),
     binary: safeCommandSpec(agent.command || 'codex').command,
@@ -548,7 +559,8 @@ export function nativeChatProvider(
     env: safeEnv({
       ...process.env,
       ...env,
-      ...parseJson<Record<string, string>>(agent.env, {}),
+      ...codexEnv,
+      ...(codexEnv['CODEX_HOME'] ? { OPENAI_API_KEY: codexEnv['OPENAI_API_KEY'], CODEX_API_KEY: codexEnv['OPENAI_API_KEY'] } : {}),
       ...(profile?.env ?? {}),
     }),
     acceptCwd,

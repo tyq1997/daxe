@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, sep } from 'node:path';
-import { iterateJsonlBackwards, JSONL_TAIL_CHUNK_BYTES } from './session-tail.ts';
+import { BoundedLru, fileSignature, iterateJsonlBackwards, JSONL_TAIL_CHUNK_BYTES } from './session-tail.ts';
 
 const RECENT_ACTIVITY_MS = 15 * 60_000;
 
@@ -43,56 +44,190 @@ export async function hasActiveCodexTurn(file: string, sessionsDir: string, onMo
 export interface CodexTailTurn {
   id: string;
   startedAt: number;
-  messages: { role: 'user' | 'assistant'; text: string }[];
+  messages: TailMessage[];
   active: boolean;
   modifiedAt: number;
 }
 
-const MAX_TURN_BYTES = 4 * 1024 * 1024;
+interface TailMessage {
+  id?: string;
+  role: 'user' | 'assistant';
+  text: string;
+  streaming?: boolean;
+}
 
-/** A separate Codex process can report fresh metadata but an older page of turns.
- * Read only public events for the latest turn in the exact authorized rollout.
- * Never reconstruct chat from model inputs, reasoning, or tool output. */
-export async function latestCodexTurn(
-  file: string, sessionsDir: string, threadId: string, completed?: { id: string; answer: string },
-): Promise<CodexTailTurn | undefined> {
+type PublicEvent =
+  | { kind: 'start'; turn: string; at: number }
+  | { kind: 'end'; turn: string; final: string }
+  | { kind: 'barrier' }
+  | { kind: 'message' | 'delta'; turn?: string; message: TailMessage };
+
+const MAX_TURN_BYTES = 8 * 1024 * 1024;
+const MAX_TURNS = 30;
+
+// Accept only public Codex UI events. In particular, never interpret response_item
+// (model input), reasoning, developer instructions or tool results as chat.
+function publicEvent(line: string, threadId: string): PublicEvent | undefined {
+  if (!line.includes('"event_msg"')) return;
+  const entry = JSON.parse(line);
+  if (entry?.type !== 'event_msg') return;
+  const event = entry.payload;
+  if (!event || (event.thread_id && event.thread_id !== threadId)) return;
+  const turn = typeof event.turn_id === 'string' ? event.turn_id : undefined;
+  switch (event.type) {
+    case 'thread_rolled_back':
+    case 'turn_aborted':
+      return { kind: 'barrier' };
+    case 'task_started': {
+      const at = typeof event.started_at === 'number' ? event.started_at * 1000 : Date.parse(entry.timestamp);
+      return turn && Number.isFinite(at) && at > 0 && at <= Date.now() + 60_000
+        ? { kind: 'start', turn, at } : { kind: 'barrier' };
+    }
+    case 'task_complete':
+      return turn ? { kind: 'end', turn, final: typeof event.last_agent_message === 'string' ? event.last_agent_message : '' }
+        : { kind: 'barrier' };
+    case 'item_completed': {
+      const item = event.item;
+      if (!turn || !item || typeof item.id !== 'string' || !item.id || !Array.isArray(item.content)) return;
+      const user = item.type === 'UserMessage';
+      if (!user && (item.type !== 'AgentMessage' ||
+          (item.phase != null && !['commentary', 'final_answer'].includes(item.phase)))) return;
+      const text = item.content.flatMap((part: { type?: string; text?: string }) =>
+        part?.type === (user ? 'text' : 'Text') && typeof part.text === 'string' ? [part.text] : []
+      ).join(user ? '\n' : '');
+      if (text.trim()) return { kind: 'message', turn, message: { id: item.id, role: user ? 'user' : 'assistant', text } };
+      return;
+    }
+    case 'user_message':
+    case 'agent_message':
+      if (typeof event.message === 'string' && event.message.trim()) {
+        return { kind: 'message', turn, message: { role: event.type === 'user_message' ? 'user' : 'assistant', text: event.message } };
+      }
+      return;
+    case 'agent_message_delta':
+    case 'agent_message_content_delta':
+      if (typeof event.delta === 'string' && event.delta) {
+        return { kind: 'delta', turn, message: { role: 'assistant', text: event.delta,
+          ...(typeof event.item_id === 'string' ? { id: event.item_id } : {}), streaming: true } };
+      }
+  }
+}
+
+function turnMessages(events: PublicEvent[], turn: string, final: string, finished: boolean): TailMessage[] {
+  const result: TailMessage[] = [];
+  const ids = new Map<string, number>();
+  for (const event of events) {
+    if (event.kind !== 'message' && event.kind !== 'delta') continue;
+    if (event.turn && event.turn !== turn) continue;
+    const message = event.message;
+    const last = result.at(-1);
+    const slot = message.id ? ids.get(message.id) : undefined;
+    if (slot !== undefined) {
+      const known = result[slot]!;
+      if (event.kind === 'message') result[slot] = message;
+      else if (known.streaming) result[slot] = { ...known, text: known.text + message.text };
+      continue;
+    }
+    // Some releases emit a legacy event alongside the completed item.
+    if (last && last.role === message.role && (!last.id || !message.id) &&
+        (last.streaming || (Boolean(last.id) !== Boolean(message.id) && last.text === message.text))) {
+      if (event.kind === 'delta') result[result.length - 1] = { ...last, text: last.text + message.text };
+      else if (last.streaming || message.id) result[result.length - 1] = message;
+      if (message.id) ids.set(message.id, result.length - 1);
+      continue;
+    }
+    if (message.id) ids.set(message.id, result.length);
+    result.push(message);
+  }
+  const last = result.at(-1);
+  if (last?.streaming && finished) result[result.length - 1] = { ...last, text: final || last.text, streaming: false };
+  else if (final && (last?.role !== 'assistant' || last.text.trim() !== final.trim())) {
+    result.push({ role: 'assistant', text: final });
+  }
+  return result;
+}
+
+// Cache only normalized public events. Verify the previous end of file before
+// joining an append, so a rewritten rollout cannot inherit a different tail.
+interface TailCache {
+  start: number;
+  size: number;
+  signature: string;
+  boundary: string;
+  events: PublicEvent[];
+}
+const tails = new BoundedLru<string, TailCache>(16);
+
+async function readEvents(path: string, threadId: string, info: { size: number; mtimeMs: number; ino: number },
+  anchor?: string): Promise<PublicEvent[]> {
+  const key = JSON.stringify([path, info.ino, threadId, anchor]);
+  const cached = tails.get(key);
+  const signature = fileSignature(info);
+  if (cached?.signature === signature) return cached.events;
+  const reversed: PublicEvent[] = [];
+  let boundary = '';
+  let start = 0;
+  let count = 0;
+  for await (const line of iterateJsonlBackwards(path, { startOffset: info.size - MAX_TURN_BYTES, endOffset: info.size })) {
+    if (!line.text.trim()) continue;
+    if (cached && line.start === cached.start && info.size > cached.size &&
+        createHash('sha256').update(line.text).digest('hex') === cached.boundary) {
+      reversed.push(...cached.events);
+      break;
+    }
+    let event;
+    try { event = publicEvent(line.text, threadId); }
+    catch {
+      if (line.end === info.size) continue; // append in progress
+      break;
+    }
+    if (!boundary) {
+      boundary = createHash('sha256').update(line.text).digest('hex');
+      start = line.start;
+    }
+    if (!event) continue;
+    if (event.kind === 'barrier') break;
+    reversed.push(event);
+    if (event.kind === 'start' && (event.turn === anchor || ++count >= MAX_TURNS)) break;
+  }
+  let starts = 0;
+  const cut = reversed.findIndex(e => e.kind === 'start' && ++starts === MAX_TURNS);
+  if (cut !== -1) reversed.length = cut + 1;
+  if (boundary && reversed.length < 4096 && reversed.reduce((n, e) =>
+    n + ('message' in e ? e.message.text.length : e.kind === 'end' ? e.final.length : 0), 0) < 1024 * 1024) {
+    tails.set(key, { signature, start, size: info.size, boundary, events: reversed });
+  } else tails.delete(key);
+  return reversed;
+}
+
+/** Different Codex versions can see a fresh thread timestamp but omit several
+ * consecutive turns. Read through the current API page's last turn, inclusively. */
+export async function latestCodexTurns(
+  file: string, sessionsDir: string, threadId: string, anchor?: string,
+): Promise<CodexTailTurn[]> {
   try {
     const source = await rollout(file, sessionsDir);
-    if (!source || !threadId || !basename(source.path).endsWith('-' + threadId + '.jsonl')) return;
+    if (!source || !threadId || !basename(source.path).endsWith('-' + threadId + '.jsonl')) return [];
     const { path, info } = source;
-    const messages: CodexTailTurn['messages'] = [];
-    let finishedId: string | undefined;
-    let final = '';
-    for await (const line of iterateJsonlBackwards(path, {
-      startOffset: info.size - MAX_TURN_BYTES, endOffset: info.size,
-    })) {
-      if (!line.text.includes('"event_msg"')) continue;
-      let entry;
-      try { entry = JSON.parse(line.text); } catch { return; }
-      if (entry?.type !== 'event_msg') continue;
-      const event = entry.payload;
-      if (!event) continue;
-      if (event.type === 'thread_rolled_back' || event.type === 'turn_aborted') return;
-      if (event.type === 'task_complete') {
-        if (finishedId || typeof event.turn_id !== 'string' || !event.turn_id) return;
-        finishedId = event.turn_id;
-        if (typeof event.last_agent_message === 'string') final = event.last_agent_message;
-        if (completed && completed.id === finishedId && completed.answer && (!final || completed.answer.trim() === final.trim())) return;
-      } else if (event.type === 'task_started') {
-        if (typeof event.turn_id !== 'string' || !event.turn_id || (finishedId && event.turn_id !== finishedId)) return;
-        const startedAt = typeof event.started_at === 'number' ? event.started_at * 1000 : Date.parse(entry.timestamp);
-        if (!Number.isFinite(startedAt) || startedAt <= 0 || startedAt > Date.now() + 60_000) return;
-        messages.reverse();
-        if (messages[0]?.role !== 'user') return;
-        if (final && (messages.at(-1)?.role !== 'assistant' || messages.at(-1)?.text.trim() !== final.trim())) {
-          messages.push({ role: 'assistant', text: final });
+    const events = await readEvents(path, threadId, info, anchor);
+    const turns: CodexTailTurn[] = [];
+    let pending: PublicEvent[] = [];
+    let complete: Extract<PublicEvent, { kind: 'end' }> | undefined;
+    for (const event of events) {
+      if (event.kind === 'end') {
+        if (complete) break;
+        complete = event;
+      } else if (event.kind === 'start') {
+        if (complete && complete.turn !== event.turn) break;
+        const active = !complete && !turns.length && Date.now() - info.mtimeMs <= RECENT_ACTIVITY_MS;
+        const messages = turnMessages(pending.reverse(), event.turn, complete?.final ?? '', !active);
+        if (messages[0]?.role === 'user') {
+          turns.push({ id: event.turn, startedAt: event.at, messages, modifiedAt: Math.floor(info.mtimeMs), active });
         }
-        return { id: event.turn_id, startedAt, messages, modifiedAt: Math.floor(info.mtimeMs),
-          active: !finishedId && Date.now() - info.mtimeMs <= RECENT_ACTIVITY_MS };
-      } else if ((event.type === 'user_message' || event.type === 'agent_message') &&
-          typeof event.message === 'string' && event.message.trim()) {
-        messages.push({ role: event.type === 'user_message' ? 'user' : 'assistant', text: event.message });
-      }
+        pending = [];
+        complete = undefined;
+      } else pending.push(event);
     }
-  } catch { /* File rotated or inaccessible. Keep the authorized API page intact. */ }
+    return turns.reverse();
+  } catch { return []; } // Rotated or unavailable. Keep the authorized API page.
 }

@@ -237,6 +237,96 @@ test('回到会话页恢复智能体和会话，支持粘贴图片和拖入文�
   }
 });
 
+test('思考中粘贴、优先排队图片不会中断回复，结束后只发送一次并保留下一张草稿', async () => {
+  const session = { id: 'image-thread', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  const signals: AbortSignal[] = [];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const view = await renderPage('#/chat?agent=agent-2&session=image-thread', captured, true,
+    () => captured.length === 1
+      ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }))
+      : new Response('data: {"type":"done"}\n\n'),
+    () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+    (url, init) => {
+      if (url.endsWith('/turns') && init?.signal) signals.push(init.signal);
+      if (url.includes('/sessions/image-thread')) return Response.json({ session, messages: [], busy: false });
+    });
+  const { window, container, root, outDir } = view;
+  const wait = () => new Promise(resolve => setTimeout(resolve, 65));
+  try {
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    const { Simulate } = await import('react-dom/test-utils');
+    textarea.value = '继续分析';
+    Simulate.change(textarea);
+    await wait();
+    container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+    await wait();
+    const paste = (name: string) => {
+      const event = new window.Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: { files: [new window.File(['png'], name, { type: 'image/png' })] } });
+      textarea.dispatchEvent(event);
+    };
+    paste('first.png');
+    await wait();
+    assert.equal(captured.length, 1);
+    assert.ok(container.querySelector('.chat-page__thinking'));
+    container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
+    await wait();
+    container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+    await wait();
+    assert.equal(signals[0]?.aborted, false);
+    assert.equal(captured.length, 1);
+    stream.enqueue(new TextEncoder().encode('data: {"type":"delta","text":"分析还在继续"}\n\n'));
+    await wait();
+    assert.match(container.textContent ?? '', /分析还在继续/);
+    paste('next.png');
+    await wait();
+    stream.enqueue(new TextEncoder().encode('data: {"type":"done"}\n\n'));
+    await wait();
+    await wait();
+    assert.equal(captured.length, 2);
+    const sent = captured[1]?.body as { attachments: Array<{ name: string }>; sessionId: string };
+    assert.deepEqual(sent.attachments.map(item => item.name), ['first.png']);
+    assert.equal(sent.sessionId, session.id);
+    assert.ok(container.querySelector('[aria-label="移除 next.png"]'));
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('其他客户端仍在思考时，即使支持原生排队也先留住图片，空闲后再上传', async () => {
+  const session = { id: 'owner-thread', title: '外部会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  let busy = true;
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agent-2&session=owner-thread', captured, true,
+    undefined, () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+    url => url.includes('/sessions/owner-thread') ? Response.json({ session, messages: [], busy }) : undefined);
+  try {
+    const picker = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    const image = new window.File(['png'], 'picker.png', { type: 'image/png' });
+    Object.defineProperty(picker, 'files', { value: [image] });
+    picker.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const send = container.querySelector<HTMLButtonElement>('.chat-page__send')!;
+    assert.equal(send.textContent, '排队发送');
+    send.click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(captured.length, 0);
+    assert.ok(container.querySelector('.chat-queue-item'));
+    busy = false;
+    window.dispatchEvent(new window.Event('focus'));
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(captured.length, 1);
+    assert.equal((captured[0]?.body as { attachments: Array<{ name: string }> }).attachments[0]?.name, 'picker.png');
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('DSH 会话页默认显示服务端分组的完整顺序，可单独选择未分组并切回自动', async () => {
   const requested: (string | null)[] = [];
   const response = (query: URLSearchParams, url: string) => {
@@ -384,7 +474,7 @@ test('会话仅显示人工会话并按本机/远程分类，展示跨智能体�
 
 test('MessageList 日期分隔：跨天插入分隔条', async () => {
   const outDir = await compileWeb();
-  const jsdom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
+  const jsdom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { pretendToBeVisual: true });
   const { window } = jsdom;
   globalThis.window = window as unknown as Window & typeof globalThis;
   globalThis.document = window.document as unknown as Document;
@@ -545,5 +635,34 @@ test('WorkBuddy keeps the draft and model while settings are pending and after s
     root.unmount();
     window.close();
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('登录限制只拦截发送，登录后刷新显示远程额度，远端没有本机账号入口', async () => {
+  for (const scope of ['local', 'remote']) {
+    let loggedIn = false;
+    const { container, root, window, outDir } = await renderPage('#/chat', [], true, undefined,
+      () => Response.json({ items: [], canCreate: true, canSend: true, mode: 'native', accountScope: scope }),
+      (url) => url.includes('/accounts') ? Response.json({ profiles: loggedIn ? [{
+        id: 'account', label: 'user@example.org', state: 'healthy',
+        usage: { loggedIn: true, primary: { remainingPercent: 72 } },
+      }] : [] }) : undefined,
+      [{ id: 'a1', name: 'Codex', adapterType: scope === 'local' ? 'codex' : 'external', scope, enabled: true }]);
+    try {
+      const notice = container.querySelector('.chat-account-notice')!;
+      assert.match(notice.textContent!, scope === 'remote' ? /远程电脑/ : /账号池/);
+      assert.equal(notice.querySelector('a')?.getAttribute('href'), scope === 'remote' ? undefined : '#/account-usage?agentId=a1');
+      const send = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '发送')!;
+      assert.equal(send.disabled, true);
+      loggedIn = true;
+      notice.querySelector('button')!.click();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(container.querySelector('.chat-account-notice'), null);
+      assert.match(container.textContent!, /user@example.org.*72%/);
+    } finally {
+      root.unmount();
+      window.close();
+      rmSync(outDir, { recursive: true, force: true });
+    }
   }
 });

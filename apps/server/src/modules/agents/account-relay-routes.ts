@@ -38,13 +38,18 @@ import { redactSecrets } from '../secrets/crypto.ts';
 import type { RelayPolicyView } from './account-relay.ts';
 import { AccountProfileService, RelayPolicyService } from './account-relay.ts';
 import { AccountRelayError } from './account-relay-errors.ts';
-import { clearProfileUsageCache, probeProfileUsage, type ProfileUsageSnapshot } from './account-usage.ts';
+import { clearProfileUsageCache, probeProfileUsage, profileKey, type ProfileUsageSnapshot } from './account-usage.ts';
 import { activateAntigravityAccount, snapshotCurrentAntigravityAccount } from './antigravity-vault.ts';
 
+import type { SecretVault } from '../secrets/vault.ts';
+
 export interface AccountRelayRoutesDeps {
+  vault?: () => SecretVault;
   db: () => DbHandle;
   /** Profile 目录根：运行时解析，所有 profileDir 必须严格位于其内。 */
   profilesRoot: () => string;
+  /** 桌面端同设备请求：账号池与接力策略按设备保持，切换账号不丢失、不拦截。 */
+  isDesktopRequest?: (request: FastifyRequest) => boolean;
   /** team.read 查看；settings.update 新建/修改/删除/启停/重置/目录初始化。 */
   authorizeTeam?: (
     request: FastifyRequest,
@@ -158,11 +163,15 @@ export function registerAccountRelayRoutes(
     new AccountProfileService(deps.db(), { profilesRoot: deps.profilesRoot() });
   const policies = (): RelayPolicyService => new RelayPolicyService(deps.db());
 
+  const isDesktop = (request: FastifyRequest): boolean =>
+    Boolean(deps.isDesktopRequest?.(request));
+
   const authorize = (
     request: FastifyRequest,
     teamId: string,
     permission: 'team.read' | 'settings.update',
   ): void => {
+    if (isDesktop(request)) return;
     const header = headerTeam(request);
     if (header && header !== teamId) throw appError('NOT_FOUND', '资源不存在');
     deps.authorizeTeam?.(request, teamId, permission);
@@ -173,6 +182,7 @@ export function registerAccountRelayRoutes(
     policy: RelayPolicyView,
     permission: 'team.read' | 'settings.update',
   ): void => {
+    if (isDesktop(request)) return;
     const teamId =
       policy.teamId ?? (policy.projectId ? projectTeamId(deps.db(), policy.projectId) : null);
     if (teamId) {
@@ -187,10 +197,11 @@ export function registerAccountRelayRoutes(
 
   app.get('/api/account-profiles', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const query = ProfileListQuerySchema.parse(request.query ?? {});
-      const teamId = scopedTeam(request, query.teamId);
+      const teamId = desktop ? undefined : scopedTeam(request, query.teamId);
       if (teamId) authorize(request, teamId, 'team.read');
-      const visible = deps.visibleTeamIds?.(request);
+      const visible = desktop ? undefined : deps.visibleTeamIds?.(request);
       let items = profiles().list({
         agentId: query.agentId,
         provider: query.provider,
@@ -209,11 +220,27 @@ export function registerAccountRelayRoutes(
 
   app.post('/api/account-profiles', (request, reply) => {
     try {
-      const input = CreateAccountProfileSchema.parse(request.body ?? {});
-      const teamId = scopedTeam(request, input.teamId);
-      if (!teamId) throw appError('VALIDATION_ERROR', 'teamId 不能为空');
-      authorize(request, teamId, 'settings.update');
-      const created = profiles().create(input);
+      const desktop = isDesktop(request);
+      const rawBody =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? { ...(request.body as Record<string, unknown>) }
+          : {};
+      if (desktop && (typeof rawBody['teamId'] !== 'string' || !rawBody['teamId'].trim())) {
+        const agentId = typeof rawBody['agentId'] === 'string' ? rawBody['agentId'].trim() : '';
+        const agentTeam = agentId
+          ? ((deps.db().sqlite
+              .prepare('SELECT team_id AS teamId FROM agents WHERE id = ?')
+              .get(agentId) as { teamId: string | null } | undefined)?.teamId ?? null)
+          : null;
+        rawBody['teamId'] = agentTeam || headerTeam(request) || 'device-local';
+      }
+      const input = CreateAccountProfileSchema.parse(rawBody);
+      if (!desktop) {
+        const teamId = scopedTeam(request, input.teamId);
+        if (!teamId) throw appError('VALIDATION_ERROR', 'teamId 不能为空');
+        authorize(request, teamId, 'settings.update');
+      }
+      const created = profiles().create(input, { allowCrossTeamAgent: desktop });
       return reply.status(201).send(created);
     } catch (error) {
       return sendError(reply, error);
@@ -222,14 +249,17 @@ export function registerAccountRelayRoutes(
 
   app.get('/api/account-profiles/usage', async (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const rawQuery = (request.query ?? {}) as Record<string, unknown>;
       const forceRefresh = rawQuery['refresh'] === '1' || rawQuery['refresh'] === 'true';
-      const teamId = scopedTeam(request, typeof rawQuery['teamId'] === 'string' ? rawQuery['teamId'] : undefined);
+      const teamId = desktop
+        ? undefined
+        : scopedTeam(request, typeof rawQuery['teamId'] === 'string' ? rawQuery['teamId'] : undefined);
       const agentId = typeof rawQuery['agentId'] === 'string' && rawQuery['agentId'].trim()
         ? rawQuery['agentId'].trim()
         : undefined;
       if (teamId) authorize(request, teamId, 'team.read');
-      const visible = deps.visibleTeamIds?.(request);
+      const visible = desktop ? undefined : deps.visibleTeamIds?.(request);
       let items = profiles().list({
         ...(agentId ? { agentId } : {}),
         ...(teamId ? { teamId } : {}),
@@ -239,6 +269,9 @@ export function registerAccountRelayRoutes(
       const entries = await Promise.all(
         items.map(async (profile): Promise<[string, ProfileUsageSnapshot]> => {
           const row = agentStmt.get(profile.agentId) as { adapterType?: string } | undefined;
+          if (profile.billingType === 'api_key' && !profileKey(deps.vault, profile.id)) {
+            return [profile.id, { loggedIn: false, checkedAt: new Date().toISOString(), note: '请先填写 API Key' }];
+          }
           const usage = await probeProfileUsage(deps.profilesRoot(), profile, row?.adapterType, { forceRefresh });
           return [profile.id, usage];
         }),
@@ -262,10 +295,11 @@ export function registerAccountRelayRoutes(
 
   app.patch('/api/account-profiles/:id', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const { id } = IdParamsSchema.parse(request.params);
       const existing = profiles().get(id);
       authorize(request, existing.teamId, 'settings.update');
-      return reply.send(profiles().update(id, request.body ?? {}));
+      return reply.send(profiles().update(id, request.body ?? {}, { allowCrossTeamAgent: desktop }));
     } catch (error) {
       return sendError(reply, error);
     }
@@ -547,8 +581,9 @@ export function registerAccountRelayRoutes(
   // 不引入任何凭据字段；尚未产生接力事件时返回空数组。
   app.get('/api/account-relay-events', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const query = RelayEventQuerySchema.parse(request.query ?? {});
-      const teamId = scopedTeam(request, query.teamId);
+      const teamId = desktop ? query.teamId : scopedTeam(request, query.teamId);
       if (teamId) authorize(request, teamId, 'team.read');
       const clauses = ["l.action LIKE '账号接力%'"];
       const params: Array<string | number> = [];
@@ -581,7 +616,7 @@ export function registerAccountRelayRoutes(
         detail: string;
         createdAt: string;
       }>;
-      const visible = deps.visibleTeamIds?.(request);
+      const visible = desktop ? undefined : deps.visibleTeamIds?.(request);
       const items = (teamId || !visible ? rows : rows.filter((row) => visible.includes(row.teamId))).map(
         (row) => ({ ...row, detail: redactSecrets(row.detail).slice(0, 8000) }),
       );
@@ -595,10 +630,11 @@ export function registerAccountRelayRoutes(
 
   app.get('/api/relay-policies', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const query = PolicyListQuerySchema.parse(request.query ?? {});
-      const teamId = scopedTeam(request, query.teamId);
+      const teamId = desktop ? undefined : scopedTeam(request, query.teamId);
       if (teamId) authorize(request, teamId, 'team.read');
-      const visible = deps.visibleTeamIds?.(request);
+      const visible = desktop ? undefined : deps.visibleTeamIds?.(request);
       let items = policies().list({
         ...(teamId ? { teamId } : {}),
         ...(query.projectId ? { projectId: query.projectId } : {}),
@@ -615,19 +651,23 @@ export function registerAccountRelayRoutes(
 
   app.post('/api/relay-policies', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const input = CreateRelayPolicySchema.parse(request.body ?? {});
-      const requestedTeam = scopedTeam(request, input.teamId);
+      const requestedTeam = desktop ? (input.teamId?.trim() || headerTeam(request)) : scopedTeam(request, input.teamId);
       let teamId = requestedTeam;
       if (!teamId && input.projectId) {
         teamId = projectTeamId(deps.db(), input.projectId) ?? undefined;
       }
-      // 非本地模式必须能定位到一个可鉴权的团队；本地模式允许纯项目策略。
-      if (!teamId && deps.visibleTeamIds?.(request) !== undefined) {
+      // 非本地模式必须能定位到一个可鉴权的团队；桌面/本地模式允许设备级或纯项目策略。
+      if (!desktop && !teamId && deps.visibleTeamIds?.(request) !== undefined) {
         throw appError('VALIDATION_ERROR', '接力策略必须绑定团队（提供 teamId 或属于团队的项目）');
       }
-      if (requestedTeam || teamId)
+      if (!desktop && (requestedTeam || teamId))
         authorize(request, teamId ?? requestedTeam ?? '', 'settings.update');
-      const created = policies().create({ ...input, ...(teamId ? { teamId } : {}) });
+      const created = policies().create(
+        { ...input, ...(teamId ? { teamId } : {}) },
+        { allowCrossTeamCandidates: desktop },
+      );
       return reply.status(201).send(created);
     } catch (error) {
       return sendError(reply, error);
@@ -647,10 +687,13 @@ export function registerAccountRelayRoutes(
 
   app.patch('/api/relay-policies/:id', (request, reply) => {
     try {
+      const desktop = isDesktop(request);
       const { id } = IdParamsSchema.parse(request.params);
       const existing = policies().get(id);
       authorizePolicy(request, existing, 'settings.update');
-      return reply.send(policies().update(id, request.body ?? {}));
+      return reply.send(
+        policies().update(id, request.body ?? {}, { allowCrossTeamCandidates: desktop }),
+      );
     } catch (error) {
       return sendError(reply, error);
     }

@@ -15,6 +15,16 @@ import type { AccountProfileView } from './account-relay.ts';
 import { getActiveAntigravityEmail, readAntigravityVaultMeta } from './antigravity-vault.ts';
 import { resolveProfileDirectory } from './profile-directory.ts';
 
+import type { SecretVault } from '../secrets/vault.ts';
+
+export function profileKey(vault: (() => SecretVault) | undefined, id: string): string | undefined {
+  try {
+    const store = vault?.();
+    const key = store?.list('account-profile').find((entry) => entry.label === id);
+    return key && store?.resolve(key.id).trim() || undefined;
+  } catch { return undefined; }
+}
+
 const execFileAsync = promisify(execFile);
 
 export interface ProfileQuotaWindow {
@@ -177,6 +187,13 @@ function readClaudeAuth(dir: string): { accessToken: string | null; planType: st
     if (accessToken) return { accessToken, planType, accountEmail, hasAnyCred: true };
   }
   return { accessToken: null, planType: null, accountEmail: null, hasAnyCred: false };
+}
+
+// A cached quota snapshot must never keep a deleted local login alive.
+export function hasProfileLogin(dir: string, platform: string): boolean {
+  if (platform === 'codex') return readCodexAuth(dir).hasAnyCred;
+  if (platform === 'claude') return readClaudeAuth(dir).hasAnyCred;
+  return platform === 'antigravity' && Boolean(readAntigravityVaultMeta(dir));
 }
 
 function readGoogleOAuth(dir: string): { accessToken: string | null; hasAnyCred: boolean } {

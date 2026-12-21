@@ -48,7 +48,7 @@ import { registerNativeChatRoutes } from './modules/chat/native-routes.ts';
 import { registerCloudChatRoutes } from './modules/chat/cloud-routes.ts';
 import type { ChatEventBus } from './modules/chat/cloud-events.ts';
 import type { CloudChatStreamOptions } from './modules/chat/cloud-stream.ts';
-import { visibleAgentIds } from './modules/agents/visibility.ts';
+import { allDeviceAgentIds, visibleAgentIds } from './modules/agents/visibility.ts';
 import { WorkBuddyLogin } from './modules/chat/workbuddy-cli-login.ts';
 import { nativeChatProvider, safeEnv, type AgentRecord } from './modules/chat/native-sessions.ts';
 import { registerSyncRoutes } from './modules/sync/routes.ts';
@@ -532,11 +532,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     return secretVault;
   };
+  const isDesktopRequest = (request: { headers: Record<string, unknown> }): boolean =>
+    env['ELECTRON_RUN_AS_NODE'] === '1' && config.authEnabled &&
+    request.headers['x-daex-token'] === config.authToken;
   registerSecretRoutes(app, {
     vault: getSecretVault,
-    // TAN-11040：/api/keys 仍兼容旧 provider 密钥，但连接命名空间按个人/团队过滤。
+    // TAN-11040：/api/keys 仍兼容旧 provider 密钥，但连接命名空间按个人/团队过滤；
+    // 桌面端同设备请求以设备为基准保留所有连接密钥。
     connectionOwners: (request) =>
-      resolveConnectionOwner(getConnectionDb(), () => authService(), request).ownerKeys,
+      isDesktopRequest(request)
+        ? null
+        : resolveConnectionOwner(getConnectionDb(), () => authService(), request).ownerKeys,
   });
   registerProviderRoutes(app, {
     db: () => {
@@ -696,6 +702,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     service: getModelConnections,
     onUnverifiedConnection: pauseSchedulingForUnverified,
     deviceAccess: deviceAccessDeps,
+    isDesktopRequest,
   });
 
   // 模型路由（TAN-9864）：进程内单实例，配置按 mtime 热加载；网关与 /v1 入口共用。
@@ -802,9 +809,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!issueHandle) throw new Error('DB_NOT_READY');
     return issueHandle;
   };
-  const isDesktopRequest = (request: { headers: Record<string, unknown> }): boolean =>
-    env['ELECTRON_RUN_AS_NODE'] === '1' && config.authEnabled &&
-    request.headers['x-daex-token'] === config.authToken;
   installAclHook(app, { db: getIssueHandle, auth: () => authService(), isDesktopRequest });
   const requireIssueCreatePermission = (teamId: string, actor: string): void => {
     try {
@@ -824,7 +828,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       : teams;
   };
   const agentAccount = (request: FastifyRequest) => actorIdFromRequest(request, () => authService()) ?? 'local-user';
-  const requestAgentIds = (request: FastifyRequest) => visibleAgentIds(getIssueHandle(), agentAccount(request), visibleTeamIds(request));
+  const requestAgentIds = (request: FastifyRequest) =>
+    isDesktopRequest(request)
+      ? allDeviceAgentIds(getIssueHandle())
+      : visibleAgentIds(getIssueHandle(), agentAccount(request), visibleTeamIds(request));
   registerIssueRoutes(app, {
     visibleTeamIds,
     authorizeCreate: (request, teamId) => {
@@ -2314,6 +2321,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   let chatHandle: DbHandle | undefined;
   const workBuddyLogin = new WorkBuddyLogin(safeEnv({ ...env }));
   registerNativeChatRoutes(app, {
+    vault: getSecretVault,
     workBuddyLogin,
     db: getIssueHandle, isDesktopRequest, env, visibleAgentIds: requestAgentIds,
     ...(options.nativeCatalogPrewarm ? {
@@ -2685,11 +2693,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const userId = actor ?? 'local-user';
     const db = getRunHandle();
     const teams = new Map(new TeamsService(db).listTeams(userId).map((team) => [team.id, team.name]));
-    const accessibleAgents = visibleAgentIds(db, userId, [...teams.keys()]);
+    const accessibleAgents = desktop
+      ? allDeviceAgentIds(db)
+      : visibleAgentIds(db, userId, [...teams.keys()]);
     const agents = getAgentService().list().filter((agent) => accessibleAgents.has(agent.id) &&
       agent.enabled &&
-      (agent.teamIds?.length ? agent.teamIds.some((id) => teams.has(id))
-        : agent.teamId ? teams.has(agent.teamId) : desktop));
+      (desktop || (agent.teamIds?.length ? agent.teamIds.some((id) => teams.has(id))
+        : agent.teamId ? teams.has(agent.teamId) : false)));
     const managedId = desktop ? managedCodexAgent()?.id : undefined;
     if (desktop) void capabilities?.refresh(agents).catch(() => app.log.debug('自动检查稍后重试'));
     const managedReady = Boolean(managedId && agents.some(({ id }) => id === managedId) && await checkManagedMcp());
@@ -2754,7 +2764,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const userId = actor ?? 'local-user';
     const db = getRunHandle();
     const teams = new Map(new TeamsService(db).listTeams(userId).map((team) => [team.id, team.name]));
-    const visible = visibleAgentIds(db, userId, [...teams.keys()]);
+    const visible = desktop
+      ? allDeviceAgentIds(db)
+      : visibleAgentIds(db, userId, [...teams.keys()]);
     const ids = (body.ids ?? [...visible]).filter((id) => visible.has(id));
     const snapshots = await getMcpPatrol().checkMany(ids, 'manual');
     return reply.header('cache-control', 'no-store').send({
@@ -2793,7 +2805,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const userId = actor ?? 'local-user';
     const db = getRunHandle();
     const teams = new Map(new TeamsService(db).listTeams(userId).map((team) => [team.id, team.name]));
-    const visible = visibleAgentIds(db, userId, [...teams.keys()]);
+    const visible = desktop
+      ? allDeviceAgentIds(db)
+      : visibleAgentIds(db, userId, [...teams.keys()]);
     if (!visible.has(request.params.id)) throw appError('NOT_FOUND', '智能体不存在');
     const agent = getAgentService().get(request.params.id);
     if (agent.deviceId || agent.scope === 'remote') {
@@ -2886,7 +2900,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!isDesktopRequest(request)) throw appError('FORBIDDEN', '请在本机桌面端执行修复');
     const db = getRunHandle();
     const userId = actorIdFromRequest(request, () => authService()) ?? 'local-user';
-    const visible = visibleAgentIds(db, userId, new TeamsService(db).listTeams(userId).map((team) => team.id));
+    const visible = allDeviceAgentIds(db);
     if (!visible.has(request.params.id)) throw appError('NOT_FOUND', '智能体不存在');
     const agent = getAgentService().get(request.params.id);
     if (!agent.enabled) throw appError('VALIDATION_ERROR', '智能体已停用，请先启用');
@@ -2924,6 +2938,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
     },
     accountId: agentAccount,
+    isDesktopRequest,
     visibleAgentIds: requestAgentIds,
     canDetectInstalled: (request) =>
       ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.ip) &&
@@ -3037,8 +3052,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
   };
   registerAccountRelayRoutes(app, {
+    vault: getSecretVault,
     db: getIssueHandle,
     profilesRoot: accountRelayProfilesRoot,
+    isDesktopRequest,
     authorizeTeam: authorizeAccountRelayTeam,
     visibleTeamIds,
   });
@@ -3125,9 +3142,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
     },
     filter: (request, items) => {
+      const desktop = isDesktopRequest(request);
       const allowed = requestAgentIds(request);
       const query = request.query as { teamId?: string; deviceId?: string };
-      const teams = visibleTeamIds(request);
+      const teams = desktop ? undefined : visibleTeamIds(request);
       // SSE 广播定时器也会调用本过滤器；越权查询返回空集而不是抛错，避免后台定时器崩溃。
       if (query.teamId && teams && !teams.includes(query.teamId)) return [];
       let deviceAgentIds: Set<string> | null = null;
@@ -4020,6 +4038,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     delegation: getMcpDelegation,
     onMcpConnect: seedMcpDelegationMemory,
     discoverLocalSources: options.localMemorySources,
+    isDesktopRequest,
     accountId: agentAccount,
     authorizePersonal: (request) => {
       const actor = actorIdFromRequest(request, () => authService());

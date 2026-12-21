@@ -159,6 +159,17 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     return this.run(input);
   }
 
+  /** Daxe stores Claude's native session id independently of the short-lived run. */
+  async runChat(input: AgentRunInput, sessionId?: string) {
+    if (sessionId && !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) throw new Error('无效的 Claude 会话 ID');
+    try {
+      const result = await this.run(input, sessionId);
+      return { ...result, sessionId: this.sessions.get(input.runId) };
+    } finally {
+      this.sessions.delete(input.runId);
+    }
+  }
+
   async resume(runId: string, _lastEventId: number, input: AgentRunInput): Promise<AgentRunResult> {
     const sessionId = this.sessions.get(runId);
     if (!sessionId) throw new Error(`没有可 resume 的 Claude session: ${runId}`);

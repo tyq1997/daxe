@@ -415,6 +415,11 @@ function NativeWorkspace({
   const focusedPane = layout.panes[layout.focusedIndex] ?? layout.panes[0];
   const focusedAgentId = focusedPane?.agentId ?? agentId;
   const focusedAgentInfo = infoByAgent[focusedAgentId];
+  const [accountReadyFor, setAccountReadyFor] = useState('');
+  const onAccountBlocked = useCallback((id: string, blocked: boolean) => {
+    setAccountReadyFor(blocked ? '' : id);
+  }, []);
+  const accountBlocked = Boolean(focusedAgentInfo?.accountScope && accountReadyFor !== focusedAgentId);
 
   const fetchAgentSessions = useCallback(
     async (targetAgentId: string, signal?: AbortSignal, background = false) => {
@@ -850,7 +855,7 @@ function NativeWorkspace({
   };
 
   const newSession = async () => {
-    if (sessionCreation.current) return;
+    if (sessionCreation.current || accountBlocked) return;
     const targetPane = layoutRef.current.panes[layoutRef.current.focusedIndex] ?? layoutRef.current.panes[0];
     const targetAgentId = targetPane?.agentId ?? agentId;
     const targetInfo = infoByAgent[targetAgentId];
@@ -869,16 +874,19 @@ function NativeWorkspace({
     sessionCreation.current = controller;
     setCreatingSession(true);
     try {
+      const profileId = targetInfo.accountScope === 'local'
+        ? readChatDraft('daxe.native-chat.' + targetAgentId + '.accountProfile:' + (targetPane?.sessionId || 'new')) : '';
       const { session, settings: options } = await api.post<{
         session: NativeSession;
         settings: NativeSettings;
       }>(
         `/api/chat/native/${encodeURIComponent(targetAgentId)}/sessions`,
-        targetCwd ? { cwd: targetCwd } : {},
+        { ...(targetCwd ? { cwd: targetCwd } : {}), ...(profileId ? { accountProfileId: profileId } : {}) },
         { signal: controller.signal },
       );
       if (!alive.current || controller.signal.aborted) return;
       const targetStorage = `daxe.native-chat.${targetAgentId}.`;
+      if (profileId) writeChatDraft(targetStorage + 'accountProfile:' + session.id, profileId);
       if (targetPane && !targetPane.sessionId) {
         const oldDraftKey = `${targetStorage}draft.new:${targetPane.paneId}`;
         const newDraftKey = `${targetStorage}draft.thread:${session.id}`;
@@ -1155,7 +1163,7 @@ function NativeWorkspace({
               className="chat-page__new"
               type="button"
               onClick={() => void newSession()}
-              disabled={creatingSession}
+              disabled={creatingSession || accountBlocked}
             >
               {creatingSession ? '正在新建…' : '＋ 新建'}
             </button>
@@ -1572,6 +1580,7 @@ function NativeWorkspace({
                   agents={agents}
                   scope={scope}
                   teamId={teamId}
+                  onAccountBlocked={onAccountBlocked}
                   sharedInfo={paneAgentKnown ? paneInfo : undefined}
                   usesSharedInfo={paneAgentKnown}
                   sharedChecking={paneAgentKnown ? checking : false}

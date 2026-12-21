@@ -230,9 +230,12 @@ export class AccountProfileService {
     return mapProfileRow(this.row(id));
   }
 
-  create(raw: CreateAccountProfileInput | unknown): AccountProfileView {
+  create(
+    raw: CreateAccountProfileInput | unknown,
+    options: { allowCrossTeamAgent?: boolean } = {},
+  ): AccountProfileView {
     const input = CreateAccountProfileSchema.parse(raw);
-    this.assertAgentInTeam(input.agentId, input.teamId);
+    this.assertAgentInTeam(input.agentId, input.teamId, options.allowCrossTeamAgent);
     const resolved = resolveProfileDirectory(this.options.profilesRoot, input.profileDir);
     this.assertNoDirectoryOverlap(resolved, null);
 
@@ -274,13 +277,17 @@ export class AccountProfileService {
     return this.get(id);
   }
 
-  update(id: string, raw: unknown): AccountProfileView {
+  update(
+    id: string,
+    raw: unknown,
+    options: { allowCrossTeamAgent?: boolean } = {},
+  ): AccountProfileView {
     const input = UpdateAccountProfileSchema.parse(raw);
     const currentRow = this.row(id);
     const current = mapProfileRow(currentRow);
 
     if (input.agentId !== undefined && input.agentId !== current.agentId) {
-      this.assertAgentInTeam(input.agentId, current.teamId);
+      this.assertAgentInTeam(input.agentId, current.teamId, options.allowCrossTeamAgent);
     }
     const nextProfileDir =
       input.profileDir !== undefined ? input.profileDir.trim() : currentRow.profile_dir;
@@ -449,11 +456,16 @@ export class AccountProfileService {
     };
   }
 
-  private assertAgentInTeam(agentId: string, teamId: string): void {
+  private assertAgentInTeam(
+    agentId: string,
+    teamId: string,
+    allowCrossTeamAgent = false,
+  ): void {
     const agent = this.handle.sqlite
       .prepare('SELECT id, team_id AS teamId FROM agents WHERE id = ?')
       .get(agentId) as AgentTeamRow | undefined;
     if (!agent) throw new AccountRelayError('AGENT_NOT_FOUND', '智能体不存在', 404);
+    if (allowCrossTeamAgent) return;
     if (agent.teamId === teamId) return;
     const membership = this.handle.sqlite
       .prepare('SELECT 1 AS ok FROM agent_team_memberships WHERE agent_id = ? AND team_id = ?')
@@ -559,14 +571,22 @@ export class RelayPolicyService {
     return this.toView(this.row(id));
   }
 
-  create(raw: CreateRelayPolicyInput | unknown): RelayPolicyView {
+  create(
+    raw: CreateRelayPolicyInput | unknown,
+    options: { allowCrossTeamCandidates?: boolean } = {},
+  ): RelayPolicyView {
     const input = CreateRelayPolicySchema.parse(raw);
     let teamId = input.teamId ?? null;
     const projectId = input.projectId ?? null;
     if (!teamId && projectId) teamId = this.teamOfProject(projectId);
 
     const candidates = input.candidates;
-    const billingProfiles = this.assertCandidatesBelong(candidates, teamId, projectId);
+    const billingProfiles = this.assertCandidatesBelong(
+      candidates,
+      teamId,
+      projectId,
+      options.allowCrossTeamCandidates,
+    );
     const effectiveMax = effectiveMaxConcurrentPerVendor(
       { candidates, maxConcurrentPerVendor: input.maxConcurrentPerVendor },
       billingProfiles,
@@ -597,14 +617,23 @@ export class RelayPolicyService {
     return this.get(id);
   }
 
-  update(id: string, raw: unknown): RelayPolicyView {
+  update(
+    id: string,
+    raw: unknown,
+    options: { allowCrossTeamCandidates?: boolean } = {},
+  ): RelayPolicyView {
     const input = UpdateRelayPolicySchema.parse(raw);
     const current = this.row(id);
     const merged = mapPolicyRow(current);
 
     const candidates = input.candidates ?? merged.candidates;
     if (input.candidates !== undefined) {
-      this.assertCandidatesBelong(candidates, merged.teamId, merged.projectId);
+      this.assertCandidatesBelong(
+        candidates,
+        merged.teamId,
+        merged.projectId,
+        options.allowCrossTeamCandidates,
+      );
     }
     const billingProfiles = this.profilesBilling();
     const effectiveMax = effectiveMaxConcurrentPerVendor(
@@ -704,6 +733,7 @@ export class RelayPolicyService {
     candidates: readonly string[],
     teamId: string | null,
     projectId: string | null,
+    allowCrossTeamCandidates = false,
   ): ProfileBillingRow[] {
     const profiles = this.profilesBilling();
     const placeholders = candidates.map(() => '?').join(', ');
@@ -717,9 +747,9 @@ export class RelayPolicyService {
             .all(...candidates) as Array<{ id: string; teamId: string; billingType: BillingType }>);
     const found = new Map(rows.map((row) => [row.id, row] as const));
     let allowedTeams: Set<string> | null = null;
-    if (teamId) {
+    if (!allowCrossTeamCandidates && teamId) {
       allowedTeams = new Set([teamId]);
-    } else if (projectId) {
+    } else if (!allowCrossTeamCandidates && projectId) {
       const teams = new Set<string>();
       try {
         const owned = this.handle.sqlite

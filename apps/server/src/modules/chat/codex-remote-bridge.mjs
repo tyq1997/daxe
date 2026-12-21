@@ -1045,10 +1045,43 @@ function inspectAuthFile(home) {
         ['access_token', 'refresh_token', 'id_token'].some(key => typeof tokens[key] === 'string' && tokens[key].trim())) {
       return 'valid';
     }
-    const custom = Object.entries(parsed).filter(([key, value]) =>
-      key !== 'auth_mode' && key !== 'last_refresh' && typeof value === 'string' && value.trim());
-    return custom.length ? 'valid' : 'invalid';
+    return 'invalid';
   } catch { return 'invalid'; }
+}
+
+// Only the official usage endpoint receives the token. The bridge sends a small
+// allowlisted projection to Daxe, never the auth file or the raw API response.
+export async function codexAccountUsage(home, request = globalThis.fetch) {
+  const usage = { checkedAt: new Date().toISOString() };
+  try {
+    const file = join(home, 'auth.json');
+    if (!lstatSync(file).isFile()) return usage;
+    const { tokens, OPENAI_API_KEY } = JSON.parse(readFileSync(file, 'utf8'));
+    if (!tokens?.access_token) return OPENAI_API_KEY ? { ...usage, planType: 'API Key' } : usage;
+    try {
+      const claims = JSON.parse(Buffer.from(tokens.id_token.split('.')[1], 'base64url').toString());
+      if (typeof claims.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(claims.email)) usage.accountEmail = claims.email;
+    } catch { /* keychain and older clients may omit id_token */ }
+    const headers = { Authorization: 'Bearer ' + tokens.access_token, 'User-Agent': 'codex-cli' };
+    if (tokens.account_id) headers['ChatGPT-Account-Id'] = tokens.account_id;
+    const response = await request('https://chatgpt.com/backend-api/wham/usage', {
+      headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 401) return null;
+    if (!response.ok) return usage;
+    const body = await response.json();
+    if (typeof body.plan_type === 'string' && /^[a-z0-9 _-]{1,32}$/i.test(body.plan_type)) usage.planType = body.plan_type;
+    for (const [key, label, seconds] of [['primary', '5h', 18000], ['secondary', 'weekly', 604800]]) {
+      const row = body.rate_limit?.[key + '_window'];
+      if (!Number.isFinite(row?.used_percent)) continue;
+      const reset = Number.isFinite(row.reset_at) ? row.reset_at * 1000 : Date.now() + row.reset_after_seconds * 1000;
+      usage[key] = {
+        label, remainingPercent: Math.max(0, Math.min(100, Math.round(100 - row.used_percent))),
+        windowSeconds: row.limit_window_seconds || seconds, resetAt: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
+      };
+    }
+  } catch { /* unavailable quota does not invalidate CLI authentication */ }
+  return usage;
 }
 
 function loginStatusVerdict(result) {
@@ -1213,7 +1246,7 @@ export async function probeCodex(config = {}, options = {}) {
   const authFile = inspectAuthFile(home);
   const apiKey = typeof env.OPENAI_API_KEY === 'string' && env.OPENAI_API_KEY.trim().length > 0;
   const statusIn = loginStatusVerdict(statusResult);
-  const authState = statusIn || apiKey || authFile === 'valid' ? 'signed-in' : 'signed-out';
+  const authState = statusIn || apiKey || ((statusResult.error || statusResult.timedOut) && authFile === 'valid') ? 'signed-in' : 'signed-out';
   let authDetail;
   if (authState === 'signed-in') {
     authDetail = apiKey && authFile !== 'valid' && !statusIn ? '已配置 OPENAI_API_KEY' : '已登录';
@@ -1501,6 +1534,7 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
       bridge: 'codex',
       bridgeVersion: BRIDGE_VERSION,
       authState: authInfo.authState,
+      accountUsage: authInfo.accountUsage,
       models: authInfo.models,
     };
     if (authInfo.version) body.codexVersion = authInfo.version;
@@ -1517,6 +1551,7 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
   function pollExtras() {
     const extras = {
       authState: authInfo.authState,
+      accountUsage: authInfo.accountUsage,
       models: authInfo.models,
     };
     if (authInfo.version) extras.codexVersion = authInfo.version;
@@ -1717,6 +1752,15 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
         models: authInfo.models, currentModel: authInfo.currentModel,
       });
       authInfo = next;
+      if (next.authState === 'signed-in') {
+        const home = codexEnvironment(config, env).CODEX_HOME;
+        void codexAccountUsage(home, options.usageFetch).then((usage) => {
+          if (stopped || authInfo !== next) return;
+          if (usage === null) next.authState = 'signed-out';
+          else next.accountUsage = usage;
+          if (ready) void sendPresence(config);
+        });
+      }
       lastProbeAt = Date.now();
       const after = JSON.stringify({
         authState: authInfo.authState, version: authInfo.version,
@@ -1824,6 +1868,12 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
       try {
         await post(config, 'chat/accept', { id: message.id, sessionId: message.sessionId }, fetchImpl);
       } catch { /* optional endpoint; older hosts have no chat/accept */ }
+      const login = await probeCodex(config, { env, spawnImpl, resolveCommand, baseDir: config.configDir });
+      if (login.authState !== 'signed-in' || authInfo.authState !== 'signed-in') {
+        if (login.authState !== 'signed-in') authInfo = login;
+        void sendPresence(config);
+        throw new Error('请先在远程电脑上登录 Codex');
+      }
       let cwd = config.cwd;
       remoteGit = message.remoteGit && message.remoteGit.remoteUrl ? message.remoteGit : null;
       if (remoteGit) {

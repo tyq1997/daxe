@@ -110,7 +110,7 @@ test('状态与预设仅在读取集合时不匹配实例', () => {
 });
 
 for (const mode of ['web', 'desktop']) {
-  test(`智能体集合（${mode}）：按所选团队读状态与预设，保留实例和个人入口权限`, async (t) => {
+  test(`智能体集合（${mode}）：web 按团队隔离，desktop 同设备切换团队/账号保持不变`, async (t) => {
     const { app, handle, token } = await setup(t, {
       NODE_ENV: 'production', DAEX_AUTH_SECRET: SECRET, ELECTRON_RUN_AS_NODE: mode === 'desktop' ? '1' : '0',
     });
@@ -139,18 +139,29 @@ for (const mode of ['web', 'desktop']) {
     const presets = await get('/presets', 'member', 'team-1');
     assert.equal(presets.statusCode, 200, presets.body);
     assert.deepEqual(presets.json().items, AGENT_PRESETS);
-    const empty = await get('/status', 'member', 'team-2');
-    assert.equal(empty.statusCode, 200, empty.body);
-    assert.deepEqual(empty.json(), { items: [], counts: { offline: 0, idle: 0, working: 0, error: 0, paused: 0 } });
-    assert.deepEqual((await get('', 'member', 'team-2')).json().items, []);
-    for (const path of ['/status', '/presets']) {
-      assert.equal((await get(path, 'other', 'team-1')).statusCode, 403);
-      assert.equal((await get(path, 'member')).statusCode, mode === 'desktop' ? 200 : 400);
-      assert.equal((await app.inject({ url: '/api/agents' + path, headers: { ...headers, 'x-daex-team': 'team-1' } })).statusCode, 401);
+    const team2Status = await get('/status', 'member', 'team-2');
+    assert.equal(team2Status.statusCode, 200, team2Status.body);
+    if (mode === 'web') {
+      assert.deepEqual(team2Status.json(), { items: [], counts: { offline: 0, idle: 0, working: 0, error: 0, paused: 0 } });
+      assert.deepEqual((await get('', 'member', 'team-2')).json().items, []);
+      for (const path of ['/status', '/presets']) {
+        assert.equal((await get(path, 'other', 'team-1')).statusCode, 403);
+        assert.equal((await get(path, 'member')).statusCode, 400);
+        assert.equal((await app.inject({ url: '/api/agents' + path, headers: { ...headers, 'x-daex-team': 'team-1' } })).statusCode, 401);
+      }
+      assert.equal((await get('/' + id, 'member', 'team-1')).statusCode, 200);
+      assert.equal((await get('/' + id, 'other', 'team-1')).statusCode, 403);
+      assert.equal((await get('/unknown-instance', 'member', 'team-1')).statusCode, 404);
+    } else {
+      // 桌面同设备以设备为基准：切换团队或账号后，本设备智能体与状态保持可见可用。
+      assert.deepEqual(team2Status.json().items.map((item: { agentId: string }) => item.agentId), [id]);
+      assert.deepEqual((await get('', 'member', 'team-2')).json().items.map((item: { id: string }) => item.id), [id]);
+      assert.deepEqual((await get('', 'other', 'team-2')).json().items.map((item: { id: string }) => item.id), [id]);
+      assert.equal((await get('/' + id, 'other', 'team-2')).statusCode, 200);
+      assert.equal((await get('/status', 'member')).statusCode, 200);
+      assert.equal((await get('/presets', 'member')).statusCode, 200);
+      assert.equal((await get('/unknown-instance', 'member', 'team-1')).statusCode, 404);
     }
-    assert.equal((await get('/' + id, 'member', 'team-1')).statusCode, 200);
-    assert.equal((await get('/' + id, 'other', 'team-1')).statusCode, 403);
-    assert.equal((await get('/unknown-instance', 'member', 'team-1')).statusCode, 404);
   });
 }
 

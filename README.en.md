@@ -1,16 +1,17 @@
-# Daxe · Multiple agents, connected devices and shared memory
+# Daxe — Local-First Multi-Agent Collaboration Workbench
 
 <p align="center">
   <img src="apps/web/src/assets/brand/daxe.svg" width="72" height="72" alt="Daxe Logo" />
 </p>
 
 <p align="center">
-  <strong>Give agents on different machines the project context they need to work together.</strong>
+  <strong>Multi-Device · Multi-Agent · Multi-Account · Local-First · Built-In SQLite Hybrid Memory · Unattended Auto-Patrol</strong>
 </p>
 
 <p align="center">
   <a href="README.md">中文 / Bilingual README</a> ·
-  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/user-guide.md">User Guide</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
   <a href="LICENSE">AGPL-3.0 License</a>
 </p>
 
@@ -18,53 +19,38 @@
 
 ## Overview
 
-**Daxe is a local-first workspace for AI agents running on different machines.** Ask Codex to change the code on your laptop, run regression tests with DSH on a cloud PC, and have WorkBuddy review the results against the same acceptance criteria. Follow the issues, conversations, diffs and test reports in one place.
+**Daxe** is a **local-first, multi-device, multi-agent, and multi-account engineering workbench** combining an **Electron desktop shell**, a **React 19 + Tailwind CSS v4 web workspace**, a **Fastify 5 + SQLite backend**, and a **unified MCP & adapter control plane**.
 
-[Website](https://www.daxe.online/) · [Windows download](https://www.daxe.online/#download) · [GitHub](https://github.com/tyq1997/daxe) · [Gitee](https://gitee.com/Tanyongquan/daxe)
+Instead of scattering tasks across isolated terminal tabs, machines, and accounts, Daxe connects **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote-device / cloud-PC agents onto a single Linear-style project board—supporting split-pane native chat, AI-assisted issue planning, unattended automated patrol execution, isolated Git worktree delivery, a **built-in lightweight SQLite hybrid memory engine (FTS5 + vector RRF + controllable Deriver)**, and an upcoming **multi-account relay** workflow.
 
-## A handoff across devices
+> License: **AGPL-3.0** · Website: <https://www.daxe.online>
 
-> A customer loses connectivity at checkout and submits again. How do we make sure only one order is created?
+## Core Capabilities
 
-| Agent | Device | Handoff |
-| --- | --- | --- |
-| Codex | Local workstation | Reuse the request ID on retries. Record the rule in project memory so that one request ID always maps to one order. |
-| DSH | Cloud PC | Check out the change, look up the rule, test reconnects and double clicks, and attach the results to the issue. |
-| WorkBuddy | Laptop | Review the diff and test report against the shared criteria and flag missing cases. |
+### 1. Multi-Device, Multi-Agent & Multi-Account Hub
+- **Multi-Agent**: Supports **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, OpenClaw, SuperAgent**, custom CLIs, and remote Workers with 6-dimension real-time diagnostics and independent one-click repair.
+- **Multi-Device**: **LAN-First + End-to-End Encrypted Cloud Relay** connects your local workstation, remote servers, cloud PCs, and mobile companion with automatic encrypted Git credential sync and idempotent receipts.
+- **Multi-Account & Account Relay (In Progress)**: Profile-isolated multi-account pools for subscription CLIs and pay-as-you-go API keys, designed for safe automatic quota relay (`cross-tool → same-vendor → API key fallback`) with per-vendor serial locks and 403 risk circuit breakers.
 
-## What you can do
+### 2. Unified Split-Pane Native Chat
+- Separates **Manual Sessions** and **Patrol Sessions** across all agents in one unified sidebar with official brand icons, pin/archive/rename, and instant agent switching.
+- Supports **Single, 1×2 Split, and 2×2 Grid** concurrent SSE streams without cross-talk, drag-and-drop session loading, active-pane focus highlights, image paste/drop, and per-turn memory write toggles.
 
-- **Split work between agents.** Edit the proposed issues, dependencies and assignments before creating them. Dispatch manually or start a patrol to run independent issues in parallel and wait for prerequisites. Check chat, execution and MCP availability separately for each agent.
-- **Connect machines.** Remote bridges are available for Codex, DSH, WorkBuddy, Antigravity and TRAE. Daxe tries a direct LAN connection first and can fall back to a configured cloud relay. Keep the controlling desktop and remote bridge online, with the repository and tools available on the target machine.
-- **Share memory by permission.** Keep personal preferences, project decisions and team knowledge in their respective scopes. Authorized agents can use the Daxe MCP tools `save_team_memory` and `search_team_memory` to record and retrieve relevant decisions across sessions without sharing entire conversations.
-- **Search locally.** SQLite FTS5 provides full-text search out of the box. Configure an embedding model for hybrid retrieval or a language model to extract durable facts. If you choose an external model service, it receives the relevant text.
-- **Review the work.** Follow agents in split panes and inspect the queue, logs, Git diffs and deliverables. Use separate Git worktrees for code changes, pause and resume blocked work, and track time, token usage and costs by project and model.
+### 3. Linear-Style Issue Tracking & Adaptive Smart Planning
+- Full workflow for teams, projects, milestones (auto-grouped when 100% completed), issue states, `blocks` dependencies, labels, and comments.
+- **Smart Issues**: streams live planning progress over SSE, parses uploaded docs/images, and enriches candidate models with **capability tiers (`high`/`medium`/`low`) + historical first-pass rate, average duration, and cost** so weaker models receive finer-grained subtasks while stronger models can consolidate related changes.
 
-![Illustration of the Daxe execution queue and code review](docs/public/workbench.svg)
+### 4. Unattended Auto-Patrol & Git Worktree Delivery
+- Topological DAG scheduling with configurable team/device concurrency caps and dynamic backpressure.
+- Executes each issue in an isolated **Git worktree** or managed clone, backed by verification caching, baseline failure diagnosis & auto-repair, and automated blocker recovery.
+- **Execution Workbench**: file-level Git diff viewer, inline code comments routed back for rework, structured test reports, merge records, and one-click rollback.
 
-## Continuous learning (planned)
-
-When one agent fixes duplicate task pickup, the next agent working on reconnects could reuse the verified fix and its regression test. Daxe would draw on existing delivery summaries and review outcomes, with links back to the evidence. Users could correct or disable individual lessons.
-
-The feature would be off by default. **Standard** would be the initial mode after opt-in. Light would use local rules only. Standard would reuse summaries automatically and require confirmation for a separate model call. Deep could batch new evidence during idle time with separate permission and within the user's budget. Sending data to an external service would require explicit permission.
-
-**Planning estimates only. No benchmark results are available yet.** The baseline is comparable work of the same quality with learning turned off. Results may vary by model, task repetition and quality of prior lessons. Token usage could increase.
-
-| Metric | Light | Standard | Deep |
-| :--- | ---: | ---: | ---: |
-| Additional token usage | 0–2% | 1–5% | 5–15% |
-| Reduction in repeated work | 5–10% | 15–30% | 20–40% |
-| Fewer rework cycles | 3–8% | 10–25% | 15–35% |
-| Fewer manual interventions | 5–10% | 15–30% | 20–40% |
-| Productivity gain | 3–8% | 10–25% | 15–35% |
-| **Estimated net token savings** | **0–5%** | **5–20%** | **0–25%** |
-| Risk of a net loss | Low | Lower | Higher |
-
-Net savings would compare total tokens per equivalent delivery, including learning overhead. The percentages overlap and cannot be added. For example, 120,000 tokens with learning off and 99,000 with learning on would imply 17.5% net savings. These numbers are illustrative.
-
-The planned dashboard would report measured costs separately from estimated benefits. With too little evidence it would withhold a verdict. If comparable tasks repeatedly cost more without clear gains in quality or speed, Daxe would shorten context, then pause automatic analysis and eventually stop inserting new lessons. Users could inspect the reason and resume manually.
-
-[Explore the roadmap on the Daxe website](https://www.daxe.online/#learning)
+### 5. Built-In Lightweight SQLite Hybrid Memory, MCP & Cost Analytics
+- **Zero WSL2 / Docker (~30–50 MB RAM)**: Daxe Memory uses the built-in SQLite engine.
+  - **FTS5 + Float32 Vector RRF Hybrid Retrieval**: Zero-config SQLite FTS5 full-text recall (with CJK bigram tokenization) out of the box; configure any OpenAI-compatible Embedding API to store compressed `Float32` vectors and rank with **FTS5 + cosine similarity RRF fusion**.
+  - **Controllable Lightweight Deep Profile Deriver**: Idle, low-priority single-concurrency distillation triggered by accumulated message thresholds, extracting long-term facts, project conventions, and user preferences with near-0% idle CPU.
+- Built-in `daxe` MCP supports cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, knowledge base search, and team/common memory.
+- Tracks per-model **completed count, first-pass rate, average duration, token consumption, and CNY cost** with team budget guards and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
 
 ## Architecture
 
@@ -98,11 +84,11 @@ flowchart LR
 
 ## Quick Start
 
-**Requirements**: Node.js **≥ 22.13** and `pnpm` 10.
+**Requirements**: Node.js **≥ 22.13** (built-in `node:sqlite`) and `pnpm` 10.
 
 ```bash
-git clone https://github.com/tyq1997/daxe.git
-cd daxe
+git clone https://gitee.com/Tanyongquan/daex.git
+cd daex
 corepack enable
 pnpm install --frozen-lockfile
 pnpm db:migrate
@@ -134,7 +120,7 @@ packages/
   mcp-server/       # Daxe MCP server implementation
   device-agent/     # Remote device bridge agent
   installer/        # Environment detection & dependency installer
-docs/               # Public overview and workbench illustration
+docs/               # Architecture, ADRs, user guide, and agent integration docs
 ```
 
 ## License

@@ -1,3 +1,4 @@
+import { recordRemoteAccount, remoteAccountSchema } from '../chat/remote-account.ts';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -77,6 +78,7 @@ interface Options {
   authorizeTeam: (request: FastifyRequest, teamId: string, permission: 'team.read' | 'settings.update' | 'issue.write') => string;
   authorizePersonal?: (request: FastifyRequest) => string;
   authorizeCommon?: (request: FastifyRequest) => string;
+  isDesktopRequest?: (request: FastifyRequest) => boolean;
   accountId?: (request: FastifyRequest) => string;
   /** 仅显式信任反向代理时才接受 x-forwarded-proto: https。 */
   trustForwardedProto?: boolean;
@@ -190,10 +192,11 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   const AgentId = z.object({ id: Id }).strict();
   const authorizeKeys = (request: FastifyRequest): string => {
     const { id } = parseInput(AgentId, request.params);
+    const desktop = Boolean(deps.isDesktopRequest?.(request));
     const agent = deps.db().sqlite.prepare("SELECT team_id AS teamId FROM agents WHERE id = ? AND adapter_type = 'external'")
-      .get(id) as { teamId: string } | undefined;
-    if (!agent?.teamId) throw appError('NOT_FOUND', '外部 Agent 不存在');
-    deps.authorizeTeam(request, agent.teamId, 'settings.update');
+      .get(id) as { teamId: string | null } | undefined;
+    if (!agent || (!desktop && !agent.teamId)) throw appError('NOT_FOUND', '外部 Agent 不存在');
+    if (!desktop && agent.teamId) deps.authorizeTeam(request, agent.teamId, 'settings.update');
     // 兼容旧数据：签发连接密钥时补齐记忆绑定，不覆盖已有的停用状态。
     deps.connections.ensure(id);
     return id;
@@ -204,6 +207,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   };
   const memoryAgent = (request: FastifyRequest, permission: 'team.read' | 'settings.update') => {
     const { id } = parseInput(AgentId, request.params);
+    const desktop = Boolean(deps.isDesktopRequest?.(request));
     const agent = deps.db().sqlite.prepare(
       `SELECT id, owner_user_id AS ownerId, team_id AS teamId, platform_id AS platformId, adapter_type AS adapterType
          FROM agents WHERE id = ?`,
@@ -211,8 +215,12 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     if (!agent) throw appError('NOT_FOUND', 'Agent 不存在');
     if (!agent.teamId) {
       const actor = personalOwner(request);
-      if (actor !== agent.ownerId) throw appError('NOT_FOUND', 'Agent 不存在');
+      if (!desktop && actor !== agent.ownerId) throw appError('NOT_FOUND', 'Agent 不存在');
       return { ...agent, teamId: personalMemoryWorkspace(actor), actor };
+    }
+    if (desktop) {
+      const actor = deps.accountId?.(request) ?? 'local-user';
+      return { ...agent, teamId: agent.teamId, actor };
     }
     const actor = deps.authorizeTeam(request, agent.teamId, permission);
     return { ...agent, teamId: agent.teamId, actor };
@@ -686,6 +694,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
   });
   /** TAN-11237/11244：统一接收 WorkBuddy / Codex / Antigravity / Trae 心跳与 auth/status 上报。 */
   const RemoteBridgeReportSchema = z.object({
+    accountUsage: remoteAccountSchema,
     bridge: z.string().max(32).optional(),
     platform: z.string().max(32).optional(),
     authState: z.string().trim().max(64).optional(),
@@ -742,7 +751,10 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       efforts: data.efforts,
     };
     if (hasRemoteBridgeReport(report)) {
-      saveRemoteBridgeReport(deps.db(), agentId, platform, report);
+      const saved = saveRemoteBridgeReport(deps.db(), agentId, platform, report);
+      if (platform === 'codex' || platform === 'antigravity') {
+        recordRemoteAccount(deps.db(), agentId, platform, saved.authState === 'signed-in', data.accountUsage);
+      }
     }
     return platform;
   };

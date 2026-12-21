@@ -106,7 +106,7 @@ async function main() {
 
     const resumeAt = args.indexOf('resume');
     const resumed = resumeAt >= 0;
-    const threadId = resumed ? args[resumeAt + 1] : (process.env.MOCK_THREAD_ID || '11111111-1111-4111-8111-111111111111');
+    const threadId = resumed ? args.at(-2) : (process.env.MOCK_THREAD_ID || '11111111-1111-4111-8111-111111111111');
     const emit = value => console.log(JSON.stringify(value));
     emit({ type: 'thread.started', thread_id: threadId });
     emit({ type: 'turn.started' });
@@ -359,7 +359,10 @@ test('Codex CLI args use stdin, resume the thread and only set approval_policy t
 
   const threadId = '11111111-1111-4111-8111-111111111111';
   const resumed = buildCodexExecArgs({ threadId, cwd: workspace, sandbox: 'read-only', approvalPolicy: 'untrusted' });
-  assert.deepEqual(resumed.slice(0, 4), ['exec', 'resume', threadId, '--json']);
+  assert.deepEqual(resumed.slice(0, 3), ['exec', 'resume', '--json']);
+  assert.deepEqual(resumed.slice(-2), [threadId, '-']);
+  assert.ok(resumed.includes('sandbox_mode=read-only'));
+  assert.ok(!resumed.includes('--sandbox') && !resumed.includes('-C'));
   assert.equal(resumed.at(-1), '-');
   assert.ok(resumed.includes('approval_policy=untrusted'));
   assert.equal(resumed.includes('--ask-for-approval'), false);
@@ -404,7 +407,8 @@ test('Codex CLI args use stdin, resume the thread and only set approval_policy t
   assert.equal(resumedResult.threadId, threadId);
   execs = readInvocations(logPath).filter(item => item.args[0] === 'exec');
   assert.equal(execs.length, 2);
-  assert.deepEqual(execs[1].args.slice(0, 3), ['exec', 'resume', threadId]);
+  assert.deepEqual(execs[1].args.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(execs[1].args.slice(-2), [threadId, '-']);
   assert.ok(execs[1].args.includes('approval_policy=untrusted'));
   assert.equal(execs[1].stdin, '继续完成');
 
@@ -528,6 +532,7 @@ test('Device Auth daemon flow reports pending URL/code then signed-in through th
     env: { MOCK_LOG: logPath, MOCK_LOGIN_DELAY_MS: '80', MOCK_LOGIN_CODE: 'ABCD-1234', OPENAI_API_KEY: '' },
   };
   const bridge = createCodexBridge(config, {
+    usageFetch: async () => ({ ok: false }),
     sampleResources: simulatedHost(2),
     fetchImpl, env: process.env, pollIntervalMs: 60000, presenceIntervalMs: 60000,
     probeIntervalMs: 60000, heartbeatIntervalMs: 20, activityHeartbeatMinMs: 0,
@@ -595,6 +600,7 @@ test('Device Auth rejects a non-whitelisted URL and never reports it upstream', 
     },
   };
   const bridge = createCodexBridge(config, {
+    usageFetch: async () => ({ ok: false }),
     sampleResources: simulatedHost(),
     fetchImpl, env: process.env, pollIntervalMs: 60000, presenceIntervalMs: 60000,
     probeIntervalMs: 60000, loginPollMs: 20, onWarn: () => {},
@@ -810,6 +816,7 @@ test('remote chat delivers through an isolated patrol worktree, resumes and send
     },
   };
   const bridge = createCodexBridge(config, {
+    usageFetch: async () => ({ ok: false }),
     sampleResources: simulatedHost(),
     fetchImpl, env: process.env, heartbeatIntervalMs: 30, activityHeartbeatMinMs: 0,
     pollIntervalMs: 60000, presenceIntervalMs: 60000, probeIntervalMs: 60000,
@@ -823,6 +830,7 @@ test('remote chat delivers through an isolated patrol worktree, resumes and send
   assert.equal(HEARTBEAT_INTERVAL_MS, 20000);
   assert.equal(bridge.heartbeatIntervalMs, 30);
 
+  writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'mock-only' }));
   const branch = 'patrol/tan-99999-isolated';
   const remoteUrl = origin.replaceAll('\\', '/');
   state.queued.push({
@@ -868,7 +876,8 @@ test('remote chat delivers through an isolated patrol worktree, resumes and send
   await waitFor(() => bridge.activeSessions.size === 0, 'second turn cleanup');
   execs = readInvocations(logPath).filter(item => item.args[0] === 'exec');
   assert.equal(execs.length, 2);
-  assert.deepEqual(execs[1].args.slice(0, 3), ['exec', 'resume', '11111111-1111-4111-8111-111111111111']);
+  assert.deepEqual(execs[1].args.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(execs[1].args.slice(-2), [bind.nativeId, '-']);
   assert.ok(execs[1].args.includes('gpt-5-codex'));
   assert.equal(execs[1].stdin, '继续补充');
   const heartbeatCounts = state.chatHeartbeats.length;
@@ -914,4 +923,22 @@ test('git/credential is fetched over the encrypted relay and passed to git crede
   assert.match(approve.options.input, /^password=git-password-secret$/m);
   assert.ok(gitCalls.some(call => call.args[0] === 'config' && call.args.at(-2) === 'user.name' && call.args.at(-1) === 'Daxe Bot'));
   assert.ok(gitCalls.some(call => call.args[0] === 'config' && call.args.at(-2) === 'user.email' && call.args.at(-1) === 'bot@example.test'));
+});
+
+test('Codex remote quota reports only safe identity and usage, 401 invalidates login', async (t) => {
+  const { codexAccountUsage } = await import('./codex-remote-bridge.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'daxe-quota-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const claims = Buffer.from(JSON.stringify({ email: 'dev@example.org' })).toString('base64url');
+  writeFileSync(join(dir, 'auth.json'), JSON.stringify({ tokens: {
+    access_token: 'mock-secret', id_token: 'x.' + claims + '.z', refresh_token: 'mock-refresh',
+  } }));
+  const usage = await codexAccountUsage(dir, async () => Response.json({
+    plan_type: 'plus', rate_limit: { primary_window: { used_percent: 21 }, secondary_window: { used_percent: 50 } },
+  }));
+  assert.equal(usage.accountEmail, 'dev@example.org');
+  assert.equal(usage.primary.remainingPercent, 79);
+  assert.equal(usage.secondary.remainingPercent, 50);
+  assert.doesNotMatch(JSON.stringify(usage), /mock-|_token/);
+  assert.equal(await codexAccountUsage(dir, async () => new Response('', { status: 401 })), null);
 });

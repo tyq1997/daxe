@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { hasActiveCodexTurn } from './codex-chat-activity.ts';
 import { CodexChat } from './codex-chat.ts';
+import { jsonlReadStats, resetJsonlReadStats, JSONL_TAIL_CHUNK_BYTES } from './session-tail.ts';
 
 const event = (type: string) => JSON.stringify({ type: 'event_msg', payload: { type, turn_id: 'turn-1' } }) + '\n';
 
@@ -125,4 +126,80 @@ test('Codex 外部会话状态领先于历史页时补齐最新一轮，原生�
   file = join(home, 'rollout-date-thread.jsonl');
   await writeFile(file, start);
   assert.equal((await read()).messages.length, 1);
+});
+
+test('Codex Desktop item_completed：补回多轮、进行中的提问与公开输出，翻页和追平不重复', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-live-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, 'sessions'));
+  const path = join(home, 'sessions', 'rollout-time-thread.jsonl');
+  const now = Math.floor(Date.now() / 1000);
+  const chat = new CodexChat({ binary: 'stub', cwd: home, env: { CODEX_HOME: home }, acceptCwd: cwd => cwd === home });
+  const data: Record<string, unknown>[] = [
+    { id: 'old', startedAt: now - 300, status: 'completed', items: [{ type: 'agentMessage', id: 'old-message', text: '旧答复' }] },
+  ];
+  Object.defineProperty(chat, 'withChannel', { value: async (run: (channel: unknown) => Promise<unknown>) => run({
+    request: async (method: string) => method === 'thread/read'
+      ? { result: { thread: { id: 'thread', cwd: home, path, updatedAt: now } } }
+      : { result: { data: method === 'thread/turns/list' ? data : [], nextCursor: 'more' } },
+  }) });
+  const row = (type: string, turn_id: string, rest: object = {}) =>
+    JSON.stringify({ type: 'event_msg', payload: { type, turn_id, thread_id: 'thread', ...rest } }) + '\n';
+  const item = (turn: string, id: string, type: string, text: string, phase?: string) =>
+    row('item_completed', turn, { item: { type, id, phase, content: [{ type: type === 'UserMessage' ? 'text' : 'Text', text }] } });
+  const read = () => chat.read('thread', undefined, 8);
+  const prior = row('task_started', 'previous', { started_at: now - 100 }) +
+    item('previous', 'u1', 'UserMessage', '上轮要求') +
+    item('previous', 'a1', 'AgentMessage', '上轮交付', 'final_answer') +
+    row('task_complete', 'previous', { last_agent_message: '上轮交付' });
+  const start = row('task_started', 'live', { started_at: now }) +
+    item('live', 'u2', 'UserMessage', '本轮提问') + row('user_message', 'live', { message: '本轮提问' }) +
+    item('live', 'r', 'Reasoning', '私有记录') + item('live', 'm', 'McpToolCall', '工具结果') +
+    item('live', 'x', 'AgentMessage', '非公开消息', 'analysis') +
+    item('other', 'y', 'AgentMessage', '别的回合', 'commentary') +
+    JSON.stringify({ type: 'response_item', payload: { role: 'developer', content: '内部指令' } }) + '\n';
+  const noise = JSON.stringify({ type: 'response_item', payload: { type: 'tool_output', text: 'x'.repeat(300_000) } });
+  await writeFile(path, prior + start + noise + '\n');
+  const first = await read();
+  assert.equal(first.busy, true);
+  assert.deepEqual(first.messages.map(m => m.content), ['旧答复', '上轮要求', '上轮交付', '本轮提问']);
+  assert.deepEqual((await chat.read('thread', 'more')).messages.map(m => m.id), ['old-message']);
+  resetJsonlReadStats();
+  assert.deepEqual((await read()).messages, first.messages);
+  assert.equal(jsonlReadStats.bytes, 0);
+  const progress = item('live', 'a2', 'AgentMessage', '正在检查', 'commentary');
+  await appendFile(path, progress.slice(0, -4));
+  assert.deepEqual((await read()).messages, first.messages);
+  await appendFile(path, progress.slice(-4) + progress + item('live', 'u3', 'UserMessage', '再补充一点'));
+  const delta = (text: string) => row('agent_message_content_delta', 'live', { item_id: 'a3', delta: text });
+  await appendFile(path, delta('收到'));
+  assert.equal((await read()).messages.at(-1)?.status, 'streaming');
+  resetJsonlReadStats();
+  await appendFile(path, delta('补充'));
+  const live = await read();
+  assert.ok(jsonlReadStats.bytes <= JSONL_TAIL_CHUNK_BYTES, '增量刷新无需重读首屏的工具输出');
+  assert.equal(live.messages.at(-1)?.content, '收到补充');
+  assert.deepEqual(live.messages.map(m => m.id), ['old-message', 'u1', 'a1', 'u2', 'a2', 'u3', 'a3']);
+  await appendFile(path, item('live', 'a3', 'AgentMessage', '收到补充。', 'final_answer') +
+    row('task_complete', 'live', { last_agent_message: '收到补充。' }));
+  const finished = await read();
+  assert.equal(finished.busy, false);
+  assert.equal(finished.messages.at(-1)?.status, 'done');
+  assert.equal(finished.messages.at(-1)?.content, '收到补充。');
+  data.unshift({ id: 'previous', startedAt: now - 100, status: 'completed', items: [
+    { type: 'userMessage', id: 'u1', content: [{ text: '上轮要求' }] }, { type: 'agentMessage', id: 'a1', text: '上轮交付' },
+  ] });
+  assert.deepEqual((await read()).messages.map(m => m.id), finished.messages.map(m => m.id));
+  // A reader that already sees a prefix of the same item must not mask the live suffix.
+  data.unshift({ id: 'live', startedAt: now, status: 'inProgress', items: [
+    { type: 'userMessage', id: 'u2', content: [{ text: '本轮提问' }] },
+    { type: 'agentMessage', id: 'a2', text: '正在' },
+  ] });
+  await writeFile(path, prior + start + progress);
+  const extended = await read();
+  assert.equal(extended.messages.at(-1)?.content, '正在检查');
+  assert.equal(extended.messages.filter(m => m.id === 'a2').length, 1);
+  data.shift();
+  await appendFile(path, row('thread_rolled_back', 'live', { num_turns: 1 }));
+  assert.deepEqual((await read()).messages.map(m => m.id), ['old-message', 'u1', 'a1']);
 });

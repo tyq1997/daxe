@@ -23,7 +23,7 @@ export const BRIDGE_VERSION = 2;
 export const ACTIVITY_HEARTBEAT_MS = 20_000;
 export const DEFAULT_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_PRESENCE_HEARTBEAT_MS = 60_000;
-export const DEFAULT_PROBE_INTERVAL_MS = 5 * 60_000;
+export const DEFAULT_PROBE_INTERVAL_MS = 60_000;
 export const DEFAULT_TURN_TIMEOUT_MS = 90 * 60_000;
 export const DEFAULT_PROBE_TIMEOUT_MS = 60_000;
 export const DEFAULT_LOGIN_PROBE_MS = 8_000;
@@ -554,6 +554,38 @@ function execFileText(command, args, options = {}) {
  * Probe binary/version and the existing desktop login state. This reuses the
  * remote machine's own Antigravity credentials and never starts a login flow.
  */
+export async function agyAccountUsage(binary, config, run = execFileText) {
+  const args = config.binaryArgs ?? [];
+  const opts = { env: config.env, cwd: config.cwd, timeoutMs: 8000, shell: shellFor(binary, process.platform) };
+  const usage = { checkedAt: new Date().toISOString() };
+  try {
+    const status = await run(binary, [...args, 'login', '--status'], opts);
+    const text = status.stdout + '\n' + status.stderr;
+    if (/not (?:logged|signed) in|signed out|未登录/i.test(text)) return null;
+    const email = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(text)?.[1];
+    if (email) usage.accountEmail = email;
+  } catch (error) {
+    const text = [error?.stdout, error?.stderr].join('\n');
+    if (/not (?:logged|signed) in|signed out|未登录/i.test(text) || AUTH_PATTERNS.some((p) => p.test(text))) return null;
+    // Older versions may only support the models probe.
+  }
+  try {
+    const result = await run(binary, [...args, '--no-server', 'usage', '--json'], opts);
+    const groups = JSON.parse(result.stdout).command?.data?.groups ?? [];
+    const buckets = (groups.find((g) => /gemini/i.test(g.name)) ?? groups[0])?.buckets ?? [];
+    for (const [key, label, seconds, name] of [['primary', '5h', 18000, /five hour/i], ['secondary', 'weekly', 604800, /weekly/i]]) {
+      const row = buckets.find((b) => b.window === label || name.test(b.name));
+      if (!Number.isFinite(row?.remaining_fraction)) continue;
+      const reset = Date.parse(row.reset_time);
+      usage[key] = {
+        label, remainingPercent: Math.max(0, Math.min(100, Math.round(row.remaining_fraction * 100))),
+        windowSeconds: seconds, resetAt: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
+      };
+    }
+  } catch { /* Missing quota is distinct from signed out. */ }
+  return usage;
+}
+
 export async function probeAgyRuntime(options = {}) {
   const platform = options.platform ?? process.platform;
   const env = commandEnv(options.env);
@@ -1453,7 +1485,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
   }
 
   function catalogPayload() {
-    const body = { authState: state.authState };
+    const body = { authState: state.authState, accountUsage: state.accountUsage };
     if (state.version) body.version = state.version;
     if (state.models.length) body.models = state.models;
     if (state.efforts.length) body.efforts = state.efforts;
@@ -1476,6 +1508,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
     return check;
   }
 
+  let accountProbe = 0;
   async function refreshProbe() {
     if (probing) return false;
     probing = true;
@@ -1491,7 +1524,17 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         versionTimeoutMs,
         previousAuthState: state.authState === 'missing' ? undefined : state.authState,
       });
+      const generation = ++accountProbe;
+      if (probe.authState === 'signed-in' && probe.binary) {
+        void agyAccountUsage(probe.binary, config).then((usage) => {
+          if (stopped || generation !== accountProbe || state.authState !== 'signed-in') return;
+          if (usage === null) state.authState = 'signed-out';
+          state.accountUsage = usage ?? undefined;
+          if (verified) void sendPresence().catch(warn);
+        }).catch(warn);
+      }
       Object.assign(state, {
+        accountUsage: undefined,
         present: probe.present,
         binary: probe.binary,
         version: probe.version,
@@ -1627,6 +1670,16 @@ export function createAntigravityBridge(rawConfig, options = {}) {
           reply: reply.slice(0, 32000),
         });
         return;
+      }
+      if (!task) {
+        const login = await probeAgyRuntime({ binary: state.binary ?? cfg.binary, binaryArgs: cfg.binaryArgs,
+          env: cfg.env, cwd: cfg.cwd, timeoutMs: probeTimeoutMs, versionTimeoutMs });
+        if (login.authState !== 'signed-in' || state.authState !== 'signed-in') {
+          if (login.authState !== 'signed-in') state.authState = login.authState;
+          state.accountUsage = undefined;
+          await sendPresence().catch(warn);
+          throw new Error('请先在远程电脑上登录 Antigravity');
+        }
       }
       let preparedMessage = message;
       const remoteGit = message.remoteGit ?? task?.remoteGit ?? task?.issue?.remoteGit;

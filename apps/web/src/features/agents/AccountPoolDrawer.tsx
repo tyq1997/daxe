@@ -281,10 +281,9 @@ export function AccountPoolDrawer({
   const submitForm = async (values: ProfileFormSubmit): Promise<void> => {
     setFormBusy(true);
     setFormError('');
-    const team = resolvedTeamId;
+    const team = resolvedTeamId || 'device-local';
     const editingProfile = editing?.mode === 'edit' ? editing.profile : null;
     try {
-      if (!team) throw new Error('该智能体尚未归属团队，无法保存账号池');
       let saved: AccountProfile;
       if (editingProfile) {
         saved = await updateAccountProfile(

@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import type { AuthzRoutesDeps } from '../authz/routes.ts';
@@ -79,6 +79,8 @@ export interface ModelConnectionRoutesDeps {
   onUnverifiedConnection?: () => void;
   /** TAN-11053 返修：设备归属/隔离校验所需依赖。 */
   deviceAccess?: DeviceAccessDeps;
+  /** 桌面端同设备请求：模型连接按设备共享，切换账号不丢失。 */
+  isDesktopRequest?: (request: FastifyRequest) => boolean;
 }
 
 function personalOwner(ctx: ConnectionOwnerContext): string {
@@ -87,13 +89,21 @@ function personalOwner(ctx: ConnectionOwnerContext): string {
   return owner;
 }
 
-function listOwners(ctx: ConnectionOwnerContext, query: z.infer<typeof ListSchema>): string[] {
+function listOwners(
+  ctx: ConnectionOwnerContext,
+  query: z.infer<typeof ListSchema>,
+  deviceWide = false,
+): string[] {
   if (query.teamId) {
     const owner = `team:${query.teamId}`;
-    if (!ctx.ownerKeys.includes(owner)) throw appError('FORBIDDEN', '不是该团队成员');
+    if (!deviceWide && !ctx.ownerKeys.includes(owner)) throw appError('FORBIDDEN', '不是该团队成员');
     return query.scope === 'personal' ? [personalOwner(ctx), owner] : [owner];
   }
-  if (query.scope === 'personal') return [personalOwner(ctx)];
+  if (query.scope === 'personal') {
+    return deviceWide
+      ? ctx.ownerKeys.filter((key) => key.startsWith('personal:'))
+      : [personalOwner(ctx)];
+  }
   if (query.scope === 'team') return ctx.ownerKeys.filter((key) => key.startsWith('team:'));
   return ctx.ownerKeys;
 }
@@ -103,7 +113,9 @@ export function registerModelConnectionRoutes(
   deps: ModelConnectionRoutesDeps,
 ): void {
   const owner = (request: Parameters<typeof resolveConnectionOwner>[2]) =>
-    resolveConnectionOwner(deps.db(), deps.auth, request);
+    resolveConnectionOwner(deps.db(), deps.auth, request, {
+      deviceWide: Boolean(deps.isDesktopRequest?.(request)),
+    });
   const deviceContext = (request: Parameters<typeof resolveRequestDevice>[0]) =>
     deps.deviceAccess ? resolveRequestDevice(request, deps.deviceAccess) : null;
   const fail = (reply: FastifyReply, error: unknown) => {
@@ -122,7 +134,8 @@ export function registerModelConnectionRoutes(
     try {
       const query = ListSchema.parse(request.query ?? {});
       const ctx = owner(request);
-      return { items: deps.service().list(listOwners(ctx, query)) };
+      const deviceWide = Boolean(deps.isDesktopRequest?.(request));
+      return { items: deps.service().list(listOwners(ctx, query, deviceWide)) };
     } catch (error) {
       return fail(reply, error);
     }

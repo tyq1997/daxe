@@ -178,6 +178,7 @@ body.auth-mode .detail-drawer { display: none; }
   padding: 18px 18px 18px 0;
 }
 .auth-brand__card {
+  position: relative;
   display: grid;
   grid-template-rows: 1fr auto;
   width: 100%;
@@ -309,11 +310,28 @@ body.auth-mode .detail-drawer { display: none; }
 87.5% { transform: translate(-11px, 11px); }
 100% { transform: translate(-16px, 0px); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .auth-cyclist .wheel-spin, .auth-cyclist .crank, .auth-cyclist .rider, .auth-cyclist .near-leg, .auth-cyclist .far-leg, .auth-cyclist .near-pedal, .auth-cyclist .far-pedal { animation: none; }
-  .auth-cyclist .near-pedal { transform: translateX(16px); }
-  .auth-cyclist .far-pedal { transform: translateX(-16px); }
+.auth-motion {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: 1px solid #21484430;
+  border-radius: 16px;
+  background: #ffffffbc;
+  color: #214844;
+  font-size: 12px;
+  cursor: pointer;
 }
+.auth-motion:hover { background: #fff; }
+.auth-orbit[data-paused="true"] .auth-orbit__city { transform: none; transition: none; }
+.auth-orbit[data-paused="true"] .auth-cyclist *,
+.auth-orbit[data-paused="true"] .auth-city__skyline::before,
+.auth-orbit[data-paused="true"] .auth-city__skyline::after,
+.auth-orbit[data-paused="true"] .auth-city__road::before { animation-play-state: paused; }
 
 .auth-brand__caption {
   position: relative;
@@ -334,7 +352,5 @@ body.auth-mode .detail-drawer { display: none; }
   .auth-panel { padding-block: 22px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .auth-orbit__city { transform: none; transition: none; }
-  .auth-city__skyline::before, .auth-city__skyline::after, .auth-city__road::before { animation: none; }
   .auth-field input, .auth-send-code { transition: none; }
 }

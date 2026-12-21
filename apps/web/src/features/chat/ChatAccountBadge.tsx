@@ -8,7 +8,54 @@ import {
 import { sortProfilesByPriority, type AccountProfile } from '../accounts/model.ts';
 import { ProfileQuotaBars } from '../accounts/ProfileQuotaBars.tsx';
 
+type ChatProfile = Pick<AccountProfile, 'id' | 'label' | 'state'>;
+type AccountScope = 'local' | 'remote';
+type ChatAccount = ChatProfile & { usage: ProfileUsageSnapshot };
+
+export function useChatAccounts(agentId: string, scope?: AccountScope) {
+  const api = useMemo(() => createApiClient({ onError: () => {} }), []);
+  const key = agentId + '/' + scope;
+  const [snapshot, setSnapshot] = useState<{ key: string; profiles: ChatAccount[]; failed?: boolean }>();
+  const [refreshing, setRefreshing] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const refresh = useCallback(async (force = false) => {
+    if (!scope || !agentId || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setRefreshing(true);
+    try {
+      const result = await api.get<{ profiles: ChatAccount[] }>('/api/chat/native/' + encodeURIComponent(agentId) + '/accounts', {
+        signal: controller.signal, query: force ? { refresh: '1' } : {},
+      });
+      if (!controller.signal.aborted) setSnapshot({ key, profiles: result.profiles });
+    } catch {
+      if (!controller.signal.aborted) setSnapshot({ key, profiles: [], failed: true });
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setRefreshing(false);
+      }
+    }
+  }, [agentId, api, key, scope]);
+  useEffect(() => {
+    if (!scope) return;
+    const update = () => { if (!document.hidden) void refresh(); };
+    void refresh();
+    const timer = setInterval(update, scope === 'remote' ? 10_000 : 30_000);
+    window.addEventListener('focus', update);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', update);
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [scope, refresh]);
+  const current = snapshot?.key === key ? snapshot : undefined;
+  return { scope, profiles: current?.profiles ?? [], failed: current?.failed, loading: !current, refreshing, refresh };
+}
+
 export interface ChatAccountBadgeProps {
+  accounts: ReturnType<typeof useChatAccounts>;
   agentId: string;
   selectedProfileId: string;
   onSelectProfile(profileId: string): void;
@@ -16,16 +63,20 @@ export interface ChatAccountBadgeProps {
 }
 
 export function ChatAccountBadge({
+  accounts,
   agentId,
   selectedProfileId,
   onSelectProfile,
   disabled = false,
 }: ChatAccountBadgeProps): ReactElement | null {
   const api = useMemo(() => createApiClient({ onError: () => {} }), []);
-  const [profiles, setProfiles] = useState<AccountProfile[]>([]);
-  const [usageMap, setUsageMap] = useState<Record<string, ProfileUsageSnapshot>>({});
+  const [localProfiles, setProfiles] = useState<AccountProfile[]>([]);
+  const [localUsage, setUsageMap] = useState<Record<string, ProfileUsageSnapshot>>({});
   const [open, setOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const [localRefreshing, setRefreshing] = useState(false);
+  const refreshing = accounts.scope ? accounts.refreshing : localRefreshing;
+  const profiles: ChatProfile[] = accounts.scope ? accounts.profiles : localProfiles;
+  const usageMap = accounts.scope ? Object.fromEntries(accounts.profiles.map((p) => [p.id, p.usage])) : localUsage;
   const [now, setNow] = useState(() => Date.now());
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onSelectRef = useRef(onSelectProfile);
@@ -54,8 +105,13 @@ export function ChatAccountBadge({
   }, [agentId, api, selectedProfileId]);
 
   useEffect(() => {
-    void loadProfiles(false);
-  }, [agentId]);
+    if (!accounts.scope) void loadProfiles(false);
+  }, [agentId, accounts.scope]);
+
+  useEffect(() => {
+    if (accounts.scope !== 'local' || !accounts.profiles.length) return;
+    if (!accounts.profiles.some((p) => p.id === selectedProfileId)) onSelectRef.current(accounts.profiles[0]!.id);
+  }, [accounts.scope, accounts.profiles, selectedProfileId]);
 
   useEffect(() => () => {
     if (closeTimer.current) clearTimeout(closeTimer.current);
@@ -99,7 +155,7 @@ export function ChatAccountBadge({
         type="button"
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        title={`当前账号：${current.label}${primaryRem !== undefined ? `（5h 剩余 ${primaryRem}%）` : ''} · 悬浮查看额度 / 点击切换`}
+        title={`当前账号：${current.label}${primaryRem !== undefined ? `（5h 剩余 ${primaryRem}%）` : ''} · 悬浮查看额度`}
         style={{
           display: 'inline-flex',
           alignItems: 'center',
@@ -153,7 +209,7 @@ export function ChatAccountBadge({
               aria-label="刷新实时额度"
               onClick={(e) => {
                 e.stopPropagation();
-                void loadProfiles(true);
+                void (accounts.scope ? accounts.refresh(true) : loadProfiles(true));
               }}
               style={{
                 border: '1px solid var(--border, #e2e8f0)',

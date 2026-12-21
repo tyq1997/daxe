@@ -2,6 +2,7 @@
 import { PelicanCyclist } from './PelicanCyclist.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createSessionClient, createSharedTokenStorage, REMEMBER_SESSION_KEY, type SessionClient } from './session.ts';
+import { writeCurrentTeam } from '../teams/team-context.ts';
 
 export interface AuthPageProps {
   mode: 'login' | 'register';
@@ -71,6 +72,8 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
   const codeField = useRef<HTMLInputElement>(null);
   const codeFocus = useRef<'sent' | 'retry' | null>(null);
   const art = useRef<HTMLDivElement>(null);
+  const motion = useMemo(() => globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)'), []);
+  const [animate, setAnimate] = useState(() => !motion?.matches);
   const [loggedIn, setLoggedIn] = useState(() => session.hasSession());
   const [sentEmail, setSentEmail] = useState('');
   const [completed, setCompleted] = useState(false);
@@ -90,12 +93,16 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
   }, [action, codeSent, error]);
 
   useEffect(() => {
+    const sync = () => setAnimate(!motion?.matches);
+    motion?.addEventListener('change', sync);
+    return () => motion?.removeEventListener('change', sync);
+  }, [motion]);
+
+  useEffect(() => {
     const orbit = art.current;
-    if (!orbit) return;
-    const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (!orbit || !animate) return;
 
     const moveOrbit = (event: MouseEvent): void => {
-      if (motion?.matches) return;
       if ('pointerType' in event && event.pointerType !== 'mouse') return;
       orbit.style.setProperty('--orbit-x', `${(event.clientX / window.innerWidth - 0.5) * 172}px`);
       orbit.style.setProperty('--orbit-y', `${(event.clientY / window.innerHeight - 0.5) * 48}px`);
@@ -109,16 +116,15 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
     window.addEventListener('pointermove', moveOrbit, listenerOptions);
     window.addEventListener('mousemove', moveOrbit, listenerOptions);
     window.addEventListener('blur', resetOrbit);
-    motion?.addEventListener('change', resetOrbit);
     document.documentElement.addEventListener('pointerleave', resetOrbit);
     return () => {
       window.removeEventListener('pointermove', moveOrbit, true);
       window.removeEventListener('mousemove', moveOrbit, true);
       window.removeEventListener('blur', resetOrbit);
-      motion?.removeEventListener('change', resetOrbit);
+      resetOrbit();
       document.documentElement.removeEventListener('pointerleave', resetOrbit);
     };
-  }, [loggedIn]);
+  }, [loggedIn, animate]);
 
   const sendCode = async (): Promise<void> => {
     if (!emailFormatValid || inFlight.current || completed) return;
@@ -181,6 +187,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
     setAction('submit');
     try {
       await session.logout();
+      try { writeCurrentTeam(globalThis.localStorage ?? null, null); } catch { /* ignore */ }
       setLoggedIn(false);
       setError('');
     } finally {
@@ -415,7 +422,11 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
 
       <aside className="auth-brand" aria-label="daxe 品牌介绍">
         <div className="auth-brand__card">
-          <div className="auth-orbit" aria-hidden="true">
+          <button type="button" className="auth-motion" onClick={() => setAnimate(value => !value)}>
+            <span aria-hidden="true">{animate ? 'Ⅱ' : '▶'}</span>
+            {animate ? '暂停动画' : '播放动画'}
+          </button>
+          <div className="auth-orbit" data-paused={!animate} aria-hidden="true">
             <div className="auth-orbit__city" ref={art}>
               <div className="auth-city__skyline" />
               <div className="auth-city__road" />

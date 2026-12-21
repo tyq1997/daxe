@@ -125,7 +125,7 @@ export function installAclHook(
     const team = headerTeam(request);
     const read = request.method === 'GET' || request.method === 'HEAD';
     const desktop = deps.isDesktopRequest?.(request) ?? false;
-    if (request.routeOptions.url?.startsWith('/api/agents/:id')) {
+    if (!desktop && request.routeOptions.url?.startsWith('/api/agents/:id')) {
       const { id } = request.params as { id: string };
       const personal = deps.db().sqlite.prepare('SELECT owner_user_id AS owner FROM agents WHERE id = ? AND team_id IS NULL').get(id) as { owner: string } | undefined;
       if (personal && personal.owner !== (actor ?? 'local-user')) throw appError('NOT_FOUND', '智能体不存在');
@@ -151,26 +151,10 @@ export function installAclHook(
     const matchedRoute = request.routeOptions.url;
     const target = classifyRoute(request.method, request.url, matchedRoute);
     if (desktop) {
-      // 桌面个人范围保留本机入口；显式选团队的集合读取继续走下方成员校验。
+      // 桌面端智能体以设备为基准：同设备切换账号时，本机/远程智能体集合与实例操作保持可用，
+      // 显式按团队查询或共享到团队时再由各自路由按目标团队成员关系校验。
       if (path.startsWith('/api/kb/')) return;
-      if (request.method === 'POST' && (path === '/api/agents/detect' || path === '/api/agents/detect-installed')) return;
-      if (path === '/api/agents' && !read) return;
-      if (!team && isAgentCollectionRead(request.method, matchedRoute)) return;
-      // 注册表详情、编辑等按 Agent 的实际归属授权；其它模块继续使用团队权限。
-      const registry = /^\/api\/agents\/[^/]+(?:\/(?:capabilities|sharing|enabled|clone|probe|[^/]+-profile(?:\/verify)?|coze-verify))?$/.test(path);
-      if (registry && target?.resourceType === 'agent') {
-        const id = target.resourceId;
-        const handle = deps.db();
-        const agent = handle.sqlite.prepare('SELECT team_id AS teamId FROM agents WHERE id = ?')
-          .get(id) as { teamId: string | null } | undefined;
-        if (!agent) throw appError('NOT_FOUND', '智能体不存在');
-        if (agent.teamId) {
-          authorizeTarget(handle, actor, agent.teamId, {
-            resourceType: 'agent', resourceId: id, action: read ? 'read' : 'write',
-          });
-        }
-        return;
-      }
+      if (path === '/api/agents' || path.startsWith('/api/agents/')) return;
     }
     // 项目可归属多个团队：详情/子资源按 project_teams + 真实成员关系判断，
     // 不能再用 projects.team_id（主团队）拦截参与团队用户。

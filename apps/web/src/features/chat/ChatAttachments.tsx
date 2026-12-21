@@ -48,7 +48,8 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>) {
   };
   const input = useRef<HTMLInputElement>(null);
 
-  const choose = (incoming: FileList | File[]) => {
+  const choose = (incoming: FileList | File[]): boolean => {
+    const current = drafts.get(key) ?? [];
     const selected = Array.from(incoming, file => {
       const mime = (file.type || '').split(';')[0]?.trim().toLowerCase() ?? '';
       const extension = IMAGE_EXTENSIONS[mime];
@@ -57,18 +58,19 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>) {
         ? new File([file], '剪贴板图片.' + extension, { type: normalizedType, lastModified: file.lastModified })
         : file;
     });
-    if (!selected.length) return;
+    if (!selected.length) return false;
     const unsupported = selected.find((file) => !DOCUMENTS.test(file.name) && !IMAGES.test(file.name));
     if (unsupported) {
       setError(`不支持此附件格式：${unsupported.name}`);
-      return;
+      return false;
     }
-    if (files.length + selected.length > MAX_ATTACHMENTS || selected.some((file) => file.size === 0 || file.size > MAX_BYTES)) {
+    if (current.length + selected.length > MAX_ATTACHMENTS || selected.some((file) => file.size === 0 || file.size > MAX_BYTES)) {
       setError(`每条消息最多添加 ${MAX_ATTACHMENTS} 个附件，单个附件不能超过 50 MB`);
-      return;
+      return false;
     }
     setError('');
-    setFiles([...files, ...selected]);
+    setFiles([...current, ...selected]);
+    return true;
   };
 
   function reset() {
@@ -377,7 +379,13 @@ export function DraftAttachmentItem({ file, onRemove }: { file: File; onRemove: 
 
   useEffect(() => {
     if (!isImage) return;
-    const url = URL.createObjectURL(file);
+    // A blocked preview must never unmount the pane or interrupt an active stream.
+    let url: string;
+    try {
+      url = URL.createObjectURL(file);
+    } catch {
+      return;
+    }
     setPreview(url);
     return () => URL.revokeObjectURL(url);
   }, [file, isImage]);

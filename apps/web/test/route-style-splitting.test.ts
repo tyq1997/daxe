@@ -47,6 +47,9 @@ test('核心样式源已剥离重型路由专有规则：自动化/工作台/审
     ...collectCss('src/assets/brand/workspace-shell.css'),
   ]);
   const core = [...coreFiles].map((file) => readFileSync(file, 'utf8')).join('\n');
+  // The team dialog is also launched from onboarding before the teams route is loaded.
+  assert.match(core, /\.create-team-dialog\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(core, /\.create-team-dialog label\s*\{[^}]*flex-direction:\s*column/);
   const markers: Record<string, string[]> = {
     patrol: ['.patrol__panel', '.pd-row'],
     workbench: ['.wb-root', '.wb-diff-line'],

@@ -30,6 +30,7 @@ import { listMyDevices, renameMyDevice } from './my-devices.ts';
 
 export interface AgentRoutesDeps {
   accountId?: (request: FastifyRequest) => string;
+  isDesktopRequest?: (request: FastifyRequest) => boolean;
   visibleAgentIds?: (request: FastifyRequest) => Set<string>;
   visibleTeamIds?: (request: FastifyRequest) => string[] | undefined;
   /** TAN-9891：团队级访问控制（JWT → 成员/权限）。 */
@@ -186,9 +187,9 @@ function buildAgentRepairPrompt(
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps): void {
-  const authorizeWorkerChange = (request: unknown, id: string) => {
+  const authorizeWorkerChange = (request: FastifyRequest, id: string) => {
     const agent = deps.service().get(id);
-    if (agent.adapterType === 'external' && agent.teamId)
+    if (!deps.isDesktopRequest?.(request) && agent.adapterType === 'external' && agent.teamId)
       deps.authorizeTeam?.(request, agent.teamId, 'settings.update');
     return agent;
   };
@@ -234,6 +235,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
 
   app.get('/api/agents', async (request, reply) => {
     try {
+      const desktop = deps.isDesktopRequest?.(request) ?? false;
       const query = ListAgentsQuerySchema.parse(request.query);
       // TAN-9891：按团队查询必须带 JWT 且是该团队成员（否则 403/404）。
       if (query.teamId) {
@@ -242,9 +244,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
         }
         deps.authorizeTeam(request, query.teamId, 'team.read');
       }
-      const teams = deps.visibleTeamIds?.(request);
+      const teams = desktop ? undefined : deps.visibleTeamIds?.(request);
       const allowed = deps.visibleAgentIds?.(request);
-      const owner = query.mine ? (deps.accountId?.(request) ?? 'local-user') : undefined;
+      const owner = query.mine && !desktop ? (deps.accountId?.(request) ?? 'local-user') : undefined;
       const items = deps.service().list(query, owner).filter(item => !allowed || allowed.has(item.id));
       const visible = teams ? items
         .filter((item) => !item.teamIds?.length || item.teamIds.some((teamId) => teams.includes(teamId)))
@@ -354,7 +356,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
           repairNote = '已刷新远端状态。离线时请在对应设备启动桥接服务。';
           repairActions.push('已刷新远端智能体心跳与在线状态');
         } else if (deps.canDetectInstalled?.(request) && deps.repairLocalMcp) {
-          if (agent.teamId) deps.authorizeTeam?.(request, agent.teamId, 'settings.update');
+          if (!deps.isDesktopRequest?.(request) && agent.teamId) deps.authorizeTeam?.(request, agent.teamId, 'settings.update');
           repairNote = deps.repairLocalMcp(agent, request);
           repairActions.push(`本机 MCP 配置：${repairNote}`);
         } else {
@@ -395,7 +397,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
     if (agent.adapterType !== 'external') {
       throw new AgentRegistryError('VALIDATION_ERROR', '仅远端桥接智能体支持远程登录');
     }
-    if (agent.teamId) deps.authorizeTeam?.(request, agent.teamId, permission);
+    if (!deps.isDesktopRequest?.(request) && agent.teamId) deps.authorizeTeam?.(request, agent.teamId, permission);
     const marker = agent.remotePlatform ?? null;
     if (expectedPlatform) {
       if (marker && marker !== expectedPlatform) {
@@ -872,8 +874,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
     try {
       const db = deps.db?.();
       if (!db) return reply.send({ items: [] });
+      const desktop = deps.isDesktopRequest?.(request) ?? false;
       const visibleIds = deps.visibleAgentIds?.(request);
-      const visibleTeams = deps.visibleTeamIds?.(request);
+      const visibleTeams = desktop ? undefined : deps.visibleTeamIds?.(request);
       const allAgents = deps.service().list({});
       const filtered = allAgents.filter((agent) => {
         if (visibleIds && !visibleIds.has(agent.id)) return false;

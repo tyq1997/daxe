@@ -1,5 +1,13 @@
 import type { DbHandle } from '../../db/client.ts';
 
+export function allDeviceAgentIds(db: DbHandle): Set<string> {
+  const rows = db.sqlite.prepare(`
+    SELECT a.id FROM agents a
+    WHERE a.seed_source IS NULL OR a.seed_source != 'seed'
+  `).all() as Array<{ id: string }>;
+  return new Set(rows.map(row => row.id));
+}
+
 export function visibleAgentIds(db: DbHandle, ownerId: string, teams?: readonly string[]): Set<string> {
   const teamIds = teams ? JSON.stringify(teams) : null;
   const rows = db.sqlite.prepare(`

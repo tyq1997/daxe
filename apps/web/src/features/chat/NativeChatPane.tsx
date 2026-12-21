@@ -30,11 +30,12 @@ import {
   type NativeCachedHistory,
 } from './native-state.ts';
 import { WorktreeControls } from './WorktreePopover.tsx';
-import { ChatAccountBadge } from './ChatAccountBadge.tsx';
+import { ChatAccountBadge, useChatAccounts } from './ChatAccountBadge.tsx';
 
 export type NativeSessionCategory = 'manual' | 'patrol';
 
 export interface NativeSession {
+  accountProfileId?: string;
   id: string;
   title: string;
   cwd: string;
@@ -55,6 +56,7 @@ export interface NativeSessionList {
   groupId?: string;
   canCreate: boolean;
   canOpenDesktopTask?: boolean;
+  accountScope?: 'local' | 'remote';
   preparesNewSession?: boolean;
   canSend: boolean;
   mode: 'native' | 'managed' | 'unavailable';
@@ -181,9 +183,10 @@ export interface NativeChatPaneProps {
   splitMode: '1' | '2' | '4';
   isFocused: boolean;
   agentName: string;
-  agents: ReadonlyArray<{ id: string; name: string; adapterType?: string | null; platformId?: string | null }>;
+  agents: ReadonlyArray<{ id: string; name: string; adapterType?: string | null; platformId?: string | null; remotePlatform?: string | null }>;
   scope: number;
   teamId: string | null;
+  onAccountBlocked?: (agentId: string, blocked: boolean) => void;
   sharedInfo?: NativeSessionList;
   usesSharedInfo?: boolean;
   sharedChecking?: boolean;
@@ -237,6 +240,7 @@ export function NativeChatPane({
   scope,
   teamId,
   sharedInfo,
+  onAccountBlocked,
   usesSharedInfo = false,
   sharedChecking = false,
   sharedListError = '',
@@ -341,11 +345,22 @@ export function NativeChatPane({
   const alive = useRef(true);
   const [wtOpen, setWtOpen] = useState(false);
   const [wtRefreshKey, setWtRefreshKey] = useState(0);
-  const accountProfileKey = `${storage}accountProfile:${active || 'new'}`;
-  const [selectedAccountProfileId, setSelectedAccountProfileId] = useState(() => readChatDraft(accountProfileKey));
+  const originAgent = agents.find((a) => a.id === agentId);
+  const fallbackScope = !info && (sharedListError || ownListError)
+    ? originAgent?.adapterType === 'external' && ['codex', 'antigravity'].includes(originAgent.remotePlatform ?? '')
+      ? 'remote' : ['codex', 'antigravity', 'grok', 'claude'].includes(originAgent?.platformId || originAgent?.adapterType || '') ? 'local' : undefined
+    : undefined;
+  const accounts = useChatAccounts(agentId, info?.accountScope ?? fallbackScope);
+  const accountBlocked = Boolean(accounts.scope && !accounts.profiles.length);
   useEffect(() => {
-    setSelectedAccountProfileId(readChatDraft(accountProfileKey));
-  }, [accountProfileKey]);
+    if (isFocused && info) onAccountBlocked?.(agentId, accountBlocked);
+  }, [accountBlocked, agentId, info, isFocused, onAccountBlocked]);
+  const accountProfileKey = `${storage}accountProfile:${active || 'new'}`;
+  const boundAccount = info?.items.find((s) => s.id === active)?.accountProfileId;
+  const [selectedAccountProfileId, setSelectedAccountProfileId] = useState(() => readChatDraft(accountProfileKey) || boundAccount || '');
+  useEffect(() => {
+    setSelectedAccountProfileId(readChatDraft(accountProfileKey) || boundAccount || '');
+  }, [accountProfileKey, boundAccount]);
   const handleSelectAccountProfile = useCallback((profileId: string) => {
     setSelectedAccountProfileId(profileId);
     writeChatDraft(accountProfileKey, profileId);
@@ -740,7 +755,7 @@ export function NativeChatPane({
   const unavailableModel = Boolean(modelOverride && !selectedModel);
   const canQueue = desktopSync || Boolean(info?.canQueue);
   const canCompose = Boolean(
-    info?.canSend &&
+    info?.canSend && !accountBlocked &&
       (active || hasDraftSession || info?.canCreate) &&
       !opening &&
       !updatingModel &&
@@ -748,7 +763,9 @@ export function NativeChatPane({
       !unavailableModel,
   );
   const canSend = Boolean(canCompose && (!otherClientBusy || canQueue));
-  const canQueueLocally = Boolean(canCompose && (busy || (otherClientBusy && !canQueue)));
+  // An external owner may accept text in its native queue, but a second attachment
+  // upload can race the active session lock. Keep these files in this pane until idle.
+  const canQueueLocally = Boolean(canCompose && (busy || (otherClientBusy && (!canQueue || attachments.files.length > 0))));
   const [localQueue, setLocalQueue] = useState<
     Array<{ id: string; slotKey: string; text: string; files: typeof attachments.files }>
   >([]);
@@ -873,6 +890,7 @@ export function NativeChatPane({
       return;
     }
     if (
+      accountBlocked ||
       (!(forceNow ? canCompose : canSend) && !(fork && info?.canFork && startSession)) ||
       activeTurnsMap.has(startSlot) ||
       modelUpdate.current ||
@@ -929,12 +947,12 @@ export function NativeChatPane({
         fork,
         canWriteMemory && memoryWrite,
         inheritSettings || desktopSync
-          ? (selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {})
+          ? (accounts.scope !== 'remote' && selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {})
           : {
               model: selectedModel?.id,
               effort: selectedEffort?.id,
               permission,
-              ...(selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {}),
+              ...(accounts.scope !== 'remote' && selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {}),
             },
         controller.signal,
         (event) => {
@@ -958,7 +976,23 @@ export function NativeChatPane({
                 const prevEntry = cache.get(startSession);
                 if (prevEntry) prevEntry.busy = false;
               }
+              if (accounts.scope === 'local' && selectedAccountProfileId) {
+                writeChatDraft(storage + 'accountProfile:' + upstream, selectedAccountProfileId);
+              }
               const target = storage + 'draft.thread:' + upstream;
+              // The user may already be drafting the next message during session creation.
+              if (!startSession) {
+                const nextFiles = fileDrafts.get(turnDraftKey);
+                if (nextFiles) {
+                  fileDrafts.set(target, nextFiles);
+                  fileDrafts.delete(turnDraftKey);
+                }
+                const nextText = readChatDraft(turnDraftKey);
+                if (nextText && (accepted || nextText !== originalDraft)) {
+                  writeChatDraft(target, nextText);
+                  writeChatDraft(turnDraftKey, '');
+                }
+              }
               writeChatDraft(target + '.model', modelChoice);
               writeChatDraft(target + '.effort', effortChoice);
               writeChatDraft(target + '.effortModel', effortModel);
@@ -1056,6 +1090,7 @@ export function NativeChatPane({
                 ? `${errText(error)} 草稿已保留。`
                 : errText(error);
         setSendError(answer.error);
+        if (accounts.scope) void accounts.refresh();
         setConflict(kind);
         if (kind) {
           setHistory((previous) => previous.filter((row) => row.id !== user.id && row.id !== answer.id));
@@ -1066,7 +1101,6 @@ export function NativeChatPane({
         const cached = cache.get(upstream);
         if (cached) cached.stale = true;
       }
-      if (accepted) fileDrafts.delete(turnDraftKey);
       if (alive.current) {
         if (isViewingTurn()) {
           if (accepted) setMemoryWrite(true);
@@ -1091,6 +1125,7 @@ export function NativeChatPane({
   useEffect(() => {
     if (busy || !canSend || !slotQueue.length) return;
     const next = slotQueue[0]!;
+    if (otherClientBusy && next.files.length) return;
     const sendNext = () => {
       interjectingRef.current = false;
       setLocalQueue((prev) => prev.filter((item) => item.id !== next.id));
@@ -1102,7 +1137,7 @@ export function NativeChatPane({
       return () => clearTimeout(timer);
     }
     sendNext();
-  }, [busy, canSend, slotQueue]);
+  }, [busy, canSend, otherClientBusy, slotQueue]);
 
   const newDesktopTasks = sharedDesktopBaseline
     ? info?.items.filter((session) => session.workBuddySource === 'desktop' && !sharedDesktopBaseline.has(session.id)) ??
@@ -1237,6 +1272,7 @@ export function NativeChatPane({
               }}
             />
             <ChatAccountBadge
+              accounts={accounts}
               agentId={agentId}
               selectedProfileId={selectedAccountProfileId}
               onSelectProfile={handleSelectAccountProfile}
@@ -1480,6 +1516,7 @@ export function NativeChatPane({
                     title="编辑（放回输入框修改）"
                     aria-label="编辑排队消息"
                     onClick={() => {
+                      if (item.files.length && !attachments.choose(item.files)) return;
                       const nextDraft = draft.trim()
                         ? item.text
                           ? `${draft}\n\n${item.text}`
@@ -1487,9 +1524,6 @@ export function NativeChatPane({
                         : item.text;
                       setDraft(nextDraft);
                       writeChatDraft(draftKey, nextDraft);
-                      if (item.files.length > 0) {
-                        attachments.choose([...attachments.files, ...item.files]);
-                      }
                       setLocalQueue((prev) => prev.filter((q) => q.id !== item.id));
                       setTimeout(() => composerInputRef.current?.focus(), 0);
                     }}
@@ -1502,9 +1536,13 @@ export function NativeChatPane({
                   <button
                     type="button"
                     className="chat-queue-item__btn is-interject"
-                    title={busy ? '插话（中断当前回复并立即发送）' : '立即发送'}
-                    aria-label={busy ? '插话并立即发送' : '立即发送'}
+                    title={item.files.length ? '优先排队，当前回复结束后发送' : busy ? '插话（中断当前回复并立即发送）' : '立即发送'}
+                    aria-label={item.files.length ? '优先排队，当前回复结束后发送' : busy ? '插话并立即发送' : '立即发送'}
                     onClick={() => {
+                      if (item.files.length) {
+                        setLocalQueue((prev) => [item, ...prev.filter((q) => q.id !== item.id)]);
+                        return;
+                      }
                       if (!busy) {
                         setLocalQueue((prev) => prev.filter((q) => q.id !== item.id));
                         void send(false, false, item.text, item.files, true);
@@ -1534,6 +1572,18 @@ export function NativeChatPane({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+        {accountBlocked && (
+          <div role="status" className="chat-account-notice">
+            <span>{accounts.loading ? '正在检查账号登录状态…' : accounts.failed ? '暂时无法读取账号状态，请重试。'
+              : accounts.scope === 'remote' ? '请先在远程电脑上登录此智能体，并确保远程桥接在线。'
+              : '请先在账号池中添加并登录此智能体的账号。'}</span>
+            {!accounts.loading && accounts.scope === 'local' && (
+              <a className="btn" href={'#/account-usage?agentId=' + encodeURIComponent(agentId)}>前往账号管理</a>
+            )}
+            {!accounts.loading && <button type="button" className="btn" disabled={accounts.refreshing}
+              onClick={() => void accounts.refresh(true)}>刷新账号状态</button>}
           </div>
         )}
         <div className="chat-page__composer-box">

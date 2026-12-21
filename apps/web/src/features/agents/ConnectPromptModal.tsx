@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type JSX } from 'react';
+import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { copyToClipboard } from '../../lib/clipboard.ts';
 import { readCurrentTeam } from '../teams/team-context.ts';
 
 export interface ConnectPromptAgentHint {
@@ -53,7 +54,14 @@ export function ConnectPromptModal({
   onClose: () => void;
   existingAgents: readonly ConnectPromptAgentHint[];
 }): JSX.Element | null {
-  const [copied, setCopied] = useState(false);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+
+  useEffect(() => {
+    if (copyState !== 'copied') return;
+    const timer = setTimeout(() => setCopyState('idle'), 2500);
+    return () => clearTimeout(timer);
+  }, [copyState]);
 
   const prompt = useMemo(() => {
     const origin = typeof window !== 'undefined' && window.location?.origin
@@ -65,7 +73,7 @@ export function ConnectPromptModal({
 
   useEffect(() => {
     if (!open) {
-      setCopied(false);
+      setCopyState('idle');
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -78,23 +86,15 @@ export function ConnectPromptModal({
   if (!open) return null;
 
   const copyPrompt = async (): Promise<void> => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(prompt);
-      } else {
-        const el = document.createElement('textarea');
-        el.value = prompt;
-        el.style.position = 'fixed';
-        el.style.opacity = '0';
-        document.body.appendChild(el);
-        el.select();
-        document.execCommand('copy');
-        document.body.removeChild(el);
-      }
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
-    } catch {
-      setCopied(false);
+    const target = field.current;
+    if (!target || copyState === 'copying') return;
+    setCopyState('copying');
+    const copied = await copyToClipboard(target.value);
+    if (field.current !== target) return;
+    setCopyState(copied ? 'copied' : 'failed');
+    if (!copied) {
+      target.focus();
+      target.select();
     }
   };
 
@@ -162,6 +162,7 @@ export function ConnectPromptModal({
 
         <div style={{ padding: '14px 20px', flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
           <textarea
+            ref={field}
             readOnly
             value={prompt}
             aria-label="一键连接智能体提示词"
@@ -193,8 +194,10 @@ export function ConnectPromptModal({
             borderTop: '1px solid var(--border, #e5e7eb)',
           }}
         >
-          <span style={{ fontSize: '12px', color: 'var(--muted, #6b7280)' }}>
-            提示词已自动带入当前 Daxe 服务与 MCP 地址，可直接发送执行。
+          <span role="status" style={{ fontSize: '12px', color: copyState === 'failed' ? 'var(--danger)' : 'var(--muted, #6b7280)' }}>
+            {copyState === 'failed'
+              ? '复制失败，已选中提示词，请按 Ctrl+C 或 ⌘C 复制。'
+              : '提示词已自动带入当前 Daxe 服务与 MCP 地址，可直接发送执行。'}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <button type="button" className="wb-btn wb-btn-sm" onClick={onClose}>
@@ -204,6 +207,7 @@ export function ConnectPromptModal({
               type="button"
               className="wb-btn wb-btn-sm"
               data-testid="copy-connect-prompt-btn"
+              disabled={copyState === 'copying'}
               onClick={() => void copyPrompt()}
               style={{
                 background: 'var(--text, #111827)',
@@ -211,7 +215,7 @@ export function ConnectPromptModal({
                 borderColor: 'var(--text, #111827)',
               }}
             >
-              {copied ? '已复制提示词 ✓' : '复制提示词'}
+              {copyState === 'copied' ? '已复制提示词 ✓' : '复制提示词'}
             </button>
           </div>
         </div>

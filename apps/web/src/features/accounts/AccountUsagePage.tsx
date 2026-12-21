@@ -104,7 +104,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [filterAgent, setFilterAgent] = useState('all');
+  const [filterAgent, setFilterAgent] = useState(() => new URLSearchParams(window.location.hash.split('?')[1]).get('agentId') || 'all');
   const [filterState, setFilterState] = useState<StateFilter>('all');
   const [editor, setEditor] = useState<EditorState>(null);
   const [formBusy, setFormBusy] = useState(false);
