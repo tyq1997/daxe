@@ -1,0 +1,45 @@
+# Daex 生产依赖（PG16 + Redis7）。应用本身仍以 `/opt/daxe/.env` 为准。
+# 端口只绑定回环，避免公网暴露数据库。
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: daex-pg-dev
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - daex_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-daex} -d $${POSTGRES_DB:-daex}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  redis:
+    image: redis:7-alpine
+    container_name: daex-redis-dev
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - daex_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  daex_pg_data:
+    name: daex_pg_data
+  daex_redis_data:
+    name: daex_redis_data

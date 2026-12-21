@@ -1556,7 +1556,7 @@ export function completeRemoteChatOutbox(
       db.sqlite.prepare(
         `INSERT OR IGNORE INTO remote_chat_messages (id, agent_id, session_id, role, content, created_at)
          VALUES (?, ?, ?, 'assistant', ?, ?)`,
-      ).run(input.replyId && !error ? messageKey(agentId, sessionId, input.replyId) : `rmsg-${existing.id}-reply`, agentId, sessionId, text.slice(0, 32_000), now);
+      ).run(`rmsg-${existing.id}-reply`, agentId, sessionId, text.slice(0, 32_000), now);
       db.sqlite.prepare(
         'UPDATE remote_chat_sessions SET updated_at = ? WHERE agent_id = ? AND session_id = ?',
       ).run(now, agentId, sessionId);

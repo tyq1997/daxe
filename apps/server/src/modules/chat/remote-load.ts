@@ -9,6 +9,8 @@ export const RemoteLoad = z.object({
   pressure: z.enum(['memory', 'cpu', 'recovering', 'normal']),
   active: z.number().int().min(0).max(10000), slots: z.number().int().min(0).max(100),
   instance: z.string().uuid(),
+  host: z.string().trim().min(1).max(128).optional(),
+  platform: z.string().trim().min(1).max(64).optional(),
 }).strict().refine(s => s.availableMiB <= s.totalMiB);
 type Sample = z.infer<typeof RemoteLoad>;
 type Snapshot = Sample & { at: string; incident?: string; incidentAt?: string };

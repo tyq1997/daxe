@@ -244,7 +244,7 @@ const MessageRow = memo(function MessageRow({
               </div>
             )}
             {message.status === 'canceled' && (
-              <p className="chat-message__notice">已停止生成</p>
+              <p className="chat-message__notice">{message.error || '已停止生成'}</p>
             )}
             {message.status === 'error' && (
               <p className="chat-message__error">{message.error ?? '生成失败'}</p>
@@ -435,6 +435,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
   const scrollSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingScrollTop = useRef<string | null>(null);
 
+  const contentRef = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
   useEffect(() => {
     restored.current = false;
@@ -442,6 +443,20 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
     setFollow(true);
     prependAnchor.current = null;
     if (scrollKey) writeChatDraft(scrollKey, '');
+  }, [scrollKey]);
+
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const element = scrollRef.current;
+      if (!element || prependAnchor.current) return;
+      if (followRef.current) {
+        element.scrollTop = element.scrollHeight;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
   }, [scrollKey]);
 
   useEffect(() => () => {
@@ -472,7 +487,15 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
       });
-      return () => cancelAnimationFrame(raf);
+      const settle = setTimeout(() => {
+        if (followRef.current && scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      }, 120);
+      return () => {
+        cancelAnimationFrame(raf);
+        clearTimeout(settle);
+      };
     }
     const tail = messages.at(-1);
     const tailId = tail?.id ?? '';
@@ -660,30 +683,32 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           role="log"
           aria-live="polite"
         >
-          {beforeMessages}
-          {messages.map((message, index) => {
-            const day = days[index] ?? '';
-            const previous = index > 0 ? (days[index - 1] ?? null) : null;
-            return (
-              <div
-                key={message.id}
-                className={`message-row message-row--${message.role}${message.status === 'streaming' ? ' is-streaming' : ''}`}
-                data-message-row={message.id}
-                data-role={message.role}
-                data-status={message.status}
-              >
-                <MessageRow
-                  message={message}
-                  showDate={day !== previous}
-                  day={day}
-                  copied={copiedId === message.id}
-                  onCopy={copy}
-                  onRetry={onRetry}
-                  references={references}
-                />
-              </div>
-            );
-          })}
+          <div ref={contentRef} className="message-list__content">
+            {beforeMessages}
+            {messages.map((message, index) => {
+              const day = days[index] ?? '';
+              const previous = index > 0 ? (days[index - 1] ?? null) : null;
+              return (
+                <div
+                  key={message.id}
+                  className={`message-row message-row--${message.role}${message.status === 'streaming' ? ' is-streaming' : ''}`}
+                  data-message-row={message.id}
+                  data-role={message.role}
+                  data-status={message.status}
+                >
+                  <MessageRow
+                    message={message}
+                    showDate={day !== previous}
+                    day={day}
+                    copied={copiedId === message.id}
+                    onCopy={copy}
+                    onRetry={onRetry}
+                    references={references}
+                  />
+                </div>
+              );
+            })}
+          </div>
         </div>
         {!follow && (
           <button

@@ -1,0 +1,41 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /positions/positions.yaml
+
+clients:
+  - url: http://daex-loki:3100/loki/api/v1/push
+
+scrape_configs:
+  # 应用日志：systemd journal（daxe.service）→ Loki
+  - job_name: daex-journal
+    journal:
+      labels:
+        job: daex
+        unit: daxe.service
+      path: /run/log/journal
+      max_age: 12h
+    relabel_configs:
+      - source_labels: ["__journal__systemd_unit"]
+        target_label: unit
+      - source_labels: ["__journal_priority_keyword"]
+        target_label: level
+    pipeline_stages:
+      - json:
+          expressions:
+            level: level
+            requestId: reqId
+            msg: msg
+      - labels:
+          level:
+          requestId:
+
+  # Nginx access/error
+  - job_name: nginx
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: nginx
+          __path__: /var/log/nginx/*.log

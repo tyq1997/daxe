@@ -153,8 +153,8 @@ export function remoteWorkBuddyPrompt(
     '将下一行写入同目录 workbuddy-remote.json（UTF-8 无 BOM，仅当前用户可读：Windows 使用 icacls 移除继承并只授权当前用户，macOS/Linux 使用 chmod 600）。',
     JSON.stringify(config),
     '3. 配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/workbuddy-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
-    '4. 验证心跳在线：启动后等待至少 25 秒（桥接默认每 20 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接。之后 Daxe 会通过同一加密通道自动下发官方 WorkBuddy CLI 安装与扫码登录指令；不要手动打印或转发任何登录地址。',
-    '若远端需要终端兜底登录，可运行：node workbuddy-remote-bridge.mjs --login --config <同目录 workbuddy-remote.json>。',
+    '4. 验证心跳在线并完成 WorkBuddy 登录：启动后等待至少 25 秒（桥接默认每 20 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接。',
+    '5. 若远端 WorkBuddy CLI 尚未登录：请直接执行 `node workbuddy-remote-bridge.mjs --login --config <同目录 workbuddy-remote.json>`（若仍报 Authentication required 或未返回链接，可直接运行 `codebuddy login`），在远端打开官方登录网页，并把获取到的官方登录网址（`https://copilot.tencent.com/login...`）直接输出在你的回复结果中，方便用户自行打开并扫码完成登录（注意：只输出官方登录网页地址，严禁输出任何密钥或 JSON 配置）。',
   ].join('\n');
 }
 
@@ -189,8 +189,7 @@ export function remoteCodexPrompt(
     '3. 确认远端已安装官方 Codex CLI（codex --version），并保留远端已有登录（CODEX_HOME 下的 auth.json，或远端环境变量中的 OPENAI_API_KEY）。',
     '配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/codex-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
     '4. 启动后等待至少 25 秒（桥接默认每 20 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步模型。',
-    '若远端 Codex CLI 未登录，Daxe 会在同一加密 Relay v4 通道下发 auth/start，由桥接运行 codex login --device-auth 并在 Daxe 页面展示 8 位设备码与验证页；无需开放远程桌面，不要在回复或日志输出设备码。',
-    '兜底：可在远端终端运行 node codex-remote-bridge.mjs --login --config <同目录 codex-remote.json>；若远端已有 Codex 登录凭据或 API Key，桥接会直接复用，无需重复登录。',
+    '5. 若远端 Codex CLI 尚未登录：可直接运行 `codex login --device-auth`（或 `node codex-remote-bridge.mjs --login --config <同目录 codex-remote.json>`），在远端打开官方验证网页，并将官方登录验证网址与一次性设备码直接输出在你的回复结果中，方便用户在任意设备浏览器打开完成登录（注意：严禁输出 `codex-remote.json` 中的任何密钥或配置）。若远端已有 Codex 登录凭据或 API Key，桥接会直接复用，无需重复登录。',
   ].join('\n');
 }
 
@@ -219,7 +218,7 @@ export function remoteAntigravityPrompt(
     '3. 确认远端已安装官方 Antigravity CLI（agy --version）。桥接会自动复用远端桌面端或 agy login 的登录态，不要删除或覆盖远端已有登录凭据。',
     '配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/antigravity-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
     '4. 启动后等待至少 65 秒（桥接默认每 60 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步模型与登录态。',
-    '5. 若远端尚未登录：请在远端本机终端执行 agy login，或直接登录远端 Antigravity 桌面客户端；Daxe 页面会展示登录引导并持续轮询远端心跳，检测到登录态后自动变绿，无需在 Daxe 中重复登录。',
+    '5. 若远端尚未登录：请直接执行 `agy login`（或在远端打开 Antigravity 桌面端登录），在远端打开官方登录网页，并将获取到的官方登录网址直接输出在你的回复结果中，方便用户自行打开完成登录（注意：严禁输出任何密钥或 JSON 配置）；完成登录后 Daxe 轮询心跳会自动变绿。',
   ].join('\n');
 }
 
@@ -249,8 +248,7 @@ export function remoteTraePrompt(
     '3. 确认远端已安装官方 TRAE CLI 2.0（运行 traecli --version；找不到时设置 TRAECLI_BIN 或加入 PATH）。桥接通过 `traecli acp serve` 的 stdio JSON-RPC 执行本机会话，并自动同步远端可用模型。',
     '4. 配置后台常驻守护并立即启动：Windows 可用计划任务（登录时运行 node.exe 执行桥接脚本并记录日志到同目录 bridge.log），macOS/Linux 用 systemd --user 服务（Restart=always）或等价常驻守护。使用 node 的绝对路径和工作目录 ~/.daxe/trae-remote，不要占用前台终端，也不要把 JSON 密钥放进命令行参数或日志。',
     '5. 启动后等待至少 45 秒（桥接默认每 30 秒上报心跳），确认桥接进程存活且 bridge.log 没有中继/身份错误；Daxe 端会显示该远程智能体已连接并同步登录态与模型。',
-    '6. Trae 登录必须在远端主机终端完成：执行 `traecli login`（TRAE IDE 的登录与 traecli 不共享）。桥接会探测 `traecli login status` 并在心跳中上报登录态，完成登录后 Daxe 自动变绿；未登录时在 Daxe 远程 Trae 登录面板点击「重新检测远端 Trae 登录状态」即可读取最新心跳。',
-    '兜底：可在远端终端运行 node trae-remote-bridge.mjs --login --config <同目录 trae-remote.json>，由桥接以交互方式运行 `traecli login` 并轮询 login status 直到登录成功。',
+    '6. 若远端 Trae CLI 尚未登录（TRAE IDE 的登录与 traecli 不共享）：请直接执行 `traecli login`（或 `node trae-remote-bridge.mjs --login --config <同目录 trae-remote.json>`），在远端打开官方登录网页，并将获取到的官方登录网址直接输出在你的回复结果中，方便用户自行打开并扫码/授权完成登录（注意：严禁输出任何密钥或 JSON 配置）。桥接探测到 `traecli login status` 通过后 Daxe 会自动变绿。',
   ].join('\n');
 }
 

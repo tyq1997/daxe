@@ -52,6 +52,9 @@ export function ChatPage(): ReactElement {
     name: agent.name,
     adapterType: agent.adapterType,
     platformId: agent.platformId ?? null,
+    scope: agent.scope,
+    deviceId: agent.deviceId ?? null,
+    remotePlatform: agent.remotePlatform ?? null,
   }));
   return (
     <NativeChatPage

@@ -11,6 +11,7 @@
 
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { DbHandle } from '../../db/client.ts';
+import { sendRegistrationWelcomeNotification } from '../notifications/store.ts';
 import { isRole, type Role } from '../teams/roles.ts';
 import type { Mailer } from './mailer.ts';
 import { hashPassword, verifyPassword } from './password.ts';
@@ -218,6 +219,7 @@ export class AuthService {
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(userId, email, name, passwordHash, iso(now), iso(now));
+    sendRegistrationWelcomeNotification(this.handle, userId, name);
 
     return { user: this.toUser(this.requireUser(userId)), verificationRequired: true };
   }
@@ -306,6 +308,7 @@ export class AuthService {
         sqlite.prepare(`INSERT INTO users (id, email, name, password_hash, email_verified, created_at, updated_at)
           VALUES (?, ?, ?, ?, 1, ?, ?)`).run(userId, email, name, passwordHash, iso(now), iso(now));
       }
+      sendRegistrationWelcomeNotification(this.handle, userId, name);
       return this.toUser(this.requireUser(userId));
     }).immediate();
   }
@@ -353,6 +356,9 @@ export class AuthService {
       db.prepare(`INSERT INTO users (id, email, name, password_hash, email_verified, central_account_id, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, email, name, passwordHash, input.emailVerified ? 1 : 0, input.centralId ?? null, now, now);
+      if (input.newRegistration) {
+        sendRegistrationWelcomeNotification(this.handle, id, name);
+      }
       return this.toUser(this.requireUser(id));
     }).immediate();
   }

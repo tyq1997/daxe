@@ -1,0 +1,28 @@
+[Unit]
+Description=Daex application server
+After=network.target
+
+[Service]
+Type=simple
+User=daex
+Group=daex
+WorkingDirectory=/opt/daxe/current
+EnvironmentFile=-/opt/daxe/.env
+# TAN-11001：远程 MCP 发布开关；默认关闭，预发布验证后再改为 1。
+EnvironmentFile=-/opt/daxe/mcp.env
+Environment=NODE_ENV=production
+Environment=DAEX_ENABLE_LOCAL_MCP=1
+Environment=DAEX_MCP_TRUST_PROXY=1
+Environment=DAEX_MASTER_KEY_PATH=/opt/daxe/data/master.key
+ExecStart=/usr/bin/node /opt/daxe/current/apps/server/dist/server.js
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/daxe/data /opt/daxe/logs
+
+[Install]
+WantedBy=multi-user.target

@@ -11,7 +11,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
 import { accessSync, chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, cpus, totalmem, freemem } from 'node:os';
+import { homedir, hostname, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -1390,7 +1390,7 @@ export function resourceSampler() {
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
     const slots = cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
-    return { instance, ...sample, pressure, active, slots };
+    return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };
 }
 // END generated resourceSampler

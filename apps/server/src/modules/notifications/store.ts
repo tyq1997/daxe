@@ -207,6 +207,26 @@ export function unreadNotificationCount(db: DbHandle, userId: string): number {
   return cursorOf(db, userId).unreadCount;
 }
 
+export const WELCOME_QQ_GROUP = '740138701';
+
+/** 首次注册时发送一条欢迎消息（按 userId 幂等，不会重复发送）。 */
+export function sendRegistrationWelcomeNotification(
+  db: DbHandle,
+  userId: string,
+  userName?: string,
+): CreateNotificationResult {
+  const greeting = userName?.trim() ? `${userName.trim()}，` : '';
+  return createNotification(db, {
+    userId,
+    teamId: '',
+    kind: 'admin',
+    sourceKey: `welcome:registration:${userId}`,
+    targetType: 'none',
+    title: '欢迎使用 Daxe！',
+    body: `${greeting}欢迎注册并使用 Daxe 多智能体协同工作台！\n\n如在使用过程中遇到问题、需要交流经验或反馈建议，欢迎加入官方交流 QQ 群：${WELCOME_QQ_GROUP}。`,
+  });
+}
+
 export function createNotification(
   db: DbHandle,
   input: CreateNotificationInput,

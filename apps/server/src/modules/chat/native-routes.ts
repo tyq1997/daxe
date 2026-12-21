@@ -4,7 +4,7 @@ import { existsSync, readFileSync, statSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { CodexWriterBusyError, DshWriterBusyError, type NativeChatSettings, type NativeChatSnapshot } from '@daex/adapters';
+import { CodexWriterBusyError, DshWriterBusyError, mergeTraceStep, type NativeChatSettings, type NativeChatSnapshot, type NativeChatTraceStep } from '@daex/adapters';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { appError } from '../../http/errors.ts';
@@ -216,6 +216,95 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       sqlite.exec('ALTER TABLE native_chat_preferences ADD COLUMN custom_title TEXT');
     } catch {
       // 列已存在时忽略
+    }
+  }
+
+  function ensureInflightTable() {
+    deps.db().sqlite.exec(`CREATE TABLE IF NOT EXISTS native_chat_inflight_turns (
+      agent_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      user_text TEXT NOT NULL DEFAULT '',
+      assistant_text TEXT NOT NULL DEFAULT '',
+      trace_json TEXT NOT NULL DEFAULT '[]',
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, session_id)
+    )`);
+  }
+
+  const RESTART_INTERRUPTED_NOTICE = 'Daxe 重启导致本轮对话被打断，已保留中断前输出，可发送「继续」让智能体接着执行。';
+
+  function saveInflightTurn(
+    agentId: string,
+    sessionId: string,
+    userText: string,
+    assistantText: string,
+    trace: readonly NativeChatTraceStep[],
+    startedAt: string,
+  ) {
+    try {
+      ensureInflightTable();
+      deps.db().sqlite.prepare(
+        `INSERT INTO native_chat_inflight_turns (agent_id, session_id, user_text, assistant_text, trace_json, started_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id, session_id) DO UPDATE SET
+           user_text = excluded.user_text,
+           assistant_text = excluded.assistant_text,
+           trace_json = excluded.trace_json,
+           started_at = excluded.started_at,
+           updated_at = excluded.updated_at`,
+      ).run(agentId, sessionId, userText, assistantText, JSON.stringify(trace), startedAt, new Date().toISOString());
+    } catch {
+      // 检查点写入失败不影响主流程
+    }
+  }
+
+  function clearInflightTurn(agentId: string, sessionId?: string) {
+    if (!sessionId) return;
+    try {
+      ensureInflightTable();
+      deps.db().sqlite.prepare('DELETE FROM native_chat_inflight_turns WHERE agent_id = ? AND session_id = ?')
+        .run(agentId, sessionId);
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
+  function readInflightTurn(agentId: string, sessionId: string): {
+    userText: string;
+    assistantText: string;
+    trace: NativeChatTraceStep[];
+    startedAt: string;
+    updatedAt: string;
+  } | null {
+    try {
+      ensureInflightTable();
+      const row = deps.db().sqlite.prepare(
+        `SELECT user_text AS userText, assistant_text AS assistantText, trace_json AS traceJson,
+                started_at AS startedAt, updated_at AS updatedAt
+         FROM native_chat_inflight_turns WHERE agent_id = ? AND session_id = ?`,
+      ).get(agentId, sessionId) as {
+        userText: string;
+        assistantText: string;
+        traceJson: string;
+        startedAt: string;
+        updatedAt: string;
+      } | undefined;
+      if (!row) return null;
+      let trace: NativeChatTraceStep[] = [];
+      try {
+        const parsed = JSON.parse(row.traceJson) as unknown;
+        if (Array.isArray(parsed)) trace = parsed as NativeChatTraceStep[];
+      } catch { /* ignore */ }
+      return {
+        userText: row.userText,
+        assistantText: row.assistantText,
+        trace,
+        startedAt: row.startedAt,
+        updatedAt: row.updatedAt,
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -563,7 +652,57 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       } else {
         snapshot = await provider.read(id, query.data.cursor, compact ? 8 : undefined);
       }
-      const lastMessage = snapshot.messages.at(-1);
+      let snapshotInterrupted = Boolean(snapshot.interrupted);
+      let interruptedReason: string | undefined;
+      let mergedSnapshotMessages = snapshot.messages;
+      const isServerActive = active.has(`${agent.adapterType}:${id}`);
+      if (!query.data.cursor && !isServerActive && !snapshot.busy) {
+        const checkpoint = readInflightTurn(agent.id, id);
+        if (checkpoint) {
+          const startedMs = Date.parse(checkpoint.startedAt) || 0;
+          const hasCompletedReplyAfter = snapshot.messages.some(
+            (msg) =>
+              msg.role === 'assistant' &&
+              msg.status === 'done' &&
+              (Date.parse(msg.createdAt) || 0) >= startedMs &&
+              Boolean(msg.content.trim()),
+          );
+          if (hasCompletedReplyAfter) {
+            clearInflightTurn(agent.id, id);
+          } else {
+            snapshotInterrupted = true;
+            interruptedReason = RESTART_INTERRUPTED_NOTICE;
+            const appended = [...snapshot.messages];
+            const cleanUser = stripInjectedProjectMemory(checkpoint.userText).trim();
+            const tail = appended.at(-1);
+            const hasUserAlready =
+              tail?.role === 'user' && stripInjectedProjectMemory(tail.content).trim() === cleanUser;
+            if (cleanUser && !hasUserAlready) {
+              appended.push({
+                id: `inflight-user-${checkpoint.startedAt}`,
+                role: 'user',
+                content: cleanUser,
+                status: 'done',
+                createdAt: checkpoint.startedAt,
+              });
+            }
+            const finalizedTrace = checkpoint.trace.map((step) =>
+              step.status === 'running' ? { ...step, status: 'done' as const } : step,
+            );
+            appended.push({
+              id: `inflight-assistant-${checkpoint.startedAt}`,
+              role: 'assistant',
+              content: checkpoint.assistantText,
+              ...(finalizedTrace.length ? { trace: finalizedTrace } : {}),
+              status: 'canceled',
+              error: RESTART_INTERRUPTED_NOTICE,
+              createdAt: checkpoint.updatedAt || checkpoint.startedAt,
+            });
+            mergedSnapshotMessages = appended;
+          }
+        }
+      }
+      const lastMessage = mergedSnapshotMessages.at(-1);
       const latestActivityMs = Math.max(
         Date.parse(snapshot.session.updatedAt || '') || 0,
         Date.parse(lastMessage?.createdAt || '') || 0,
@@ -574,14 +713,14 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       const externalPending =
         agent.adapterType !== 'antigravity' &&
         !query.data.cursor &&
-        !snapshot.interrupted &&
+        !snapshotInterrupted &&
         (lastMessage?.role === 'user' || lastMessage?.status === 'streaming') &&
         latestActivityMs > 0 &&
         Date.now() - latestActivityMs < 3 * 60_000;
-      const busy = snapshot.busy || active.has(`${agent.adapterType}:${id}`) || externalPending;
+      const busy = snapshot.busy || isServerActive || externalPending;
       // 按实际消息和运行状态校验，避免同秒更新或客户端未刷新列表时间戳时漏消息。
       const revision = !query.data.cursor
-        ? createHash('sha256').update(JSON.stringify([snapshot, busy])).digest('hex')
+        ? createHash('sha256').update(JSON.stringify([snapshot, mergedSnapshotMessages, snapshotInterrupted, interruptedReason, busy])).digest('hex')
         : undefined;
       if (revision && revision === query.data.revision) return reply.code(204).send();
       if (!query.data.cursor && snapshot.session.id === id) {
@@ -590,12 +729,19 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       }
       deps.archiveMemory?.(request, agent, snapshot);
       const home = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
-      const messages = await Promise.all(snapshot.messages.map(async ({ imagePaths, ...row }) => {
+      const messages = await Promise.all(mergedSnapshotMessages.map(async ({ imagePaths, ...row }) => {
         if (row.role === 'user') row.content = stripInjectedProjectMemory(row.content);
         if (!imagePaths?.length && !row.content.includes('[Daxe 附件 ')) return row;
         return { ...row, ...await attachments.render(row.content, imagePaths ?? [], home) };
       }));
-      return { ...snapshot, messages, busy, revision };
+      return {
+        ...snapshot,
+        messages,
+        busy,
+        interrupted: snapshotInterrupted,
+        ...(interruptedReason ? { interruptedReason } : {}),
+        revision,
+      };
     } catch (error) {
       return reply.status(502).send({ error: { message: errorMessage(error) } });
     }
@@ -727,6 +873,10 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       if (!raw.destroyed && !raw.writableEnded) raw.write(': keepalive\n\n');
     }, 15_000);
     let completedSessionId = fork ? undefined : sessionId;
+    const turnStartedAt = new Date().toISOString();
+    let streamedText = '';
+    let streamedTrace: NativeChatTraceStep[] = [];
+    let checkpointSessionId = fork ? undefined : sessionId;
     try {
       const supportsMemory = Boolean(provider.supportsNativeMemory);
       const { teamId, memoryWrite } = parsed.data;
@@ -744,12 +894,26 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       const context = guidance || handoff
         ? '\n\n<project-memory>\n' + [guidance, handoff].filter(Boolean).join('\n\n') + '\n</project-memory>' : '';
       let receivedReply = false;
+      let lastCheckpointAt = 0;
+      const persistCheckpoint = (force = false) => {
+        if (!checkpointSessionId) return;
+        const nowMs = Date.now();
+        if (!force && nowMs - lastCheckpointAt < 600) return;
+        lastCheckpointAt = nowMs;
+        saveInflightTurn(agent.id, checkpointSessionId, prepared.text, streamedText, streamedTrace, turnStartedAt);
+      };
+      if (checkpointSessionId) {
+        clearInflightTurn(agent.id, checkpointSessionId);
+        persistCheckpoint(true);
+      }
       await provider.send({
         ...(fork ? { forkFromSessionId: sessionId } : { sessionId }), prompt: prepared.text + context, imagePaths: prepared.imagePaths, images: prepared.images,
         memory, model, effort, permission, signal: controller.signal,
         onSession: (session) => {
           const previousBound = completedSessionId ? `${agent.adapterType}:${completedSessionId}` : undefined;
+          const previousCheckpointId = checkpointSessionId;
           completedSessionId = session.id;
+          checkpointSessionId = session.id;
           const bound = `${agent.adapterType}:${session.id}`;
           if (previousBound && previousBound !== bound && !fork) {
             active.delete(previousBound);
@@ -757,6 +921,10 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
             keys.delete(previousBound);
             invalidateAgentCache(agent.id, sessionId);
           }
+          if (previousCheckpointId && previousCheckpointId !== session.id) {
+            clearInflightTurn(agent.id, previousCheckpointId);
+          }
+          persistCheckpoint(true);
           keys.add(bound);
           active.add(bound);
           if (session.cwd) activeTurnCwds.set(bound, session.cwd);
@@ -765,14 +933,20 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         },
         onDelta: (text) => {
           if (text.trim()) receivedReply = true;
+          const isFirst = streamedText.length === 0;
+          streamedText += text;
+          persistCheckpoint(isFirst);
           write({ type: 'delta', text });
         },
         onTrace: (step, options) => {
+          streamedTrace = mergeTraceStep(streamedTrace, step, options);
+          persistCheckpoint(false);
           write({ type: 'trace', step, ...(options?.append ? { append: true } : {}) });
         },
         onAccepted: () => write({ type: 'accepted' }),
         onQueued: () => write({ type: 'queued' }),
       });
+      clearInflightTurn(agent.id, checkpointSessionId);
       if (receivedReply && !controller.signal.aborted && !agent.deviceId && agent.scope === 'local') {
         try {
           deps.db().sqlite.prepare(`INSERT OR REPLACE INTO agent_native_replies(agent_id, agent_version, replied_at)
@@ -788,6 +962,19 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       }
       write({ type: 'done' });
     } catch (error) {
+      const targetCheckpointId = checkpointSessionId ?? completedSessionId ?? (fork ? undefined : sessionId);
+      if (controller.signal.aborted && targetCheckpointId && (streamedText || streamedTrace.length)) {
+        saveInflightTurn(
+          agent.id,
+          targetCheckpointId,
+          prepared.text,
+          streamedText,
+          streamedTrace,
+          turnStartedAt,
+        );
+      } else {
+        clearInflightTurn(agent.id, targetCheckpointId);
+      }
       if (!controller.signal.aborted) request.log.info({ adapter: agent.adapterType, errorType: error instanceof Error ? error.name : typeof error }, 'native chat failed');
       if (!controller.signal.aborted) write({ type: 'error', message: errorMessage(error),
         ...(error instanceof CodexWriterBusyError || error instanceof DshWriterBusyError ? { code: error.code } : {}) });

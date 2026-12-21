@@ -39,7 +39,8 @@ export interface NativeChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  status: 'streaming' | 'done';
+  status: 'streaming' | 'done' | 'canceled' | 'error';
+  error?: string;
   createdAt: string;
   imagePaths?: string[];
   trace?: NativeChatTraceStep[];

@@ -41,6 +41,11 @@ import {
 import { useRemoteLogin } from './remote-login.ts';
 import { RemoteLoginPanel } from './RemoteLoginPanel.tsx';
 import {
+  clearPendingRemoteSetup,
+  savePendingRemoteSetup,
+  type PendingRemoteSetup,
+} from './pending-setup.ts';
+import {
   REMOTE_PLATFORM_OPTIONS,
   isRemoteLoginPlatform,
   remoteLoginPlatformLabel,
@@ -118,6 +123,7 @@ export function AgentForm({
   addToTeam,
   labels = [],
   agentId,
+  resumeRemote,
   onCreateTeam,
   onCancel,
   onSubmit,
@@ -132,6 +138,8 @@ export function AgentForm({
   labels?: LabelRecord[];
   /** TAN-11024：编辑态用于读取真实能力状态与测试/重连/断开。 */
   agentId?: string;
+  /** 恢复上次中断的远程智能体接入/登录流程。 */
+  resumeRemote?: PendingRemoteSetup | null;
   onCreateTeam?: () => void;
   onCancel(): void;
   onSubmit(payload: Record<string, unknown>, imported?: AgentMemoryImport): Promise<void> | void;
@@ -157,18 +165,24 @@ export function AgentForm({
   const [grokChecking, setGrokChecking] = useState(false);
   const [grokDetected, setGrokDetected] = useState<string>('unknown');
   const [grokDetail, setGrokDetail] = useState<string | null>(null);
-  const [addMode, setAddMode] = useState<'local' | 'remote' | 'other'>(initial?.platformId ? 'other' : 'local');
-  const [remotePlatform, setRemotePlatform] = useState<RemoteBridgePlatform>('dsh');
-  const [remoteName, setRemoteName] = useState('远程 DSH');
-  const [remoteNameEdited, setRemoteNameEdited] = useState(false);
-  const [remoteTeamId, setRemoteTeamId] = useState(defaultTeamId || addToTeam || teams[0]?.id || '');
+  const [addMode, setAddMode] = useState<'local' | 'remote' | 'other'>(
+    resumeRemote ? 'remote' : initial?.platformId ? 'other' : 'local',
+  );
+  const [remotePlatform, setRemotePlatform] = useState<RemoteBridgePlatform>(resumeRemote?.platform ?? 'dsh');
+  const [remoteName, setRemoteName] = useState(resumeRemote?.name ?? '远程 DSH');
+  const [remoteNameEdited, setRemoteNameEdited] = useState(Boolean(resumeRemote));
+  const [remoteTeamId, setRemoteTeamId] = useState(resumeRemote?.teamId || defaultTeamId || addToTeam || teams[0]?.id || '');
   const [remoteTarget, setRemoteTarget] = useState<{
     id: string;
     name: string;
     teamId: string;
     platform: RemoteBridgePlatform;
-  } | null>(null);
-  const [remoteCodexHome, setRemoteCodexHome] = useState('');
+  } | null>(
+    resumeRemote
+      ? { id: resumeRemote.agentId, name: resumeRemote.name, teamId: resumeRemote.teamId, platform: resumeRemote.platform }
+      : null,
+  );
+  const [remoteCodexHome, setRemoteCodexHome] = useState(resumeRemote?.codexHome ?? '');
   const [remoteEndpoints, setRemoteEndpoints] = useState<{
     publicOrigin: string | null;
     lanOrigins: string[];
@@ -180,7 +194,9 @@ export function AgentForm({
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteError, setRemoteError] = useState('');
   const [remoteCopied, setRemoteCopied] = useState('');
-  const [remoteConnState, setRemoteConnState] = useState<'idle' | 'checking' | 'connected' | 'failed'>('idle');
+  const [remoteConnState, setRemoteConnState] = useState<'idle' | 'checking' | 'connected' | 'failed'>(
+    resumeRemote?.connState ?? 'idle',
+  );
   const [remoteConnAttempts, setRemoteConnAttempts] = useState(0);
   const [remoteConnDetail, setRemoteConnDetail] = useState('');
   const remoteBottomRef = useRef<HTMLDivElement | null>(null);
@@ -194,16 +210,44 @@ export function AgentForm({
     promptText: string;
     commands: RemoteWorkBuddyCommands | null;
     codexHome?: string;
-  } | null>(null);
-  const [remoteShell, setRemoteShell] = useState<'powershell' | 'bash'>('powershell');
+  } | null>(
+    resumeRemote
+      ? {
+          agentId: resumeRemote.agentId,
+          name: resumeRemote.name,
+          cloud: resumeRemote.cloud,
+          platform: resumeRemote.platform,
+          teamId: resumeRemote.teamId,
+          promptText: resumeRemote.promptText,
+          commands: resumeRemote.commands,
+          ...(resumeRemote.codexHome ? { codexHome: resumeRemote.codexHome } : {}),
+        }
+      : null,
+  );
+  const remoteShell: 'powershell' | 'bash' = 'powershell';
   const remoteLoginActive = Boolean(remoteResult && isRemoteLoginPlatform(remoteResult.platform));
   const remoteLogin = useRemoteLogin({
     agentId: remoteLoginActive ? remoteResult!.agentId : null,
     teamId: remoteLoginActive ? (remoteResult!.teamId || null) : null,
     platform: remoteLoginActive && isRemoteLoginPlatform(remoteResult!.platform) ? remoteResult!.platform : 'workbuddy',
     enabled: remoteConnState === 'connected' && remoteLoginActive,
-    onSignedIn: () => { void onBatchCreated?.(); },
+    onSignedIn: () => {
+      if (remoteResult?.agentId) clearPendingRemoteSetup(remoteResult.agentId);
+      void onBatchCreated?.();
+    },
   });
+  useEffect(() => {
+    if (!remoteResult) return;
+    if (!isRemoteLoginPlatform(remoteResult.platform) && remoteConnState === 'connected') {
+      clearPendingRemoteSetup(remoteResult.agentId);
+      return;
+    }
+    savePendingRemoteSetup({
+      ...remoteResult,
+      connState: remoteConnState,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [remoteResult, remoteConnState]);
   const [scanError, setScanError] = useState('');
   const [platformChoice, setPlatformChoice] = useState(() =>
     initial?.platformId || (initial?.command || initial?.adapterType === 'external' ? initial.adapterType : ''),
@@ -1140,79 +1184,43 @@ export function AgentForm({
   const remotePanel = remoteResult && (
     isRemoteLoginPlatform(remoteResult.platform) ? (
       <div className="agent-remote-result" data-testid="remote-bootstrap-result">
-        <p role="status">
-          「{remoteResult.name}」的远程 {remoteLoginPlatformLabel(remoteResult.platform)} 接入引导已生成。请仅私下发送给目标主机的 AI，
-          勿公开提示词、命令或配置文件（含专属密钥）。
-        </p>
-        <small className="muted">{remoteResult.cloud
-          ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
-          : '仅局域网可用。请检查桌面端云服务配置。'}</small>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' }}>
-          <button
-            type="button"
-            className="lw-secondary"
-            data-testid="remote-copy-prompt"
-            onClick={() => void copyText(remoteResult.promptText, 'AI 配置提示词')}
-          >
-            复制 AI 配置提示词
-          </button>
-          <button
-            type="button"
-            className="lw-primary"
-            data-testid="remote-copy-command"
-            onClick={() => void copyText(
-              remoteResult.commands?.[remoteShell] ?? '',
-              `终端一键命令（${remoteShellLabel}）`,
-            )}
-          >
-            复制终端一键命令（PowerShell / Bash）
-          </button>
-          {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
-        </div>
-        <div className="agent-remote-shell-switch" role="group" aria-label="终端一键命令类型">
-          <span className="muted">终端类型：</span>
-          <button
-            type="button"
-            className={`lw-secondary${remoteShell === 'powershell' ? ' is-active' : ''}`}
-            aria-pressed={remoteShell === 'powershell'}
-            data-testid="remote-shell-powershell"
-            onClick={() => setRemoteShell('powershell')}
-          >
-            PowerShell
-          </button>
-          <button
-            type="button"
-            className={`lw-secondary${remoteShell === 'bash' ? ' is-active' : ''}`}
-            aria-pressed={remoteShell === 'bash'}
-            data-testid="remote-shell-bash"
-            onClick={() => setRemoteShell('bash')}
-          >
-            Bash
-          </button>
-          <span className="muted">当前复制：{remoteShellLabel}</span>
-        </div>
-        <details>
-          <summary>查看 AI 配置提示词（含密钥）</summary>
-          <textarea
-            readOnly
-            rows={10}
-            translate="no"
-            className="agent-remote-prompt"
-            data-testid={`remote-${remoteResult.platform}-prompt`}
-            value={remoteResult.promptText}
-          />
-        </details>
-        <details>
-          <summary>查看终端一键命令（{remoteShellLabel}，含密钥）</summary>
-          <textarea
-            readOnly
-            rows={10}
-            translate="no"
-            className="agent-remote-prompt"
-            data-testid={`remote-${remoteResult.platform}-command`}
-            value={remoteResult.commands?.[remoteShell] ?? ''}
-          />
-        </details>
+        {remoteResult.promptText ? (
+          <>
+            <p role="status">
+              「{remoteResult.name}」的远程 {remoteLoginPlatformLabel(remoteResult.platform)} 接入引导已生成。请仅私下发送给目标主机的 AI，
+              勿公开提示词、命令或配置文件（含专属密钥）。
+            </p>
+            <small className="muted">{remoteResult.cloud
+              ? '局域网优先 · 云端备用 ' + remoteResult.cloud + ' · 需保持桌面端登录并在线'
+              : '仅局域网可用。请检查桌面端云服务配置。'}</small>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' }}>
+              <button
+                type="button"
+                className="lw-primary"
+                data-testid="remote-copy-prompt"
+                onClick={() => void copyText(remoteResult.promptText, 'AI 配置提示词')}
+              >
+                复制 AI 配置提示词
+              </button>
+              {remoteCopied && <span className="muted" role="status">{remoteCopied}</span>}
+            </div>
+            <details>
+              <summary>查看 AI 配置提示词（含密钥）</summary>
+              <textarea
+                readOnly
+                rows={10}
+                translate="no"
+                className="agent-remote-prompt"
+                data-testid={`remote-${remoteResult.platform}-prompt`}
+                value={remoteResult.promptText}
+              />
+            </details>
+          </>
+        ) : (
+          <p role="status">
+            已恢复「{remoteResult.name}」的远程 {remoteLoginPlatformLabel(remoteResult.platform)} 接入流程，可直接完成下方登录或重新检测连接。
+          </p>
+        )}
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', alignItems: 'center' }}>
           <button
             type="button"
@@ -1225,7 +1233,7 @@ export function AgentForm({
               ? '正在检测连接…'
               : remoteConnState === 'failed'
                 ? '重新检测连接'
-                : '我已发送提示词 / 已执行命令'}
+                : '我已发送提示词'}
           </button>
         </div>
         {remoteConnectionStatus}

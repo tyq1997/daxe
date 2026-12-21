@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Daex PostgreSQL backup daily at 03:20
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

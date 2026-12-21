@@ -69,6 +69,38 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
       if (sessionId && opened?.sessionId && sessionId !== opened.sessionId) throw new Error('Antigravity 返回了其他会话');
       sessionId ??= opened?.sessionId;
       if (!sessionId || sessionId.length > 160) throw new Error('Antigravity 未返回可续接的会话');
+      let config = opened?.configOptions;
+      let desiredModel = options.model;
+      let desiredEffort: string | undefined = options.effort;
+      if (desiredModel) {
+        const modelOpt = acpSelect(config, 'model');
+        if (modelOpt && !modelOpt.choices.some(choice => choice.id === desiredModel)) {
+          // `agy models` outputs combined IDs such as `gemini-helium-low` or `claude-opus-5-5-medium`,
+          // while ACP splits `model` (`gemini-helium`) and `thought_level` (`low`) into two configOptions.
+          const suffixMatch = /^(.*)-(xhigh|high|medium|low)$/i.exec(desiredModel);
+          if (suffixMatch) {
+            const baseModel = suffixMatch[1]!;
+            const level = suffixMatch[2]!.toLowerCase();
+            if (modelOpt.choices.some(choice => choice.id === baseModel)) {
+              desiredModel = baseModel;
+              desiredEffort ??= level;
+            }
+          }
+        }
+      }
+      for (const [category, desired] of [['model', desiredModel], ['thought_level', desiredEffort], ['mode', options.mode]] as const) {
+        if (!desired) continue;
+        const option = acpSelect(config, category);
+        if (!option) continue;
+        // The CLI also falls back to default when the terminal sandbox does not offer Auto mode.
+        const value = category === 'mode' && desired === 'auto' && !option.choices.some(choice => choice.id === desired)
+          ? 'default' : desired;
+        if (option.current === value) continue;
+        if (!option.choices.some(choice => choice.id === value)) throw new Error('Antigravity ACP 未提供所选' +
+          (category === 'model' ? '模型' : category === 'mode' ? '权限模式' : '推理档位'));
+        config = ((await channel.request('session/set_config_option', { sessionId, configId: option.id, value })).result as SessionState)?.configOptions;
+        if (acpSelect(config, category)?.current !== value) throw new Error('Antigravity ACP 未确认当前会话配置');
+      }
       options.onConversationId?.(sessionId);
       turn.onSession({
         id: sessionId,
@@ -76,19 +108,6 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         cwd: options.cwd,
         updatedAt: new Date().toISOString(),
       });
-      let config = opened?.configOptions;
-      for (const [category, desired] of [['model', options.model], ['thought_level', options.effort], ['mode', options.mode]] as const) {
-        if (!desired) continue;
-        const option = acpSelect(config, category);
-        // The CLI also falls back to default when the terminal sandbox does not offer Auto mode.
-        const value = category === 'mode' && desired === 'auto' && !option?.choices.some(choice => choice.id === desired)
-          ? 'default' : desired;
-        if (option?.current === value) continue;
-        if (!option?.choices.some(choice => choice.id === value)) throw new Error('Antigravity ACP 未提供所选' +
-          (category === 'model' ? '模型' : category === 'mode' ? '权限模式' : '推理档位'));
-        config = ((await channel.request('session/set_config_option', { sessionId, configId: option.id, value })).result as SessionState)?.configOptions;
-        if (acpSelect(config, category)?.current !== value) throw new Error('Antigravity ACP 未确认当前会话配置');
-      }
       turn.signal.throwIfAborted();
       prompting = true;
       turn.onAccepted?.();

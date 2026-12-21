@@ -1636,34 +1636,13 @@ export class PatrolService {
    * 同一阻塞回合（recovery.first.at）只提醒一次；不复制日志正文。
    */
   private notifyPatrolResult(
-    scope: string,
-    task: Task,
-    outcome: 'blocked',
-    key: string,
+    _scope: string,
+    _task: Task,
+    _outcome: 'blocked',
+    _key: string,
   ): void {
-    const teamId = this.teamOf(scope);
-    const recipients = new Set<string>();
-    const owner = this.patrolForTask(scope, task)?.ownerId;
-    if (owner) recipients.add(owner);
-    const issue = this.db
-      .prepare('SELECT creator_type AS creatorType, creator_id AS creatorId FROM issues WHERE id = ?')
-      .get(task.issueId) as { creatorType: string; creatorId: string } | undefined;
-    if (issue?.creatorType === 'user' && issue.creatorId) recipients.add(issue.creatorId);
-    for (const userId of recipients) {
-      createNotification(this.deps.db, {
-        userId,
-        teamId,
-        projectId: task.projectId,
-        issueId: task.issueId,
-        kind: 'patrol_result',
-        sourceKey: `patrol:${task.patrolId ?? this.patrolIdFor(scope, task) ?? 'team'}:${task.issueId}:${outcome}:${key}`,
-        targetType: 'patrol',
-        targetId: task.issueId,
-        actorType: 'agent',
-        actorId: 'daxe',
-        payload: { outcome },
-      });
-    }
+    // 系统不再自动向用户推送轮巡消息通知（仅首次注册发送欢迎消息）。
+    return;
   }
 
   private update(teamId: string, task: Task, patch: Partial<Task>) {

@@ -23,11 +23,17 @@ import { AgentDetail, AgentStatusSummary } from './AgentStatus.tsx';
 import type { AgentHealthDimensionData, AgentHealthMatrixData } from './AgentHealthMatrix.tsx';
 import { AgentOnboardingWizard } from '../onboarding/AgentOnboardingWizard.tsx';
 import { ConnectPromptModal } from './ConnectPromptModal.tsx';
+import {
+  clearPendingRemoteSetup,
+  readPendingRemoteSetups,
+  type PendingRemoteSetup,
+} from './pending-setup.ts';
 import { HEALTH_LABEL, EMPTY_FORM, agentPlatformLabel, codexDisplayAgents, fromAgent, sortAgents, usesDefaultCodexHistory, type AgentFormValues, type RunLike } from './logic.ts';
 import type { AgentPresetView, AgentRecord, CreateAgentPayload, UpdateAgentPayload } from './types.ts';
 import { McpCardSummary } from './mcp-health/McpHealth.tsx';
 import type { McpAgentView } from './mcp-health/logic.ts';
 import { ChatAgentIcon } from '../chat/ChatAgentIcon.tsx';
+import { MyDevicesPanel } from './MyDevicesPanel.tsx';
 
 /**
  * `/agents` 卡片墙（TAN-9849）。
@@ -83,7 +89,14 @@ export function AgentList({
   const currentTeamId = resolveInitialTeam(teams, storedTeam) ?? '';
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [editing, setEditing] = useState<{ mode: 'create' | 'edit' | 'clone'; initial?: AgentFormValues; id?: string; teamId?: string } | null>(null);
+  const [editing, setEditing] = useState<{
+    mode: 'create' | 'edit' | 'clone';
+    initial?: AgentFormValues;
+    id?: string;
+    teamId?: string;
+    resumeRemote?: PendingRemoteSetup | null;
+  } | null>(null);
+  const [pendingSetups, setPendingSetups] = useState<Record<string, PendingRemoteSetup>>(() => readPendingRemoteSetups());
   const [selected, setSelected] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunLike[]>([]);
   const [codexReview, setCodexReview] = useState('');
@@ -138,6 +151,7 @@ export function AgentList({
   const closeAddDialog = (): void => {
     createdForImport.current = undefined;
     setEditing(null);
+    setPendingSetups(readPendingRemoteSetups());
     addButton.current?.focus();
   };
 
@@ -311,6 +325,8 @@ export function AgentList({
     if (typeof confirm === 'function' && !confirm(`删除智能体「${agent.name}」？该操作不可撤销。`)) return;
     try {
       await client.delete<void>(`/api/agents/${encodeURIComponent(agent.id)}`, { headers: agent.teamId ? agentTeamHeaders(agent.teamId) : {} });
+      clearPendingRemoteSetup(agent.id);
+      setPendingSetups(readPendingRemoteSetups());
       setNotice(`已删除 ${agent.name}`);
       setSelected(null);
       onRegistryChanged?.();
@@ -585,6 +601,8 @@ export function AgentList({
         </section>
       )}
 
+      {!loading && <MyDevicesPanel client={client} refreshKey={agents.length + statuses.length} />}
+
       <section className="agent-grid" data-testid="agent-grid">
         {visible.map((agent) => {
           const status = statusOf(agent);
@@ -595,6 +613,30 @@ export function AgentList({
           const repairing = Boolean(healthBusyMap[agent.id]);
           const mcp = mcpHealth?.get(agent.id);
           const platformLabel = agentPlatformLabel(agent);
+          const savedPending = pendingSetups[agent.id];
+          const isUnfinishedRemote =
+            agent.adapterType === 'external' &&
+            agent.scope === 'remote' &&
+            Boolean(agent.remotePlatform) &&
+            (Boolean(savedPending) ||
+              Boolean(remoteLoginNeeds(agent)) ||
+              !(healthOverrides[agent.id] ?? status?.healthMatrix)?.allReady);
+          const resumePayload: PendingRemoteSetup | null = isUnfinishedRemote
+            ? savedPending ?? {
+                agentId: agent.id,
+                name: agent.name,
+                cloud: null,
+                platform: agent.remotePlatform as PendingRemoteSetup['platform'],
+                teamId: agent.teamId ?? currentTeamId,
+                promptText: '',
+                commands: null,
+                connState:
+                  agent.health === 'connected' || status?.status === 'idle' || status?.status === 'working'
+                    ? 'connected'
+                    : 'checking',
+                updatedAt: new Date().toISOString(),
+              }
+            : null;
           return (
             <article key={agent.id} className={`agent-card status-${status?.status ?? 'unknown'}`} data-testid="agent-card" data-agent-id={agent.id}>
               <header className="agent-card-head">
@@ -671,6 +713,23 @@ export function AgentList({
                 </details>
               )}
               <footer className="agent-card-actions">
+                {resumePayload && (
+                  <button
+                    type="button"
+                    className="lw-primary"
+                    data-testid="agent-resume-setup"
+                    data-agent-id={agent.id}
+                    onClick={() =>
+                      setEditing({
+                        mode: 'create',
+                        teamId: agent.teamId ?? currentTeamId,
+                        resumeRemote: resumePayload,
+                      })
+                    }
+                  >
+                    继续添加
+                  </button>
+                )}
                 <a className="lw-secondary" href={`#/chat?agent=${encodeURIComponent(agent.id)}`}>会话</a>
                 {onOpenConnection && (
                   <button
@@ -742,6 +801,7 @@ export function AgentList({
       {editing?.mode === 'create' && (
         <dialog ref={addDialog} className="agent-add-dialog" aria-labelledby="agent-form-title" onClose={closeAddDialog}>
           <AgentForm
+            key={editing.resumeRemote?.agentId ?? 'new'}
             mode="create"
             presets={presets}
             initial={{ ...EMPTY_FORM, platformId: '', adapterType: 'custom' }}
@@ -749,10 +809,14 @@ export function AgentList({
             defaultTeamId={editing.teamId ?? currentTeamId}
             addToTeam={editing.teamId}
             labels={labels}
+            resumeRemote={editing.resumeRemote}
             onCreateTeam={onCreateTeam}
             onCancel={() => addDialog.current?.close()}
             onSubmit={submit}
-            onBatchCreated={load}
+            onBatchCreated={async () => {
+              setPendingSetups(readPendingRemoteSetups());
+              await load();
+            }}
           />
         </dialog>
       )}

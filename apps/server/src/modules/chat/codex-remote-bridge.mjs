@@ -19,7 +19,7 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, cpus, totalmem, freemem } from 'node:os';
+import { homedir, hostname, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -575,12 +575,12 @@ export function classifyCodexFailure(input = {}) {
       /url error/i.test(text) || /failed to connect to responses websocket/i.test(text)) {
     return { code: 'NETWORK', message: `网络不可达：${message}`, retryable: true };
   }
+  if (/unexpected argument|unknown option|unrecognized subcommand/i.test(text)) {
+    return { code: 'ARGS', message: `CLI 不接受当前启动参数（版本可能已变更）：${message}`, retryable: false };
+  }
   if (/sandbox/i.test(text) || /read-only file system/i.test(text) || /operation not permitted/i.test(text) ||
       /permission denied/i.test(text) || /cannot write/i.test(text)) {
     return { code: 'SANDBOX', message: `沙箱拒绝写入：${message}`, retryable: false };
-  }
-  if (/unexpected argument|unknown option|unrecognized subcommand/i.test(text)) {
-    return { code: 'ARGS', message: `CLI 不接受当前启动参数（版本可能已变更）：${message}`, retryable: false };
   }
   return {
     code: 'UNKNOWN',
@@ -724,13 +724,19 @@ export function buildCodexExecArgs(options = {}) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(threadId))) {
       throw new BridgeError('无效的 Codex 会话 ID', 'ARGS');
     }
-    args.push('resume', String(threadId));
+    args.push('resume');
   }
   if (options.json !== false) args.push('--json');
   args.push('--skip-git-repo-check');
-  if (options.cwd) args.push('-C', String(options.cwd));
+  // `codex exec resume` 不接受 `-C` 与 `--sandbox`；工作目录已由 spawn({ cwd }) 传入，
+  // 沙箱模式在 resume 子命令下必须通过 `-c sandbox_mode=...` 传递。
+  if (options.cwd && !threadId) args.push('-C', String(options.cwd));
   if (options.model) args.push('--model', String(options.model));
-  args.push('--sandbox', sandbox);
+  if (threadId) {
+    args.push('-c', `sandbox_mode=${sandbox}`);
+  } else {
+    args.push('--sandbox', sandbox);
+  }
   // Codex 0.173 rejects `--ask-for-approval` on `exec`; only the config key works.
   args.push('-c', `approval_policy=${approval}`);
   if (options.effort) {
@@ -738,6 +744,7 @@ export function buildCodexExecArgs(options = {}) {
     if (/^[A-Za-z0-9_-]{1,24}$/.test(effort)) args.push('-c', `model_reasoning_effort=${effort}`);
   }
   if (Array.isArray(options.extraArgs) && options.extraArgs.length) args.push(...options.extraArgs.map(String));
+  if (threadId) args.push(String(threadId));
   args.push('-');
   return args;
 }
@@ -1428,7 +1435,7 @@ export function resourceSampler() {
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
     const slots = cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
-    return { instance, ...sample, pressure, active, slots };
+    return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };
 }
 // END generated resourceSampler

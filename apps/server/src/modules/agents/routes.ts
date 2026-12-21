@@ -26,6 +26,7 @@ import {
   requestRemoteLogin,
   waitForRemoteLogin,
 } from '../chat/remote-chat.ts';
+import { listMyDevices, renameMyDevice } from './my-devices.ts';
 
 export interface AgentRoutesDeps {
   accountId?: (request: FastifyRequest) => string;
@@ -864,6 +865,37 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRoutesDeps)
       const detail = firstLine(output) || err.message;
       const status = LOGGED_OUT_HINT.test(output) ? 'logged-out' : 'error';
       return reply.send({ installed: true, status, version: null, detail });
+    }
+  });
+
+  app.get('/api/agents/my-devices', async (request, reply) => {
+    try {
+      const db = deps.db?.();
+      if (!db) return reply.send({ items: [] });
+      const visibleIds = deps.visibleAgentIds?.(request);
+      const visibleTeams = deps.visibleTeamIds?.(request);
+      const allAgents = deps.service().list({});
+      const filtered = allAgents.filter((agent) => {
+        if (visibleIds && !visibleIds.has(agent.id)) return false;
+        if (visibleTeams && agent.teamId && !visibleTeams.includes(agent.teamId)) return false;
+        return true;
+      });
+      return reply.send({ items: listMyDevices(db, filtered) });
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.patch('/api/agents/my-devices/:key', async (request, reply) => {
+    try {
+      const db = deps.db?.();
+      if (!db) return reply.status(503).send({ error: { code: 'UNAVAILABLE', message: '数据库未就绪' } });
+      const key = decodeURIComponent(String((request.params as { key?: string }).key ?? '')).trim();
+      const body = z.object({ name: z.string().trim().max(64) }).strict().parse(request.body ?? {});
+      const updated = renameMyDevice(db, key, body.name);
+      return reply.send(updated);
+    } catch (error) {
+      return fail(reply, error);
     }
   });
 

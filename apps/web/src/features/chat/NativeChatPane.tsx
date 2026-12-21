@@ -93,6 +93,7 @@ interface NativeSnapshot {
   messages: ChatMessage[];
   busy: boolean;
   interrupted?: boolean;
+  interruptedReason?: string;
   historyCursor?: string;
   hasQueuedMessages?: boolean;
   desktopSync?: boolean;
@@ -559,7 +560,7 @@ export function NativeChatPane({
             stale: Boolean(pending.current),
           });
           if (result.interrupted) {
-            interruptedMap.set(active, '上一轮回复已中断，可发送「继续」让智能体接着执行。');
+            interruptedMap.set(active, result.interruptedReason || '上一轮回复已中断，可发送「继续」让智能体接着执行。');
           } else {
             interruptedMap.delete(active);
           }
@@ -732,7 +733,7 @@ export function NativeChatPane({
   const canQueue = desktopSync || Boolean(info?.canQueue);
   const canCompose = Boolean(
     info?.canSend &&
-      (active || hasDraftSession) &&
+      (active || hasDraftSession || info?.canCreate) &&
       !opening &&
       !updatingModel &&
       !creatingSession &&
@@ -1062,7 +1063,7 @@ export function NativeChatPane({
         if (isViewingTurn()) {
           if (accepted) setMemoryWrite(true);
           pending.current =
-            upstream && !queued && answer.status === 'done'
+            upstream && !queued && (answer.status === 'done' || answer.status === 'error')
               ? { afterId, user, answer: { ...answer } }
               : undefined;
           setHistory((previous) =>

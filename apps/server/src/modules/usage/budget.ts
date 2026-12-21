@@ -1122,36 +1122,13 @@ export class BudgetService {
         .all(view.projectId) as Array<{ userId: string }>;
       for (const owner of projectOwners) recipients.add(owner.userId);
     }
-    const title =
-      stage === 'warning'
-        ? `预算告警：${view.scope} ${view.scopeId} 已用 ${(view.ratio * 100).toFixed(1)}%`
-        : `预算超限：${view.scope} ${view.scopeId} 已暂停派单`;
-    for (const userId of recipients) {
-      createNotification(this.handle, {
-        userId,
-        teamId,
-        kind,
-        sourceKey: `${kind}:${view.id}:${view.periodKey}`,
-        projectId: view.projectId,
-        targetType: 'none',
-        actorType: 'system',
-        actorId: 'budget-engine',
-        title,
-        payload: {
-          budgetId: view.id,
-          scope: view.scope,
-          scopeId: view.scopeId,
-          stage,
-          source,
-          spentMicroUsd: view.spentMicroUsd,
-          limitMicroUsd: view.limitMicroUsd,
-          ratio: view.ratio,
-          currency: view.currency,
-          periodStart: view.currentPeriodStart,
-          periodEnd: view.currentPeriodEnd,
-        },
-      });
-    }
+    // 系统不再自动向用户推送预算消息通知（仅首次注册发送欢迎消息）。
+    void recipients;
+    void kind;
+    void stage;
+    void source;
+    void view;
+    void teamId;
   }
 
   private hasAudit(event: string, budgetId: string, periodKey: string): boolean {

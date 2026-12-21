@@ -1,0 +1,20 @@
+# TAN-11041 New API 对照配置。镜像索引摘要由官方 registry 回读并校验。
+services:
+  new-api:
+    image: calciumion/new-api:v1.0.0-rc.52@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
+    container_name: daex-new-api-a03
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - new_api_data:/data
+    # 只绑回环，公网入口走 nginx TLS
+    ports:
+      - "127.0.0.1:3000:3000"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  new_api_data:
+    name: daex_new_api_data_a03

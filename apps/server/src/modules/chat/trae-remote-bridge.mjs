@@ -37,7 +37,7 @@ import {
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { homedir, tmpdir, cpus, totalmem, freemem } from 'node:os';
+import { homedir, hostname, tmpdir, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { delimiter, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1201,7 +1201,7 @@ export function resourceSampler() {
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
     const slots = cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
-    return { instance, ...sample, pressure, active, slots };
+    return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };
 }
 // END generated resourceSampler

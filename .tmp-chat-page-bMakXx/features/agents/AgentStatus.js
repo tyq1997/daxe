@@ -1,0 +1,27 @@
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { AUTO_PROCESS_MODE_LABEL as MODE_LABEL, HEALTH_LABEL, STATUS_COLOR, STATUS_LABEL, computeRunStats, formatDuration, formatHeartbeat, } from "./logic.js";
+/** 状态灯 + 文案（卡片/抽屉共用）。 */
+export function StatusBadge({ status }) {
+    return (_jsxs("span", { className: "agent-status-badge", "data-testid": "status-badge", "data-status": status, children: [_jsx("span", { "aria-hidden": "true", className: "agent-status-dot", style: {
+                    width: 8,
+                    height: 8,
+                    borderRadius: 999,
+                    background: STATUS_COLOR[status],
+                    display: 'inline-block',
+                    marginRight: 6,
+                } }), STATUS_LABEL[status]] }));
+}
+/** 卡片上的状态摘要：状态灯、并发占用、队列、当前 issue、心跳。 */
+export function AgentStatusSummary({ agent, status, now = Date.now(), }) {
+    const live = status?.status ?? (agent.enabled ? 'idle' : 'offline');
+    const active = status?.activeRuns ?? 0;
+    return (_jsxs("div", { className: "agent-status-summary", "data-testid": "agent-status-summary", children: [_jsx(StatusBadge, { status: live }), _jsxs("span", { className: "agent-concurrency", "data-testid": "agent-concurrency", children: [active, "/", agent.maxConcurrentRuns] }), _jsxs("span", { className: "agent-queue", "data-testid": "agent-queue", children: ["\u961F\u5217 ", status?.queuedRuns ?? 0] }), _jsxs("span", { className: "agent-heartbeat", "data-testid": "agent-heartbeat", children: ["\u5FC3\u8DF3 ", formatHeartbeat(status?.lastHeartbeatAt ?? agent.lastHeartbeatAt, now)] }), _jsxs("span", { className: "agent-auto-mode", "data-testid": "agent-auto-mode", children: ["\u81EA\u52A8 ", agent.autoProcessMode] }), status?.currentIssueId && (_jsxs("span", { className: "agent-issue", "data-testid": "agent-current-issue", children: [status.currentIssueIdentifier ?? status.currentIssueId, typeof status.progress === 'number' ? ` · ${Math.round(status.progress * 100)}%` : ''] })), status?.status === 'error' && status.lastError && (_jsx("span", { className: "agent-error", role: "alert", "data-testid": "agent-last-error", children: status.lastError }))] }));
+}
+/** 详情抽屉：健康度、最近运行统计、启停、紧急停止、日志入口。 */
+export function AgentDetail({ agent, status, runs, onClose, onToggleEnabled, onStop, onOpenLogs, }) {
+    const stats = computeRunStats(runs);
+    return (_jsxs("aside", { className: "agent-detail", "data-testid": "agent-detail", style: { width: 420 }, children: [_jsxs("header", { className: "agent-detail-head", children: [_jsx("h2", { children: agent.name }), _jsx("button", { type: "button", "aria-label": "\u5173\u95ED\u8BE6\u60C5", onClick: onClose, children: "\u00D7" })] }), _jsxs("dl", { className: "agent-detail-meta", children: [_jsx("dt", { children: "\u5B9E\u65F6\u72B6\u6001" }), _jsx("dd", { children: _jsx(StatusBadge, { status: status?.status ?? 'offline' }) }), _jsx("dt", { children: "\u5065\u5EB7\u5EA6" }), _jsxs("dd", { "data-testid": "agent-health", children: [HEALTH_LABEL[agent.health], agent.healthDetail ? `（${agent.healthDetail}）` : ''] }), _jsx("dt", { children: "\u9002\u914D\u5668 / \u547D\u4EE4" }), _jsxs("dd", { children: [agent.adapterType, " \u00B7 ", _jsx("code", { children: agent.command ?? '—' })] }), _jsx("dt", { children: "\u9ED8\u8BA4\u6A21\u578B" }), _jsx("dd", { children: agent.modelRef ?? '（跟随 provider 设置）' }), _jsx("dt", { children: "\u81EA\u52A8\u5904\u7406\u6A21\u5F0F" }), _jsxs("dd", { "data-testid": "agent-auto-mode", children: [MODE_LABEL[agent.autoProcessMode], agent.autoProcessMode === 'labeled' && agent.autoProcessLabels.length > 0
+                                ? `（标签：${agent.autoProcessLabels.join(', ')}）`
+                                : ''] }), _jsx("dt", { children: "\u5E76\u53D1 / \u961F\u5217" }), _jsxs("dd", { children: [status?.activeRuns ?? 0, "/", agent.maxConcurrentRuns, " \u00B7 \u961F\u5217 ", status?.queuedRuns ?? 0] }), _jsx("dt", { children: "\u6700\u8FD1\u5FC3\u8DF3" }), _jsx("dd", { children: formatHeartbeat(status?.lastHeartbeatAt ?? agent.lastHeartbeatAt) })] }), _jsxs("section", { className: "agent-run-stats", "data-testid": "agent-run-stats", children: [_jsx("h3", { children: "\u6700\u8FD1\u8FD0\u884C" }), _jsxs("p", { children: ["\u5171 ", stats.total, " \u6B21 \u00B7 \u6210\u529F\u7387 ", stats.successRate, "% \u00B7 \u5E73\u5747\u8017\u65F6 ", formatDuration(stats.avgDurationMs)] }), _jsxs("ul", { children: [runs.slice(0, 5).map((run) => (_jsxs("li", { children: [_jsx("span", { className: "mono", children: run.id.slice(0, 8) }), " ", run.status, _jsx("button", { type: "button", onClick: () => onOpenLogs(run.id), "aria-label": `查看 ${run.id} 日志`, children: "\u65E5\u5FD7" })] }, run.id))), runs.length === 0 && _jsx("li", { className: "muted", children: "\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55\u3002" })] })] }), _jsxs("footer", { className: "agent-detail-actions", children: [_jsx("button", { type: "button", onClick: () => onToggleEnabled(!agent.enabled), children: agent.enabled ? '停用' : '启用' }), _jsx("button", { type: "button", className: "danger", "data-testid": "agent-emergency-stop", onClick: onStop, children: "\u7D27\u6025\u505C\u6B62" })] })] }));
+}
+//# sourceMappingURL=AgentStatus.js.map

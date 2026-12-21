@@ -187,7 +187,7 @@ function isTeamMember(db: DbHandle, teamId: string, userId: string): boolean {
 
 function addInbox(
   db: DbHandle,
-  input: {
+  _input: {
     userId: string;
     teamId: string;
     issueId: string;
@@ -197,19 +197,9 @@ function addInbox(
     actorId: string;
   },
 ): void {
-  createNotification(db, {
-    userId: input.userId,
-    teamId: input.teamId,
-    issueId: input.issueId,
-    commentId: input.commentId,
-    kind: input.kind,
-    // 同一评论对同一账号只提醒一次；评论重放由 clientKey 回执先行拦截。
-    sourceKey: `${input.kind}:${input.commentId}`,
-    targetType: 'comment',
-    targetId: input.commentId,
-    actorType: input.actorType,
-    actorId: input.actorId,
-  });
+  // 系统不再自动向用户推送评论/提及消息通知（仅首次注册发送欢迎消息）。
+  void db;
+  return;
 }
 
 /** 解析 @name → users.id；找不到的忽略（评论仍成功）。 */

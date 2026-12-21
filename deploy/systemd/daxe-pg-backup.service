@@ -1,0 +1,14 @@
+[Unit]
+Description=Daex PostgreSQL daily backup (7-day retention)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# 把 deploy/ 放到 /opt/daxe/ops/ 后按需启用（默认不安装，见 README）
+Environment=DAEX_BACKUP_DIR=/opt/daxe/backups/pg
+ExecStart=/opt/daxe/ops/scripts/backup-pg.sh
+ExecStartPost=/opt/daxe/ops/scripts/restore-verify.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

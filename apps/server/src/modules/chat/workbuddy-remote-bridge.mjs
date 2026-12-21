@@ -34,7 +34,7 @@ import {
 } from 'node:fs';
 import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { cpus, freemem, homedir, tmpdir, totalmem } from 'node:os';
+import { cpus, freemem, homedir, hostname, tmpdir, totalmem } from 'node:os';
 import { delimiter, dirname, join, resolve as resolvePath } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -739,9 +739,17 @@ export function validateAuthUrl(raw) {
 }
 
 async function readSignedIn(channel, requestTimeoutMs = 20_000) {
-  const { result } = await channel.request('_codebuddy.ai/getUserInfo', {}, requestTimeoutMs);
-  if (!result || typeof result !== 'object') throw Error('无法检查 WorkBuddy 登录状态');
-  return Boolean(result.userInfo?.userId);
+  try {
+    const { result } = await channel.request('_codebuddy.ai/getUserInfo', {}, requestTimeoutMs);
+    if (!result || typeof result !== 'object') throw Error('无法检查 WorkBuddy 登录状态');
+    return Boolean(result.userInfo?.userId);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    if (/authentication\s+required|not\s+authenticated|unauthenticated|login\s+required|未登录/i.test(msg)) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 export async function probeWorkbuddyAuth(cli, options = {}) {
@@ -773,8 +781,10 @@ export async function startWorkbuddyLogin(cli, options = {}) {
   let handle;
   let authorizing = false;
   const onNotification = message => {
-    if (!authorizing || message.method !== '_codebuddy.ai/authUrl') return;
-    const valid = validateAuthUrl(message.params?.authUrl);
+    if (!authorizing) return;
+    if (message.method !== '_codebuddy.ai/authUrl' && message.method !== 'auth/url') return;
+    const rawUrl = message.params?.authUrl ?? message.params?.url;
+    const valid = validateAuthUrl(rawUrl);
     if (!valid) {
       invalidError ||= Error('WorkBuddy CLI 返回了无效的国内站登录地址');
       handle?.channel.close(invalidError);
@@ -802,14 +812,30 @@ export async function startWorkbuddyLogin(cli, options = {}) {
     let authSettled = false;
     let authFailure;
     const authPromise = channel.request('authenticate', { methodId: 'internal' }, timeoutMs + 5000);
-    authPromise.then(() => { authSettled = true; }, error => {
+    authPromise.then((res) => {
+      const returnedUrl = validateAuthUrl(res?.result?.authUrl ?? res?.result?.url);
+      if (returnedUrl && !authUrl) {
+        authUrl = returnedUrl;
+        try { void options.onAuthUrl?.(returnedUrl); } catch { /* observer */ }
+      }
+      authSettled = true;
+    }, error => {
       authFailure = error;
       authSettled = true;
     });
     while (true) {
       if (invalidError) throw invalidError;
       if (signal?.aborted) throw Error('WorkBuddy 登录已取消');
-      if (authFailure) throw authFailure;
+      if (authFailure) {
+        const msg = authFailure instanceof Error ? authFailure.message : String(authFailure ?? '');
+        if (!authUrl && /authentication\s+required|not\s+authenticated|unauthenticated|unsupported|not\s+found/i.test(msg)) {
+          authorizing = false;
+          handle?.close(undefined, true);
+          handle = undefined;
+          return await startWorkbuddyCliLoginFallback(cli, options);
+        }
+        throw authFailure;
+      }
       if (channel.closed) {
         if (invalidError) throw invalidError;
         throw Error('WorkBuddy 登录通道已关闭');
@@ -820,11 +846,29 @@ export async function startWorkbuddyLogin(cli, options = {}) {
         }
       } catch (error) {
         if (invalidError) throw invalidError;
-        if (authFailure) throw authFailure;
+        if (authFailure) {
+        const msg = authFailure instanceof Error ? authFailure.message : String(authFailure ?? '');
+        if (!authUrl && /authentication\s+required|not\s+authenticated|unauthenticated|unsupported|not\s+found/i.test(msg)) {
+          authorizing = false;
+          handle?.close(undefined, true);
+          handle = undefined;
+          return await startWorkbuddyCliLoginFallback(cli, options);
+        }
+        throw authFailure;
+      }
         if (channel.closed) throw error;
       }
       if (authSettled) {
-        if (authFailure) throw authFailure;
+        if (authFailure) {
+        const msg = authFailure instanceof Error ? authFailure.message : String(authFailure ?? '');
+        if (!authUrl && /authentication\s+required|not\s+authenticated|unauthenticated|unsupported|not\s+found/i.test(msg)) {
+          authorizing = false;
+          handle?.close(undefined, true);
+          handle = undefined;
+          return await startWorkbuddyCliLoginFallback(cli, options);
+        }
+        throw authFailure;
+      }
         if (!authUrl) throw Error('WorkBuddy CLI 未返回登录地址');
         // The CLI may resolve authenticate slightly before its auth file lands;
         // keep checking until the login deadline instead of failing immediately.
@@ -836,6 +880,54 @@ export async function startWorkbuddyLogin(cli, options = {}) {
     authorizing = false;
     handle?.close(invalidError, true);
   }
+}
+
+async function startWorkbuddyCliLoginFallback(cli, options = {}) {
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 180_000;
+  const signal = options.signal;
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let emittedUrl = false;
+    let output = '';
+    const child = spawn(cli.node, [cli.entry, 'login'], {
+      cwd: cli.cwd,
+      env: cli.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try { if (child.pid && child.exitCode === null) killTree(child); } catch { /* ignore */ }
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const onAbort = () => finish(Error('WorkBuddy 登录已取消'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => finish(Error('WorkBuddy 登录超时，请在远端重新发起登录')), timeoutMs);
+    timer.unref?.();
+    const scanChunk = chunk => {
+      output += String(chunk);
+      if (output.length > 32_768) output = output.slice(-16_384);
+      if (!emittedUrl) {
+        const match = output.match(/https:\/\/copilot\.tencent\.com\/login[^\s"'<>)]*/i);
+        const valid = match ? validateAuthUrl(match[0]) : null;
+        if (valid) {
+          emittedUrl = true;
+          try { void options.onAuthUrl?.(valid); } catch { /* observer */ }
+        }
+      }
+    };
+    child.stdout?.on('data', scanChunk);
+    child.stderr?.on('data', scanChunk);
+    child.on('error', err => finish(err));
+    child.once('close', code => {
+      if (code === 0) finish(null, 'signed-in');
+      else finish(Error(emittedUrl ? 'WorkBuddy 扫码登录未完成，请重新发起' : 'WorkBuddy CLI 登录进程退出（code=' + code + '）'));
+    });
+  });
 }
 
 function isRecord(value) {
@@ -1200,7 +1292,7 @@ export function resourceSampler() {
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
     const slots = cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
-    return { instance, ...sample, pressure, active, slots };
+    return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };
 }
 // END generated resourceSampler

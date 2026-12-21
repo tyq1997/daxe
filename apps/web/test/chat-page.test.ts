@@ -29,7 +29,8 @@ interface CapturedRequest {
 
 async function renderPage(hash: string, captured: CapturedRequest[] = [], hasAgents = true,
   turnResponse?: () => Response, sessionList?: (query: URLSearchParams, url: string) => Response,
-  nativeResponse?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined) {
+  nativeResponse?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined,
+  customAgents?: Array<Record<string, unknown>>) {
   const outDir = await compileWeb();
   const jsdom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: `http://localhost/${hash}`,
@@ -46,9 +47,9 @@ async function renderPage(hash: string, captured: CapturedRequest[] = [], hasAge
   globalThis.FileReader = window.FileReader as unknown as typeof FileReader;
   globalThis.IS_REACT_ACT_ENVIRONMENT = false;
 
-  const agentItems = [
-    { id: 'agent-1', name: '设计助手', adapterType: 'dsh', enabled: true },
-    { id: 'agent-2', name: '后端助手', adapterType: 'codex', enabled: true },
+  const agentItems = customAgents ?? [
+    { id: 'agent-1', name: '设计助手', adapterType: 'dsh', scope: 'local', enabled: true },
+    { id: 'agent-2', name: '后端助手', adapterType: 'codex', scope: 'local', enabled: true },
   ];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -231,8 +232,13 @@ test('DSH 会话页默认显示服务端分组的完整顺序，可单独选择�
   }
 });
 
-test('会话按人工/轮巡统一分类，展示跨智能体图标并支持窗格切换智能体', async () => {
+test('会话仅显示人工会话并按本机/远程分类，展示跨智能体图标并支持窗格切换智能体', async () => {
   const prefCalls: string[] = [];
+  const agents = [
+    { id: 'agent-1', name: '设计助手', adapterType: 'dsh', scope: 'local', enabled: true },
+    { id: 'agent-2', name: '后端助手', adapterType: 'codex', scope: 'local', enabled: true },
+    { id: 'agent-3', name: '云电脑 Codex', adapterType: 'external', scope: 'remote', remotePlatform: 'codex', enabled: true },
+  ];
   const listByAgent = (_query: URLSearchParams, url: string) => {
     if (url.includes('/agent-1/')) {
       return Response.json({
@@ -241,6 +247,17 @@ test('会话按人工/轮巡统一分类，展示跨智能体图标并支持窗�
           { id: 'dsh-patrol', title: 'Daxe 事项 TAN-11171', cwd: '/repo', updatedAt: '2026-12-18T11:00:00Z', category: 'patrol' },
         ],
         mode: 'native',
+        canCreate: true,
+        canSend: true,
+      });
+    }
+    if (url.includes('/agent-3/')) {
+      return Response.json({
+        items: [
+          { id: 'remote-manual', title: '排查云电脑构建环境', cwd: '/cloud/repo', updatedAt: '2026-12-18T13:00:00Z', category: 'manual' },
+          { id: 'remote-patrol', title: 'Daxe 事项 TAN-11299', cwd: '/cloud/repo', updatedAt: '2026-12-18T14:00:00Z', category: 'patrol' },
+        ],
+        mode: 'managed',
         canCreate: true,
         canSend: true,
       });
@@ -271,45 +288,44 @@ test('会话按人工/轮巡统一分类，展示跨智能体图标并支持窗�
       }
       return undefined;
     },
+    agents,
   );
   try {
     assert.equal(container.querySelector('.chat-page__agent-picker'), null, '侧栏不应再显示按智能体筛选的对话对象选择器');
-    const manualTab = container.querySelector<HTMLButtonElement>('[data-session-category="manual"]')!;
-    const patrolTab = container.querySelector<HTMLButtonElement>('[data-session-category="patrol"]')!;
-    assert.equal(manualTab.getAttribute('aria-selected'), 'true');
-    assert.match(manualTab.textContent ?? '', /人工会话.*2/);
-    assert.match(patrolTab.textContent ?? '', /轮巡会话.*2/);
+    const localTab = container.querySelector<HTMLButtonElement>('[data-session-origin="local"]')!;
+    const remoteTab = container.querySelector<HTMLButtonElement>('[data-session-origin="remote"]')!;
+    assert.equal(localTab.getAttribute('aria-selected'), 'true');
+    assert.match(localTab.textContent ?? '', /本机会话.*2/);
+    assert.match(remoteTab.textContent ?? '', /远程会话.*1/);
 
-    // 人工会话按时间倒序合并展示两类智能体会话，且会话前带各自智能体图标
-    const manualRows = Array.from(container.querySelectorAll<HTMLElement>('.chat-page__session'));
+    // 本机会话仅保留人工会话，按时间倒序合并展示两类本机智能体会话，且会话前带各自智能体图标
+    const localRows = Array.from(container.querySelectorAll<HTMLElement>('.chat-page__session'));
     assert.deepEqual(
-      manualRows.map((row) => [
+      localRows.map((row) => [
         row.dataset.sessionId,
         row.dataset.sessionAgentId,
+        row.dataset.sessionOrigin,
         row.querySelector('.chat-agent-icon')?.getAttribute('data-agent-kind'),
       ]),
       [
-        ['codex-manual', 'agent-2', 'codex'],
-        ['dsh-manual', 'agent-1', 'dsh'],
+        ['codex-manual', 'agent-2', 'local', 'codex'],
+        ['dsh-manual', 'agent-1', 'local', 'dsh'],
       ],
     );
 
     // 对跨智能体会话执行置顶应发往该会话所属的 agent-2
-    manualRows[0]!.querySelector<HTMLButtonElement>('button[aria-label="置顶会话"]')!.click();
+    localRows[0]!.querySelector<HTMLButtonElement>('button[aria-label="置顶会话"]')!.click();
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.ok(prefCalls.some((url) => url.includes('/api/chat/native/agent-2/sessions/codex-manual/preferences')));
 
-    // 切换到轮巡会话标签后，只展示轮巡会话（含服务端 category 和标题兜底识别）
-    patrolTab.click();
+    // 切换到远程会话标签后，只展示远程人工会话（过滤掉远程轮巡会话）
+    remoteTab.click();
     await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(patrolTab.getAttribute('aria-selected'), 'true');
-    const patrolRows = Array.from(container.querySelectorAll<HTMLElement>('.chat-page__session'));
+    assert.equal(remoteTab.getAttribute('aria-selected'), 'true');
+    const remoteRows = Array.from(container.querySelectorAll<HTMLElement>('.chat-page__session'));
     assert.deepEqual(
-      patrolRows.map((row) => [row.dataset.sessionId, row.dataset.sessionAgentId]),
-      [
-        ['dsh-patrol', 'agent-1'],
-        ['codex-patrol', 'agent-2'],
-      ],
+      remoteRows.map((row) => [row.dataset.sessionId, row.dataset.sessionAgentId, row.dataset.sessionOrigin]),
+      [['remote-manual', 'agent-3', 'remote']],
     );
 
     // 窗格头部保留智能体下拉切换能力，单屏时不显示多屏焦点徽章

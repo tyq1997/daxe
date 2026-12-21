@@ -1,0 +1,51 @@
+# TAN-11041 [中转接入 A03] LiteLLM 固定版本部署模板
+# 本目录所有密钥均为 sk-test-* 占位；.env 不入库。
+# 固定版本：litellm 1.112.1
+#   image: ghcr.io/berriai/litellm:v1.112.1
+#   digest: sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
+# 本机无 Docker，故该 compose 未在本轮运行；控制面证据由 pip 固定版本 + 本地 mock 上游取得。
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.112.1@sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
+    container_name: daex-litellm-a03
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--host", "0.0.0.0"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - litellm_data:/app/data
+    # 只绑回环：公网入口统一走 nginx TLS 反代，避免明文暴露管理面
+    ports:
+      - "127.0.0.1:4000:4000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4000/health/liveliness >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: daex-litellm-tls-a03
+    restart: unless-stopped
+    depends_on:
+      litellm:
+        condition: service_healthy
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # 证书由运维提供（或按 README 生成自签名证书），不入库
+      - ./certs:/etc/nginx/certs:ro
+    ports:
+      - "443:443"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  litellm_data:
+    name: daex_litellm_data_a03

@@ -344,8 +344,10 @@ async function isBrainTranscriptActivelyRunning(file: string, mtimeIso: string):
         const hasToolCalls = Array.isArray(row['tool_calls']) && row['tool_calls'].length > 0;
         return row['status'] !== 'DONE' || hasToolCalls;
       }
-      if (type === 'USER_INPUT' || type === 'GENERIC') return true;
-      return row['status'] !== 'DONE';
+      // Any non-PLANNER_RESPONSE trailing step (USER_INPUT, tool execution, checkpoint, etc.)
+      // means the model has not produced its final reply yet — even if that tool step is DONE.
+      // Returning false on a DONE tool step caused busy & live trace to flicker off between steps.
+      return true;
     }
   } catch {
     return false;

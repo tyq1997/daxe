@@ -13,6 +13,7 @@ import { ACCESS_TOKEN_KEY, AUTH_CHANGED_EVENT, AUTH_EXPIRED_EVENT } from '../../
 import { agentTeamHeaders } from '../agents/team-auth.ts';
 import { CURRENT_TEAM_KEY, readCurrentTeam, TEAM_CHANGED_EVENT } from '../teams/team-context.ts';
 import { ChatAgentIcon } from './ChatAgentIcon.tsx';
+import type { MyDeviceView } from '../agents/MyDevicesPanel.tsx';
 import {
   closeSplitPane,
   createEmptyPane,
@@ -187,17 +188,33 @@ function safeLocalStorage(): ChatStorage {
   }
 }
 
+export type NativeSessionOrigin = 'local' | 'remote';
+
+export function classifyNativeSessionOrigin(
+  agent: Pick<AgentSummary, 'scope' | 'deviceId' | 'adapterType' | 'remotePlatform'>,
+): NativeSessionOrigin {
+  return agent.scope === 'remote' ||
+    Boolean(agent.deviceId) ||
+    Boolean(agent.remotePlatform) ||
+    agent.adapterType === 'external'
+    ? 'remote'
+    : 'local';
+}
+
 export interface AgentSummary {
   id: string;
   name: string;
   adapterType?: string | null;
   platformId?: string | null;
+  scope?: 'local' | 'remote' | null;
+  deviceId?: string | null;
+  remotePlatform?: string | null;
 }
 
 interface UnifiedSessionItem {
   agent: AgentSummary;
   session: NativeSession;
-  category: NativeSessionCategory;
+  origin: NativeSessionOrigin;
   orderIndex: number;
 }
 
@@ -271,7 +288,7 @@ function NativeWorkspace({
   const localStore = useMemo(() => safeLocalStorage(), []);
   const splitStorageKey = teamId ? `${SPLIT_LAYOUT_STORAGE_KEY}.${teamId}` : SPLIT_LAYOUT_STORAGE_KEY;
   const teamDraftPrefix = `daxe.native-chat.team.${teamId ?? 'personal'}.`;
-  const categoryKey = `${teamDraftPrefix}category`;
+  const originKey = `${teamDraftPrefix}origin`;
   const archivedKey = `${teamDraftPrefix}showArchived`;
 
   const [layout, setLayout] = useState<SplitLayoutState>(() =>
@@ -307,8 +324,8 @@ function NativeWorkspace({
     () => defaultNativeRegistry.getGlobalVersion(),
   );
 
-  const [category, setCategory] = useState<NativeSessionCategory>(() =>
-    readChatDraft(categoryKey) === 'patrol' ? 'patrol' : 'manual',
+  const [origin, setOrigin] = useState<NativeSessionOrigin>(() =>
+    readChatDraft(originKey) === 'remote' ? 'remote' : 'local',
   );
   const [infoByAgent, setInfoByAgent] = useState<Record<string, NativeSessionList>>({});
   const [errorByAgent, setErrorByAgent] = useState<Record<string, string>>({});
@@ -587,18 +604,20 @@ function NativeWorkspace({
     };
   }, []);
 
-  // 合并所有智能体的会话，保留置顶优先与时间倒序，并按「人工会话 / 轮巡会话」分桶
-  const allSessions = useMemo<UnifiedSessionItem[]>(() => {
+  // 合并所有智能体的人工会话，过滤轮巡会话，保留置顶优先与时间倒序，并按「本机会话 / 远程会话」分桶
+  const manualSessions = useMemo<UnifiedSessionItem[]>(() => {
     const merged: UnifiedSessionItem[] = [];
     let orderIndex = 0;
     for (const agent of agents) {
       const agentInfo = infoByAgent[agent.id];
       if (!agentInfo) continue;
+      const itemOrigin = classifyNativeSessionOrigin(agent);
       for (const session of agentInfo.items) {
+        if (classifyNativeSession(session) !== 'manual') continue;
         merged.push({
           agent,
           session,
-          category: classifyNativeSession(session),
+          origin: itemOrigin,
           orderIndex: orderIndex++,
         });
       }
@@ -613,31 +632,60 @@ function NativeWorkspace({
     });
   }, [agents, infoByAgent]);
 
-  const manualSessions = useMemo(
-    () => allSessions.filter((item) => item.category === 'manual'),
-    [allSessions],
+  const localSessions = useMemo(
+    () => manualSessions.filter((item) => item.origin === 'local'),
+    [manualSessions],
   );
-  const patrolSessions = useMemo(
-    () => allSessions.filter((item) => item.category === 'patrol'),
-    [allSessions],
+  const remoteSessions = useMemo(
+    () => manualSessions.filter((item) => item.origin === 'remote'),
+    [manualSessions],
   );
-  const visibleSessions = category === 'patrol' ? patrolSessions : manualSessions;
+  const [myDevices, setMyDevices] = useState<MyDeviceView[]>([]);
+  const [remoteDeviceFilter, setRemoteDeviceFilter] = useState<string>('');
+  useEffect(() => {
+    let activeFlag = true;
+    void api
+      .get<{ items: MyDeviceView[] }>('/api/agents/my-devices', { retries: 0 })
+      .then((res) => {
+        if (activeFlag) setMyDevices(res.items ?? []);
+      })
+      .catch(() => {
+        // Non-blocking fallback when server is upgrading.
+      });
+    return () => {
+      activeFlag = false;
+    };
+  }, [api, agents, refreshVersion]);
+  const remoteDevices = useMemo(
+    () => myDevices.filter((device) => !device.isLocal && device.agents.length > 0),
+    [myDevices],
+  );
+  const remoteDeviceAgentIds = useMemo(() => {
+    if (!remoteDeviceFilter) return null;
+    const matched = remoteDevices.find((device) => device.key === remoteDeviceFilter);
+    return matched ? new Set(matched.agents.map((ag) => ag.id)) : null;
+  }, [remoteDeviceFilter, remoteDevices]);
+  const filteredRemoteSessions = useMemo(() => {
+    if (!remoteDeviceAgentIds) return remoteSessions;
+    return remoteSessions.filter((item) => remoteDeviceAgentIds.has(item.agent.id));
+  }, [remoteSessions, remoteDeviceAgentIds]);
+  const visibleSessions = origin === 'remote' ? filteredRemoteSessions : localSessions;
 
-  // 若通过 URL 指定打开了一个轮巡会话（如自动化页点击「打开会话」），自动切到对应分类以便侧栏高亮
+  // 若通过 URL 指定打开了某个人工会话，自动切到对应的本机/远程分类以便侧栏高亮
   useEffect(() => {
     if (!initialSession) return;
     const token = sessionKey(agentId, initialSession);
     if (alignedInitialSessionRef.current === token) return;
-    const matched = allSessions.find(
+    const matched = manualSessions.find(
       (item) => item.agent.id === agentId && item.session.id === initialSession,
     );
     if (!matched) return;
     alignedInitialSessionRef.current = token;
-    if (matched.category !== category) {
-      setCategory(matched.category);
-      writeChatDraft(categoryKey, matched.category);
+    if (matched.origin !== origin) {
+      setOrigin(matched.origin);
+      writeChatDraft(originKey, matched.origin);
     }
-  }, [agentId, allSessions, category, categoryKey, initialSession]);
+  }, [agentId, initialSession, manualSessions, origin, originKey]);
 
   const selectInFocusedPane = useCallback(
     (
@@ -806,9 +854,11 @@ function NativeWorkspace({
     const targetAgentId = targetPane?.agentId ?? agentId;
     const targetInfo = infoByAgent[targetAgentId];
     const targetCwd = targetPane?.worktreeCwd ?? undefined;
-    if (category !== 'manual') {
-      setCategory('manual');
-      writeChatDraft(categoryKey, 'manual');
+    const targetAgent = agentById.get(targetAgentId);
+    const targetOrigin = targetAgent ? classifyNativeSessionOrigin(targetAgent) : 'local';
+    if (origin !== targetOrigin) {
+      setOrigin(targetOrigin);
+      writeChatDraft(originKey, targetOrigin);
     }
     if (!targetInfo?.preparesNewSession) {
       selectInFocusedPane(targetAgentId, null, true, targetCwd ?? null);
@@ -981,9 +1031,9 @@ function NativeWorkspace({
     return { gridTemplateColumns: col, gridTemplateRows: row };
   }, [layout.colRatio, layout.mode, layout.rowRatio]);
 
-  const switchCategory = (next: NativeSessionCategory) => {
-    setCategory(next);
-    writeChatDraft(categoryKey, next);
+  const switchOrigin = (next: NativeSessionOrigin) => {
+    setOrigin(next);
+    writeChatDraft(originKey, next);
   };
 
   return (
@@ -993,26 +1043,75 @@ function NativeWorkspace({
           <button
             type="button"
             role="tab"
-            aria-selected={category === 'manual'}
-            data-session-category="manual"
-            className={`chat-page__category-tab${category === 'manual' ? ' is-active' : ''}`}
-            onClick={() => switchCategory('manual')}
+            aria-selected={origin === 'local'}
+            data-session-origin="local"
+            className={`chat-page__category-tab${origin === 'local' ? ' is-active' : ''}`}
+            onClick={() => switchOrigin('local')}
           >
-            <span>人工会话</span>
-            <span className="chat-page__category-count">{manualSessions.length}</span>
+            <span>本机会话</span>
+            <span className="chat-page__category-count">{localSessions.length}</span>
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={category === 'patrol'}
-            data-session-category="patrol"
-            className={`chat-page__category-tab${category === 'patrol' ? ' is-active' : ''}`}
-            onClick={() => switchCategory('patrol')}
+            aria-selected={origin === 'remote'}
+            data-session-origin="remote"
+            className={`chat-page__category-tab${origin === 'remote' ? ' is-active' : ''}`}
+            onClick={() => switchOrigin('remote')}
           >
-            <span>轮巡会话</span>
-            <span className="chat-page__category-count">{patrolSessions.length}</span>
+            <span>远程会话</span>
+            <span className="chat-page__category-count">{remoteSessions.length}</span>
           </button>
         </div>
+
+        {origin === 'remote' && remoteDevices.length > 0 && (
+          <div
+            className="chat-page__device-filter"
+            role="group"
+            aria-label="按设备筛选远程会话"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 6,
+              padding: '0 2px 8px',
+            }}
+          >
+            <button
+              type="button"
+              className={`chat-page__new${remoteDeviceFilter === '' ? ' is-active' : ''}`}
+              onClick={() => setRemoteDeviceFilter('')}
+              style={{ fontSize: 12, padding: '2px 8px' }}
+            >
+              全部设备 ({remoteSessions.length})
+            </button>
+            {remoteDevices.map((device) => {
+              const idSet = new Set(device.agents.map((ag) => ag.id));
+              const deviceCount = remoteSessions.filter((item) => idSet.has(item.agent.id)).length;
+              const isSelected = remoteDeviceFilter === device.key;
+              return (
+                <button
+                  key={device.key}
+                  type="button"
+                  className={`chat-page__new${isSelected ? ' is-active' : ''}`}
+                  onClick={() => setRemoteDeviceFilter(isSelected ? '' : device.key)}
+                  title={`${device.name}（${device.online ? '在线' : '离线'}）`}
+                  style={{ fontSize: 12, padding: '2px 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                >
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: device.online ? '#10b981' : '#94a3b8',
+                    }}
+                  />
+                  <span>{device.name}</span>
+                  <span>({deviceCount})</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="chat-page__sessions-head">
           <h2>会话</h2>
@@ -1126,10 +1225,10 @@ function NativeWorkspace({
         <ul className="chat-page__session-list">
           {visibleSessions.length === 0 && !checking && (
             <li className="chat-page__session-empty">
-              {category === 'patrol' ? '暂无轮巡会话' : '暂无人工会话'}
+              {origin === 'remote' ? '暂无远程会话' : '暂无本机会话'}
             </li>
           )}
-          {visibleSessions.map(({ agent: sessionAgent, session, category: itemCategory }) => {
+          {visibleSessions.map(({ agent: sessionAgent, session, origin: itemOrigin }) => {
             const itemAgentId = sessionAgent.id;
             const itemKey = sessionKey(itemAgentId, session.id);
             const selected =
@@ -1159,7 +1258,7 @@ function NativeWorkspace({
                 key={itemKey}
                 data-session-id={session.id}
                 data-session-agent-id={itemAgentId}
-                data-session-category={itemCategory}
+                data-session-origin={itemOrigin}
                 draggable={!isRenaming}
                 onDragStart={(event) => {
                   if (isRenaming) return;

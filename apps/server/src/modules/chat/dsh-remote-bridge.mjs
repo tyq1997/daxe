@@ -1,7 +1,7 @@
 // Daxe remote DSH bridge. Install next to daxe-remote.json in the user's DSH home.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { homedir, cpus, totalmem, freemem } from 'node:os';
+import { homedir, hostname, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { join } from 'node:path';
 import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
@@ -836,7 +836,7 @@ export function resourceSampler() {
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
     const slots = cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
-    return { instance, ...sample, pressure, active, slots };
+    return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };
 }
 

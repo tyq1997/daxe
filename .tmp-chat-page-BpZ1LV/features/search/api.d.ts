@@ -1,0 +1,7 @@
+/** 搜索 API 客户端（TAN-9835）。 */
+import { type ApiClient } from '../../lib/api.ts';
+import type { SearchResponse } from './searchModel.ts';
+export interface SearchApi {
+    search(query: string, limit?: number): Promise<SearchResponse>;
+}
+export declare function createSearchApi(client?: ApiClient): SearchApi;

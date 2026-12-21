@@ -217,21 +217,7 @@ export class IssueService {
           ],
           metadata: { milestoneId: row.milestoneId },
         });
-        if (row.assigneeType === 'user' && row.assigneeId && row.assigneeId !== actor.id) {
-          createNotification(this.handle, {
-            userId: row.assigneeId,
-            teamId: row.teamId,
-            projectId: row.projectId,
-            issueId: row.id,
-            kind: 'issue_assigned',
-            sourceKey: `issue:${row.id}:assigned`,
-            targetType: 'issue',
-            targetId: row.id,
-            actorType: actor.type,
-            actorId: actor.id,
-            payload: { fields: ['assigneeId'] },
-          });
-        }
+        // 系统不再自动向用户推送事项指派消息通知（仅首次注册发送欢迎消息）。
         return this.queries.view(row, labelIds);
       }),
     );
@@ -569,56 +555,22 @@ export class IssueService {
       .all(after.id) as Array<{ userId: string }>;
     for (const { userId } of subscribers) recipients.add(userId);
 
-    const assignedTo = changes.find(
-      (change) => change.field === 'assigneeId' && change.to === after.assigneeId,
-    );
-    const stateChanged = changes.some((change) => change.field === 'state');
-    const kind = assignedTo ? 'issue_assigned' : stateChanged ? 'issue_state' : 'issue_updated';
-    const fields = [...new Set(changes.map((change) => change.field))];
-    for (const userId of recipients) {
-      if (userId === actor.id) continue;
-      createNotification(this.handle, {
-        userId,
-        teamId: after.teamId,
-        projectId: after.projectId,
-        issueId: after.id,
-        kind,
-        // 一次更新多个字段仍只提醒一次；下一版本才会产生新提醒。
-        sourceKey: `issue:${after.id}:v${after.version}`,
-        targetType: 'issue',
-        targetId: after.id,
-        actorType: actor.type,
-        actorId: actor.id,
-        payload: { fields },
-      });
-    }
+    // 系统不再自动向用户推送事项变更消息通知（仅首次注册发送欢迎消息）。
+    void recipients;
+    void actor;
+    void changes;
+    void after;
   }
 
   /** TAN-11021：分诊结果通知事项创建者（user 类型且非操作者本人）。 */
   private notifyTriage(
-    actor: Actor,
-    current: IssueRowView,
-    action: string,
+    _actor: Actor,
+    _current: IssueRowView,
+    _action: string,
     _reason: string | null,
   ): void {
-    if (current.creatorType !== 'user' || current.creatorId === actor.id) return;
-    const exists = this.handle.sqlite
-      .prepare('SELECT id FROM users WHERE id = ?')
-      .get(current.creatorId);
-    if (!exists) return;
-    createNotification(this.handle, {
-      userId: current.creatorId,
-      teamId: current.teamId,
-      projectId: current.projectId,
-      issueId: current.id,
-      kind: `triage_${action}`,
-      sourceKey: `triage:${current.id}:v${current.version + 1}:${action}`,
-      targetType: 'issue',
-      targetId: current.id,
-      actorType: actor.type,
-      actorId: actor.id,
-      payload: { action },
-    });
+    // 系统不再自动向用户推送分诊消息通知（仅首次注册发送欢迎消息）。
+    return;
   }
 
   /**
