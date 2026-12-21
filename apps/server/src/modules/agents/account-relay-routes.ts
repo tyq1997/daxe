@@ -38,7 +38,7 @@ import { redactSecrets } from '../secrets/crypto.ts';
 import type { RelayPolicyView } from './account-relay.ts';
 import { AccountProfileService, RelayPolicyService } from './account-relay.ts';
 import { AccountRelayError } from './account-relay-errors.ts';
-import { clearProfileUsageCache, probeProfileUsage, profileKey, type ProfileUsageSnapshot } from './account-usage.ts';
+import { clearProfileUsageCache, probeProfileUsage, profileKey, profilePlatform, type ProfileUsageSnapshot } from './account-usage.ts';
 import { activateAntigravityAccount, snapshotCurrentAntigravityAccount } from './antigravity-vault.ts';
 
 import type { SecretVault } from '../secrets/vault.ts';
@@ -385,10 +385,7 @@ export function registerAccountRelayRoutes(
       const agentRow = deps.db().sqlite
         .prepare('SELECT adapter_type AS adapterType FROM agents WHERE id = ?')
         .get(existing.agentId) as { adapterType?: string } | undefined;
-      const rawPlatform = existing.provider !== 'api_key'
-        ? existing.provider
-        : (agentRow?.adapterType ?? existing.provider);
-      const platform = rawPlatform.toLowerCase();
+      const platform = profilePlatform(existing.provider, agentRow?.adapterType);
 
       let cmd = 'codex';
       let args: string[] = ['login'];

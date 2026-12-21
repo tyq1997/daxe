@@ -104,6 +104,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const targetProfile = new URLSearchParams(window.location.hash.split('?')[1]).get('profileId');
   const [filterAgent, setFilterAgent] = useState(() => new URLSearchParams(window.location.hash.split('?')[1]).get('agentId') || 'all');
   const [filterState, setFilterState] = useState<StateFilter>('all');
   const [editor, setEditor] = useState<EditorState>(null);
@@ -232,7 +233,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
   }, [draftSignature, initialDraft]);
 
   const secretMap = useMemo(() => profileSecretMap(secrets), [secrets]);
-  const counts = useMemo(() => profileStatusCounts(profiles), [profiles]);
+  const counts = useMemo(() => profileStatusCounts(profiles, usageMap), [profiles, usageMap]);
   const earliestReset = useMemo(() => earliestCooldownUntil(profiles), [profiles]);
   const earliestRemaining = remainingMs(earliestReset, now);
   const relayEvents = events;
@@ -262,9 +263,10 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
       sortProfilesForTable(profiles).filter(
         (profile) =>
           (filterAgent === 'all' || profile.agentId === filterAgent) &&
-          (filterState === 'all' || profile.state === filterState),
+          (filterState === 'all' || (profile.state === filterState &&
+            (filterState !== 'healthy' || usageMap[profile.id]?.loggedIn === true))),
       ),
-    [filterAgent, filterState, profiles],
+    [filterAgent, filterState, profiles, usageMap],
   );
 
   const chainNodes = useMemo(
@@ -785,7 +787,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                 >
                   {refreshingUsage ? '刷新额度中…' : '刷新额度'}
                 </button>
-                {isSettingsView && (
+                {(isSettingsView || filterAgent !== 'all') && (
                   <button
                     type="button"
                     className="lw-primary"
@@ -831,6 +833,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                       <tr
                         key={profile.id}
                         data-testid="acc-account-row"
+                        style={targetProfile === profile.id ? { background: 'rgba(59, 130, 246, 0.12)' } : undefined}
                         data-profile-id={profile.id}
                         data-state={profile.state}
                         data-enabled={profile.enabled ? 'true' : 'false'}
@@ -876,14 +879,14 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                           <span
                             className="acct-status"
                             data-state={
-                              profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                              profile.state === 'healthy' && usageMap[profile.id]?.loggedIn !== true
                                 ? 'cooling'
                                 : profile.state
                             }
                             data-testid="account-profile-status"
                           >
-                            {profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
-                              ? '未登录'
+                            {profile.state === 'healthy' && usageMap[profile.id]?.loggedIn !== true
+                              ? (usageMap[profile.id] ? '未登录' : '待验证')
                               : profileStatusLabel(profile, now)}
                           </span>
                           {profile.state === 'cooling' && profile.cooldownUntil && (
@@ -898,7 +901,11 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                           )}
                         </td>
                         <td>
-                          {profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false ? (
+                          {profile.billingType === 'api_key' && usageMap[profile.id]?.loggedIn === false ? (
+                            <button type="button" className="lw-secondary" onClick={() => setEditor({ mode: 'edit', profile })}>
+                              配置 API Key
+                            </button>
+                          ) : usageMap[profile.id]?.loggedIn === false ? (
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               <span style={{ fontSize: 12, color: 'var(--warning)' }}>未登录</span>
                               <button

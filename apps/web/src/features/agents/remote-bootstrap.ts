@@ -9,6 +9,7 @@ export interface DshRelay {
   sha256?: string;
 }
 
+const updateNotice = '此桥接默认每 5 分钟通过配对的加密通道检查更新，空闲时自动加载主控提供的新版，首次轮询成功才替换原文件。如需关闭，请在桥接 JSON 中设置 "autoUpdate": false 并重启桥接。';
 const PRIVATE_LAN_ORIGIN = /^http:\/\/(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+:\d+$/;
 const HTTPS_ORIGIN = /^https:\/\/[a-z0-9.-]+(?::\d+)?$/i;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
@@ -36,6 +37,7 @@ export function remotePrompt(agent: { id: string; name: string }, relay: DshRela
     '备份原配置，保留其他插件。旧版桥接请先完全退出。桥接会同步最近会话，并允许 Daxe 发送任务与会话消息。默认沿用 DSH 权限，不自动审批。',
     '1. 顺序尝试以下下载端点。局域网超时 2 秒即尝试下一项，云端可重试 3 次（间隔 5 秒）。无需 /health、无需公网 IP、不跟随重定向。',
     ...targets,
+    updateNotice,
     'POST application/json，只发送以下 JSON，不带任何授权头。返回的原始字节就是桥接文件。',
     JSON.stringify({ channel: relay.channel, packet: 'bridge' }),
     '以二进制方式保存，不更改换行。SHA-256 必须等于 ' + sha + '，不匹配则丢弃并尝试下一端点。全部失败请停止；云端 503 时请检查 Daxe 桌面端是否登录在线、云端是否已部署中继。',
@@ -163,6 +165,7 @@ export function remoteWorkBuddyPrompt(
     '严格复用现有 Relay v4 协议（局域网直连优先，失败后使用云端 /relay/exchange；端到端 AES-256-GCM 加密，不跟随重定向、不新增明文回退）。',
     '1. 顺序尝试以下下载端点。局域网超时 2 秒即尝试下一项，云端可重试 3 次（间隔 5 秒）。无需 /health、无需公网 IP、不跟随重定向。',
     ...targets,
+    updateNotice,
     'POST application/json，只发送以下 JSON，不带任何授权头。返回的原始字节就是 WorkBuddy 桥接文件（packet=bridge-workbuddy）。',
     JSON.stringify({ channel: relay.channel, packet: 'bridge-workbuddy' }),
     '以二进制方式保存，不更改换行。SHA-256 必须等于 ' + sha + '，不匹配则丢弃并重试下一端点。全部失败请停止；云端 503 时请检查 Daxe 桌面端是否登录在线、云端是否已部署中继。',
@@ -194,6 +197,7 @@ export function remoteCodexPrompt(
     '严格复用现有 Relay v4 协议（局域网直连优先，失败后使用云端 /relay/exchange；端到端 AES-256-GCM 加密，不跟随重定向、不新增明文回退）。',
     '1. 顺序尝试以下下载端点。局域网超时 2 秒即尝试下一项，云端可重试 3 次（间隔 5 秒）。无需 /health、无需公网 IP、不跟随重定向。',
     ...targets,
+    updateNotice,
     'POST application/json，只发送以下 JSON，不带任何授权头。返回的原始字节就是 Codex 桥接文件（packet=bridge-codex）。',
     JSON.stringify({ channel: relay.channel, packet: 'bridge-codex' }),
     '以二进制方式保存，不更改换行。SHA-256 必须等于 ' + sha + '，不匹配则丢弃并重试下一端点。全部失败请停止；云端 503 时请检查 Daxe 桌面端是否登录在线、云端是否已部署中继。',
@@ -226,6 +230,7 @@ export function remoteAntigravityPrompt(
     '严格复用现有 Relay v4 协议（局域网直连优先，失败后使用云端 /relay/exchange；端到端 AES-256-GCM 加密，不跟随重定向、不新增明文回退）。',
     '1. 顺序尝试以下下载端点。局域网超时 2 秒即尝试下一项，云端可重试 3 次（间隔 5 秒）。无需 /health、无需公网 IP、不跟随重定向。',
     ...targets,
+    updateNotice,
     'POST application/json，只发送以下 JSON，不带任何授权头。返回的原始字节就是 Antigravity 桥接文件（packet=bridge-antigravity）。',
     JSON.stringify({ channel: relay.channel, packet: 'bridge-antigravity' }),
     '以二进制方式保存，不更改换行。SHA-256 必须等于 ' + sha + '，不匹配则丢弃并重试下一端点。全部失败请停止；云端 503 时请检查 Daxe 桌面端是否登录在线、云端是否已部署中继。',
@@ -256,6 +261,7 @@ export function remoteTraePrompt(
     '严格复用现有 Relay v4 协议（局域网直连优先，失败后使用云端 /relay/exchange；端到端 AES-256-GCM 加密，不跟随重定向、不新增明文回退）。',
     '1. 顺序尝试以下下载端点。局域网超时 2 秒即尝试下一项，云端可重试 3 次（间隔 5 秒）。无需 /health、无需公网 IP、不跟随重定向。',
     ...targets,
+    updateNotice,
     'POST application/json，只发送以下 JSON，不带任何授权头。返回的原始字节就是 Trae 桥接文件（packet=bridge-trae）。',
     JSON.stringify({ channel: relay.channel, packet: 'bridge-trae' }),
     '以二进制方式保存，不更改换行。SHA-256 必须等于 ' + sha + '，不匹配则丢弃并重试下一端点。全部失败请停止；云端 503 时请检查 Daxe 桌面端是否登录在线、云端是否已部署中继。',
@@ -356,6 +362,7 @@ function bridgePowerShellCommand(
   const body = JSON.stringify({ channel, packet: spec.packet });
   return [
     "$ErrorActionPreference = 'Stop'",
+    `Write-Host ${psSingleQuote(updateNotice)}`,
     `$dir = Join-Path $env:USERPROFILE '.daxe\\${spec.dirName}'`,
     'New-Item -ItemType Directory -Force -Path $dir | Out-Null',
     `$sha = ${psSingleQuote(sha)}`,
@@ -417,6 +424,7 @@ function bridgeBashCommand(
   const body = JSON.stringify({ channel, packet: spec.packet });
   return [
     'set -euo pipefail',
+    `echo ${shSingleQuote(updateNotice)}`,
     `DIR="$HOME/.daxe/${spec.dirName}"`,
     'mkdir -p "$DIR"',
     `SHA=${shSingleQuote(sha)}`,

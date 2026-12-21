@@ -1210,6 +1210,14 @@ button.secondary:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.chat-page__category-count.is-thinking {
+  display: inline-grid;
+  place-items: center;
+  min-width: 28px;
+  background: transparent;
+}
+.chat-page__category-count .chat-page__thinking-dot { background: #3978ee; }
+
 .chat-page__category-tab.is-active .chat-page__category-count {
   color: var(--text);
 }
@@ -1977,14 +1985,21 @@ button.secondary:hover {
   border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
 }
 
-.chat-message__body .md-code-wrap {
+.md-code-wrap {
+  max-width: 100%;
+  min-width: 0;
   margin: 0.65em 0;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg);
   overflow: hidden;
 }
-.chat-message__body .md-code-lang {
+.md-code-lang {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+  user-select: none;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--muted);
@@ -1992,7 +2007,16 @@ button.secondary:hover {
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
 }
-.chat-message__body .md-code {
+.md-code-title { margin-right: auto; overflow-wrap: anywhere; }
+.md-code-pages { display: inline-flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
+.md-code-wrap button { font: 12px system-ui, sans-serif; color: var(--text); border-radius: 5px; padding: 4px 6px; cursor: pointer; }
+.md-code-wrap button:hover:not(:disabled) { background: var(--accent-soft); }
+.md-code-wrap button:disabled { opacity: .4; cursor: default; }
+.md-copy-manual { padding: 8px; }
+.md-copy-manual textarea { display: block; width: 100%; height: 80px; }
+.md-code {
+  max-height: min(280px, 34vh);
+  overflow-y: auto;
   margin: 0;
   padding: 10px 12px;
   overflow-x: auto;
@@ -2001,6 +2025,10 @@ button.secondary:hover {
   line-height: 1.55;
   white-space: pre;
 }
+
+.md-code[data-wrap="true"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.md-code code { white-space: inherit; }
+.md-code-wrap:has(.md-code-pages) .md-code { height: min(254px, 34vh); }
 
 .chat-message__body .md-table-wrap {
   margin: 0.65em 0;
@@ -2148,7 +2176,15 @@ button.secondary:hover {
   font-size: 13px;
   padding: 8px 0;
 }
-.chat-account-notice .btn { flex-shrink: 0; text-decoration: none; }
+.chat-account-notice[aria-busy="false"] > span { color: var(--danger); }
+.chat-account-notice a.chat-account-notice__login {
+  color: var(--danger);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.chat-account-notice__login:hover { text-decoration-thickness: 2px; }
+.chat-account-notice .btn { flex-shrink: 0; }
 .chat-page__composer-box {
   container: chat-composer / inline-size;
   padding: 8px 10px;
@@ -3758,6 +3794,8 @@ body { background: var(--bg) !important; color: var(--text) !important; }
 
 /* 文件链接与行内文件预览样式 */
 .md-file-link {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 3px;

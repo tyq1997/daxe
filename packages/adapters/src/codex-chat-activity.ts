@@ -5,7 +5,7 @@ import { BoundedLru, fileSignature, iterateJsonlBackwards, JSONL_TAIL_CHUNK_BYTE
 
 const RECENT_ACTIVITY_MS = 15 * 60_000;
 
-async function rollout(file: string, sessionsDir: string) {
+export async function rollout(file: string, sessionsDir: string) {
   if (!isAbsolute(file) || !/^rollout-.+\.jsonl$/i.test(basename(file))) return;
   const [root, path] = await Promise.all([realpath(sessionsDir), realpath(file)]);
   const within = relative(root, path);
@@ -46,6 +46,7 @@ export interface CodexTailTurn {
   startedAt: number;
   messages: TailMessage[];
   active: boolean;
+  interrupted?: boolean;
   modifiedAt: number;
 }
 
@@ -58,7 +59,7 @@ interface TailMessage {
 
 type PublicEvent =
   | { kind: 'start'; turn: string; at: number }
-  | { kind: 'end'; turn: string; final: string }
+  | { kind: 'end'; turn: string; final: string; interrupted?: boolean }
   | { kind: 'barrier' }
   | { kind: 'message' | 'delta'; turn?: string; message: TailMessage };
 
@@ -76,8 +77,11 @@ function publicEvent(line: string, threadId: string): PublicEvent | undefined {
   const turn = typeof event.turn_id === 'string' ? event.turn_id : undefined;
   switch (event.type) {
     case 'thread_rolled_back':
-    case 'turn_aborted':
       return { kind: 'barrier' };
+    case 'turn_aborted':
+      // Steering can interrupt a turn after public messages are already visible.
+      // End its stream, without erasing that turn or cutting off earlier turns.
+      return { kind: 'end', turn: turn ?? '', final: '', interrupted: true };
     case 'task_started': {
       const at = typeof event.started_at === 'number' ? event.started_at * 1000 : Date.parse(entry.timestamp);
       return turn && Number.isFinite(at) && at > 0 && at <= Date.now() + 60_000
@@ -215,14 +219,16 @@ export async function latestCodexTurns(
     let complete: Extract<PublicEvent, { kind: 'end' }> | undefined;
     for (const event of events) {
       if (event.kind === 'end') {
+        if (complete?.turn === event.turn) continue;
         if (complete) break;
         complete = event;
       } else if (event.kind === 'start') {
-        if (complete && complete.turn !== event.turn) break;
+        if (complete?.turn && complete.turn !== event.turn) break;
         const active = !complete && !turns.length && Date.now() - info.mtimeMs <= RECENT_ACTIVITY_MS;
         const messages = turnMessages(pending.reverse(), event.turn, complete?.final ?? '', !active);
         if (messages[0]?.role === 'user') {
-          turns.push({ id: event.turn, startedAt: event.at, messages, modifiedAt: Math.floor(info.mtimeMs), active });
+          turns.push({ id: event.turn, startedAt: event.at, messages, modifiedAt: Math.floor(info.mtimeMs), active,
+            ...(complete?.interrupted ? { interrupted: true } : {}) });
         }
         pending = [];
         complete = undefined;

@@ -119,7 +119,14 @@ test('Codex 外部会话状态领先于历史页时补齐最新一轮，原生�
   await appendFile(path, line('thread_rolled_back', { num_turns: 1 }));
   assert.equal((await read()).messages.length, 1);
   await writeFile(path, start + line('turn_aborted', { turn_id: 'latest' }));
-  assert.equal((await read()).messages.length, 1);
+  const interrupted = await read();
+  assert.equal(interrupted.busy, false);
+  assert.equal(interrupted.interrupted, true);
+  assert.deepEqual(interrupted.messages.slice(1).map(m => m.content), ['更新官网', '正在核对']);
+  await appendFile(path, line('task_started', { turn_id: 'next', started_at: now }) +
+    line('user_message', { message: '再加一项' }) + line('turn_aborted', { turn_id: 'next' }) +
+    line('task_started', { turn_id: 'last', started_at: now }) + line('user_message', { message: '最后一项' }));
+  assert.deepEqual((await read()).messages.slice(1).map(m => m.content), ['更新官网', '正在核对', '再加一项', '最后一项']);
   file = join(home, 'sessions', 'rollout-date-different.jsonl');
   await writeFile(file, start);
   assert.equal((await read()).messages.length, 1);
@@ -199,7 +206,150 @@ test('Codex Desktop item_completed：补回多轮、进行中的提问与公开�
   const extended = await read();
   assert.equal(extended.messages.at(-1)?.content, '正在检查');
   assert.equal(extended.messages.filter(m => m.id === 'a2').length, 1);
+  // API catches up on the newest turn while omitting an earlier interrupted one.
+  const middle = data.splice(1, 1)[0]!;
+  await writeFile(path, prior.replace('task_complete', 'turn_aborted') + start + progress);
+  assert.deepEqual((await read()).messages.map(m => m.id), ['old-message', 'u1', 'a1', 'u2', 'a2']);
+  data.splice(1, 0, middle);
   data.shift();
   await appendFile(path, row('thread_rolled_back', 'live', { num_turns: 1 }));
   assert.deepEqual((await read()).messages.map(m => m.id), ['old-message', 'u1', 'a1']);
+});
+
+test('切换账号后原线程不可见时拒绝发送，不创建空白线程', async () => {
+  const chat = new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true });
+  const calls: string[] = [];
+  Object.assign(chat, { withChannel: async (run: (channel: unknown) => Promise<void>) =>
+    run({ request: async (method: string) => {
+      calls.push(method);
+      throw new Error('no rollout found');
+    } }) });
+  await assert.rejects(chat.send({
+    sessionId: 'original', prompt: '继续', signal: new AbortController().signal,
+    onSession: () => assert.fail('不能切换会话'), onDelta: () => {},
+  } as Parameters<CodexChat['send']>[0]), /无法恢复原 Codex 会话/);
+  assert.ok(calls.includes('thread/read'));
+  assert.ok(!calls.includes('thread/start'));
+});
+
+test('切号时拒绝越界、占用或返回错误 ID 的历史，绝不创建线程或提交提示词', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-resume-'));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 3 }));
+  await mkdir(join(home, 'sessions'));
+  const file = join(home, 'sessions', 'rollout-test-source.jsonl');
+  const outside = join(home, 'rollout-test-source.jsonl');
+  await writeFile(file, event('task_complete'));
+  await writeFile(outside, event('task_complete'));
+  const thread = { id: 'source', cwd: home, path: outside, status: { type: 'idle' } };
+  const chat = new CodexChat({ binary: 'stub', cwd: home, env: {}, acceptCwd: cwd => cwd === home });
+  const calls: string[] = [];
+  t.mock.method(CodexChat.prototype as unknown as { withReader: (run: (reader: unknown) => Promise<unknown>) => Promise<unknown> }, 'withReader',
+    async (run: (reader: unknown) => Promise<unknown>) =>
+      run({ request: async () => ({ result: { thread } }) }));
+  Object.assign(chat, { withChannel: async (run: (channel: unknown) => Promise<void>) =>
+    run({ request: async (method: string) => {
+      calls.push(method);
+      return { result: { thread: { ...thread, id: 'wrong' } } };
+    } }) });
+  const send = () => chat.send({
+    sessionId: thread.id, prompt: '继续', signal: new AbortController().signal,
+    onSession: () => assert.fail('不应切换会话'), onDelta: () => {},
+    codexHistory: { home, fallbackOnly: false, onResumed: () => assert.fail('不应更改绑定') },
+  });
+  await assert.rejects(send(), /无法读取原账号/);
+  thread.path = file;
+  thread.status.type = 'active';
+  await assert.rejects(send(), { code: 'CODEX_TURN_ACTIVE' });
+  thread.status.type = 'idle';
+  assert.deepEqual(calls, []);
+  await assert.rejects(send(), /恢复结果与原会话不一致/);
+  assert.deepEqual(calls, ['thread/resume']);
+});
+
+test('Codex 跨账号原生恢复被拒时先读历史，再建会话，导入原有问答且只发送本次请求一次', async () => {
+  const calls: string[] = [];
+  const chat = new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true });
+  const origin = { id: 'old', cwd: '/', title: '旧会话', updatedAt: new Date().toISOString() };
+  const mock = Object.assign(new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true }), {
+    read: async (_id: string, cursor: string | undefined) => {
+    calls.push('history');
+    return { busy: false, historyCursor: cursor ? undefined : 'older', messages: cursor
+      ? [{ role: 'user', content: '先前问题\n<project-memory>hidden</project-memory>' }]
+      : [{ role: 'assistant', content: '先前回答' }] };
+  } });
+  Object.assign(chat, {
+    originalRollout: async () => ({ session: origin, path: 'fixture', owner: mock }),
+    withChannel: async (run: (channel: unknown) => Promise<void>, notify: (event: unknown) => void) => run({
+      request: async (method: string, params: { threadId?: string; items: Array<{ role: string; content: Array<{ text: string }> }>; input: Array<{ text?: string; path?: string }> }) => {
+        calls.push(method);
+        if (method === 'thread/resume') throw Error('cannot load original history');
+        if (method === 'thread/start') return { result: { thread: { id: 'new', cwd: '/' } } };
+        assert.equal(params.threadId, 'new');
+        if (method === 'thread/inject_items') {
+          assert.deepEqual(params.items.map(item => [item.role, item.content[0]?.text]),
+            [['user', '先前问题'], ['assistant', '先前回答']]);
+          return { result: {} };
+        }
+        assert.equal(method, 'turn/start');
+        assert.equal(params.input[0]?.text, '继续');
+        assert.equal(params.input[1]?.path, '/new.png');
+        setImmediate(() => notify({ method: 'turn/completed', params: { threadId: 'new', turn: { id: 't', status: 'completed' } } }));
+        return { result: { turn: { id: 't' } } };
+      },
+    }),
+  });
+  await chat.send({ sessionId: 'old', prompt: '继续', imagePaths: ['/new.png'], signal: new AbortController().signal,
+    codexHistory: { home: '/old', fallbackOnly: false, onResumed: () => assert.fail('新会话不能沿用旧账号绑定') },
+    onSession: session => assert.equal(session.id, 'new'), onDelta() {} });
+  assert.deepEqual(calls, ['thread/resume', 'history', 'history', 'thread/start', 'thread/inject_items', 'turn/start']);
+});
+
+test('Codex 第一条消息由创建线程的同一个通道发送，拒收时不向页面绑定空线程', async () => {
+  const chat = new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true });
+  const calls: string[] = [];
+  let fail = true;
+  Object.assign(chat, {
+    withChannel: async (run: (channel: unknown) => Promise<void>, notify: (event: unknown) => void) => {
+      calls.push('open');
+      return run({ request: async (method: string, params: { threadId?: string }) => {
+        calls.push(method);
+        if (method === 'thread/start') return { result: { thread: { id: 'current', cwd: '/' } } };
+        assert.equal(method, 'turn/start');
+        assert.equal(params.threadId, 'current');
+        if (fail) throw Error('rejected');
+        setImmediate(() => notify({ method: 'turn/completed', params: { threadId: 'current', turn: { id: 't', status: 'completed' } } }));
+        return { result: { turn: { id: 't' } } };
+      } });
+    },
+  });
+  const send = () => chat.send({ prompt: '首发', signal: new AbortController().signal,
+    onSession: session => calls.push('bound:' + session.id), onDelta() {} });
+  await assert.rejects(send(), /rejected/);
+  assert.deepEqual(calls, ['open', 'thread/start', 'turn/start']);
+  fail = false;
+  calls.length = 0;
+  await send();
+  assert.deepEqual(calls, ['open', 'thread/start', 'turn/start', 'bound:current']);
+});
+
+test('Codex 流式输出按消息项分段，同一项分片连续，完整消息无分片时仍展示', async () => {
+  const chat = new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true });
+  Object.assign(chat, { withChannel: async (run: (channel: unknown) => Promise<void>, notify: (event: unknown) => void) => run({
+    request: async (method: string) => {
+      if (method === 'thread/start') return { result: { thread: { id: 'new', cwd: '/' } } };
+      assert.equal(method, 'turn/start');
+      setImmediate(() => {
+        const delta = (id: string, text: string) => notify({ method: 'item/agentMessage/delta', params: { threadId: 'new', turnId: 't', itemId: id, delta: text } });
+        const done = (id: string, text: string) => notify({ method: 'item/completed', params: { threadId: 'new', turnId: 't', item: { id, type: 'agentMessage', text } } });
+        delta('one', '开始'); delta('one', '检查。'); done('one', '开始检查。');
+        delta('two', '完成\n'); delta('three', '\n结果');
+        done('four', '只有完成事件');
+        notify({ method: 'turn/completed', params: { threadId: 'new', turn: { id: 't', status: 'completed' } } });
+      });
+      return { result: { turn: { id: 't' } } };
+    },
+  }) });
+  const parts: string[] = [];
+  await chat.send({ prompt: '测试', signal: AbortSignal.timeout(5000), onSession() {}, onDelta: text => parts.push(text) });
+  assert.equal(parts.join(''), '开始检查。\n\n完成\n\n结果\n\n只有完成事件');
 });

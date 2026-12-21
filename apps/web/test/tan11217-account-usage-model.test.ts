@@ -90,7 +90,7 @@ test('TAN-11217 账户用量模型：priority 排序、KPI 计数与冷却倒计
   assert.equal(formatRemaining(0), '即将恢复');
   assert.equal(profileStatusLabel(profiles[1]!, NOW), '冷却中 · 剩余 2h 30m');
   assert.equal(profileStatusLabel(profiles[2]!, NOW), '已熔断');
-  assert.equal(profileStatusLabel(profiles[0]!, NOW), '健康');
+  assert.equal(profileStatusLabel(profiles[0]!, NOW), '已登录');
 
   assert.equal(accountPoolIndicator([profiles[1]!]), 'cooling');
   assert.equal(accountPoolIndicator(profiles), 'circuit_open');
@@ -224,23 +224,23 @@ test('TAN-11217 接力事件：日志 JSON 解析、倒序与紧凑文案', () =
   assert.equal(lenient.result, 'succeeded');
 });
 
-test('TAN-11217 导航：左侧栏「工作区」新增账户用量一级入口并路由到 #/account-usage', () => {
+test('TAN-11217 导航：左侧栏「工作区」新增账号管理一级入口并路由到 #/account-usage', () => {
   const html = Shell('expanded');
   const workspaceNav = html.slice(
     html.indexOf('工作区导航'),
     html.indexOf('工作台导航'),
   );
-  assert.ok(workspaceNav.includes('账户用量'), '工作区导航应包含账户用量');
-  assert.ok(workspaceNav.includes('href="#/account-usage"'), '账户用量应指向 #/account-usage');
-  const order = ['自动化', '智能体', '记忆库', '账户用量'].map((label) => workspaceNav.indexOf(`>${label}<`));
+  assert.ok(workspaceNav.includes('账号管理'), '工作区导航应包含账号管理');
+  assert.ok(workspaceNav.includes('href="#/account-usage"'), '账号管理应指向 #/account-usage');
+  const order = ['自动化', '智能体', '记忆库', '账号管理'].map((label) => workspaceNav.indexOf(`>${label}<`));
   assert.ok(order.every((index) => index >= 0));
-  assert.deepEqual([...order].sort((a, b) => a - b), order, '顺序应为 自动化→智能体→记忆库→账户用量');
+  assert.deepEqual([...order].sort((a, b) => a - b), order, '顺序应为 自动化→智能体→记忆库→账号管理');
   assert.ok(html.includes('aria-label="工作区导航"'));
-  assert.ok(!html.slice(html.indexOf('常用导航'), html.indexOf('工作区导航')).includes('账户用量'));
+  assert.ok(!html.slice(html.indexOf('常用导航'), html.indexOf('工作区导航')).includes('账号管理'));
 
   assert.equal(parseRoute('#/account-usage').page, 'account-usage');
   assert.equal(parseRoute('#/account-usage?x=1').page, 'account-usage');
-  assert.equal(pageLabel('account-usage'), '账户用量');
+  assert.equal(pageLabel('account-usage'), '账号管理');
 });
 
 test('TAN-11217 路由：账户用量走 mountLazyRoute 动态 import + accounts 独立样式', () => {
@@ -286,4 +286,9 @@ test('TAN-11217 接力监控 UI 接入事项执行记录与自动化轮巡展开
   }
   const agentsCss = readFileSync(resolve(WEB, 'src/styles/routes/agents.css'), 'utf8');
   assert.match(agentsCss, /@import\s+['"]\.\/partials\/account-pool\.css['"]/, '账号池抽屉样式应随 agents 路由加载');
+});
+
+test('已登录统计排除已注销和尚未探测的健康账号', () => {
+  const rows = ['one', 'two', 'three'].map((id) => profile({ id }));
+  assert.equal(profileStatusCounts(rows, { one: { loggedIn: true }, two: { loggedIn: false } }).healthy, 1);
 });

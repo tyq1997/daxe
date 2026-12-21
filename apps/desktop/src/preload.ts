@@ -3,7 +3,7 @@
  * 渲染进程拿不到 Node/Electron 全量能力（contextIsolation + sandbox）。
  */
 
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { applyDesktopSession, type DesktopSession } from './session.ts';
 import type { DesktopUpdateState } from './updater.ts';
 import {
@@ -47,6 +47,9 @@ const api = {
   openExternal: (url: string): Promise<boolean> => ipcRenderer.invoke('daex:open-external', url),
   /** 通过 Electron 主进程原生剪贴板写入文本，避免 HTTP 页面 clipboard API 受限。 */
   copyText: (text: string): Promise<boolean> => ipcRenderer.invoke('daex:clipboard-write', text),
+  /** 从用户选择的真实 File 对象解析本机路径。 */
+  localFilePath: (file: File): string => webUtils.getPathForFile(file),
+  copyImage: (bytes: Uint8Array): Promise<boolean> => ipcRenderer.invoke('daex:clipboard-write-image', bytes),
   appInfo: (): Promise<{ version: string; platform: string; secureStorageAvailable: boolean }> =>
     ipcRenderer.invoke('daex:app-info'),
   /** MCP 凭据由主进程通过 OS 安全存储加密保存，不写入 localStorage。 */

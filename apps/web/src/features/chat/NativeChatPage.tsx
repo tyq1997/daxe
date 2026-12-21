@@ -416,7 +416,9 @@ function NativeWorkspace({
   const focusedAgentId = focusedPane?.agentId ?? agentId;
   const focusedAgentInfo = infoByAgent[focusedAgentId];
   const [accountReadyFor, setAccountReadyFor] = useState('');
-  const onAccountBlocked = useCallback((id: string, blocked: boolean) => {
+  const focusedProfile = useRef<string>();
+  const onAccountBlocked = useCallback((id: string, blocked: boolean, profileId?: string) => {
+    focusedProfile.current = blocked ? undefined : profileId;
     setAccountReadyFor(blocked ? '' : id);
   }, []);
   const accountBlocked = Boolean(focusedAgentInfo?.accountScope && accountReadyFor !== focusedAgentId);
@@ -855,7 +857,7 @@ function NativeWorkspace({
   };
 
   const newSession = async () => {
-    if (sessionCreation.current || accountBlocked) return;
+    if (sessionCreation.current) return;
     const targetPane = layoutRef.current.panes[layoutRef.current.focusedIndex] ?? layoutRef.current.panes[0];
     const targetAgentId = targetPane?.agentId ?? agentId;
     const targetInfo = infoByAgent[targetAgentId];
@@ -866,16 +868,19 @@ function NativeWorkspace({
       setOrigin(targetOrigin);
       writeChatDraft(originKey, targetOrigin);
     }
-    if (!targetInfo?.preparesNewSession) {
+    if (targetAgent?.adapterType === 'codex' || targetAgent?.adapterType === 'dsh' || !targetInfo?.preparesNewSession) {
+      if (targetAgent?.adapterType === 'codex' && focusedProfile.current) {
+        writeChatDraft(`daxe.native-chat.${targetAgentId}.accountProfile:new`, focusedProfile.current);
+      }
       selectInFocusedPane(targetAgentId, null, true, targetCwd ?? null);
       return;
     }
+    if (accountBlocked) return;
     const controller = new AbortController();
     sessionCreation.current = controller;
     setCreatingSession(true);
     try {
-      const profileId = targetInfo.accountScope === 'local'
-        ? readChatDraft('daxe.native-chat.' + targetAgentId + '.accountProfile:' + (targetPane?.sessionId || 'new')) : '';
+      const profileId = targetInfo.accountScope === 'local' ? focusedProfile.current : undefined;
       const { session, settings: options } = await api.post<{
         session: NativeSession;
         settings: NativeSettings;
@@ -964,7 +969,7 @@ function NativeWorkspace({
       const key = sessionKey(item.agent.id, item.session.id);
       if (activeKeys.has(key)) return false;
       const bucket = defaultNativeRegistry.bucket(JSON.stringify([scope, teamId, item.agent.id]));
-      if (bucket.runningTurns.has(item.session.id)) return false;
+      if (bucket.runningTurns.has(item.session.id) || bucket.unconfirmed.has(item.session.id)) return false;
       const entry = bucket.histories.get(item.session.id);
       return !entry || (!entry.olderMessages.length && (entry.stale || entry.updatedAt !== item.session.updatedAt));
     });
@@ -1004,6 +1009,7 @@ function NativeWorkspace({
           const paged = bucket.histories.get(item.session.id);
           // Background prefetch must not overwrite a newer foreground read or send.
           if (paged !== before || paged?.olderMessages.length || bucket.runningTurns.has(item.session.id) ||
+              bucket.unconfirmed.has(item.session.id) ||
               accessDeniedRef.current.has(item.agent.id) || historyNeedsConfirmation(paged, saved)) continue;
           bucket.histories.set(item.session.id, {
             messages: saved,
@@ -1044,6 +1050,30 @@ function NativeWorkspace({
     return { gridTemplateColumns: col, gridTemplateRows: row };
   }, [layout.colRatio, layout.mode, layout.rowRatio]);
 
+  const isThinking = ({ agent, session }: Pick<UnifiedSessionItem, 'agent' | 'session'>) => {
+    const bucket = defaultNativeRegistry.bucket(JSON.stringify([scope, teamId, agent.id]));
+    const cached = bucket.histories.get(session.id);
+    return bucket.runningTurns.has(nativeTurnSlot(session.id)) ||
+      (session.busy ?? (!cached?.queued && Boolean(cached?.busy)));
+  };
+
+  const categoryBadge = (kind: NativeSessionOrigin, items: UnifiedSessionItem[]) =>
+    kind !== origin && items.some(isThinking)
+      ? <span className="chat-page__category-count is-thinking" title={`有会话正在思考（共 ${items.length} 条）`}>
+          <span role="status" className="chat-page__thinking-dot" aria-label="有会话正在思考" />
+        </span>
+      : <span className="chat-page__category-count">{items.length}</span>;
+
+  // Keep only the send/sync hooks alive for queued threads after the user
+  // switches panes. The registry owns the files and arbitrates split-pane sends.
+  const queuedPanes = agents.flatMap(agent => {
+    const bucket = defaultNativeRegistry.bucket(JSON.stringify([scope, teamId, agent.id]));
+    return Array.from(bucket.queue, ([sessionId, queue]) => ({ sessionId, queue }))
+      .filter(({ sessionId, queue }) => !sessionId.startsWith('__new__') && queue.length && !queue[0]?.failed &&
+        !visiblePanes.some(pane => pane.agentId === agent.id && pane.sessionId === sessionId))
+      .map(({ sessionId }) => ({ paneId: 'queued:' + sessionKey(agent.id, sessionId), agentId: agent.id, sessionId }));
+  });
+
   const switchOrigin = (next: NativeSessionOrigin) => {
     setOrigin(next);
     writeChatDraft(originKey, next);
@@ -1062,7 +1092,7 @@ function NativeWorkspace({
             onClick={() => switchOrigin('local')}
           >
             <span>本机会话</span>
-            <span className="chat-page__category-count">{localSessions.length}</span>
+            {categoryBadge('local', localSessions)}
           </button>
           <button
             type="button"
@@ -1073,7 +1103,7 @@ function NativeWorkspace({
             onClick={() => switchOrigin('remote')}
           >
             <span>远程会话</span>
-            <span className="chat-page__category-count">{remoteSessions.length}</span>
+            {categoryBadge('remote', remoteSessions)}
           </button>
         </div>
 
@@ -1158,12 +1188,12 @@ function NativeWorkspace({
           >
             刷新
           </button>
-          {focusedAgentInfo?.canCreate && !focusedAgentInfo.canOpenDesktopTask && (
+          {!focusedAgentInfo?.canOpenDesktopTask && (
             <button
               className="chat-page__new"
               type="button"
               onClick={() => void newSession()}
-              disabled={creatingSession || accountBlocked}
+              disabled={creatingSession}
             >
               {creatingSession ? '正在新建…' : '＋ 新建'}
             </button>
@@ -1252,13 +1282,7 @@ function NativeWorkspace({
             const bucket = defaultNativeRegistry.bucket(JSON.stringify([scope, teamId, itemAgentId]));
             const cached = bucket.histories.get(session.id);
             const queued = cached?.queued;
-            const thinking =
-              !queued &&
-              Boolean(
-                session.busy ||
-                  bucket.runningTurns.has(nativeTurnSlot(session.id)) ||
-                  cached?.busy,
-              );
+            const thinking = isThinking({ agent: sessionAgent, session });
             const isInterrupted =
               !thinking &&
               !queued &&
@@ -1557,7 +1581,8 @@ function NativeWorkspace({
           className={`chat-split-grid mode-${layout.mode}`}
           style={gridStyle}
         >
-          {visiblePanes.map((pane, idx) => {
+          {visiblePanes.concat(queuedPanes).map((pane, idx) => {
+            const queueOnly = idx >= visiblePanes.length;
             const paneAgentKnown = agentById.has(pane.agentId);
             const paneInfo = infoByAgent[pane.agentId];
             const paneError = errorByAgent[pane.agentId] ?? '';
@@ -1570,10 +1595,11 @@ function NativeWorkspace({
                   }
                 : undefined;
             return (
-              <div key={pane.paneId} className="chat-split-cell" style={paneStyle}>
+              <div key={pane.paneId} className={queueOnly ? undefined : "chat-split-cell"} hidden={queueOnly} style={paneStyle}>
                 <NativeChatPane
                   pane={pane}
                   paneIndex={idx}
+                  queueOnly={queueOnly}
                   splitMode={layout.mode}
                   isFocused={layout.focusedIndex === idx}
                   agentName={agentById.get(pane.agentId)?.name ?? name}
@@ -1602,12 +1628,12 @@ function NativeWorkspace({
                     setDesktopHandoff({ agentId: focusedAgentId, baseline: null, error: '', ready: false });
                   }}
                   onFocusPane={() => commitLayout((prev) => focusSplitPane(prev, idx))}
-                  onSelectSession={(sessionId, hasDraft = false) => {
+                  onSelectSession={(sessionId, hasDraft = false, worktreeCwd = null) => {
                     commitLayout((prev) =>
                       replaceSplitPane(focusSplitPane(prev, idx), idx, {
                         sessionId,
                         hasDraft,
-                        worktreeCwd: null,
+                        worktreeCwd,
                       }),
                     );
                     if (idx === 0) {
@@ -1618,6 +1644,7 @@ function NativeWorkspace({
                     }
                   }}
                   onChangeAgent={(nextAgentId) => {
+                    if (layoutRef.current.panes[idx]?.sessionId) return;
                     commitLayout((prev) => {
                       const keepDraft = Boolean(prev.panes[idx]?.hasDraft);
                       if (idx === 0) {

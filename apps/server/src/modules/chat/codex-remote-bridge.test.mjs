@@ -942,3 +942,14 @@ test('Codex remote quota reports only safe identity and usage, 401 invalidates l
   assert.doesNotMatch(JSON.stringify(usage), /mock-|_token/);
   assert.equal(await codexAccountUsage(dir, async () => new Response('', { status: 401 })), null);
 });
+
+test('Codex remote handles native token_count windows and weekly-only subscriptions', async () => {
+  const { codexQuotaWindows } = await import('./codex-remote-bridge.mjs');
+  const weekly = codexQuotaWindows({ primary_window: { used_percent: '5', limit_window_seconds: 604800 } });
+  assert.equal(weekly.secondary.remainingPercent, 95);
+  assert.equal(weekly.primary, undefined);
+  const pair = codexQuotaWindows({ primary: { used_percent: 100, window_minutes: 300 },
+    secondary: { usedPercent: 1, windowDurationMins: 10080 } });
+  assert.equal(pair.primary.remainingPercent, 0);
+  assert.equal(pair.secondary.remainingPercent, 99);
+});

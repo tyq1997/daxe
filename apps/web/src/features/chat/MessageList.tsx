@@ -1,11 +1,31 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactElement } from 'react';
 import { createApiClient, toast } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
+import { localFilePath } from './file-links.ts';
 import { renderMarkdown } from './markdown.ts';
 import { ToolCard } from './ToolCard.tsx';
 import type { ChatMessage, ChatTraceStep } from './chatStore.ts';
 import { AttachmentContextMenu, ChatAttachmentView, copyImageSrcToClipboard, type ContextMenuItem } from './ChatAttachments.tsx';
 import { writeChatDraft } from './native-state.ts';
+
+interface FilePreview {
+  href: string;
+  loading: boolean;
+  error?: string;
+  path?: string;
+  name?: string;
+  content?: string;
+  isDirectory?: boolean;
+  binary?: boolean;
+  startLine?: number | null;
+  endLine?: number | null;
+  truncated?: boolean;
+}
+
+async function copyWithNotice(value: string, label: string) {
+  const ok = await copyToClipboard(value);
+  toast(ok ? '已复制' + label : '复制失败，请选中文字后按 Ctrl+C 或 ⌘C', ok ? 'info' : 'error');
+}
 
 export interface MessageListProps {
   messages: readonly ChatMessage[];
@@ -272,46 +292,23 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
   const [follow, setFollow] = useState(true);
   const followRef = useRef(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [filePreview, setFilePreview] = useState<{
-    href: string;
-    loading: boolean;
-    error?: string;
-    path?: string;
-    name?: string;
-    content?: string;
-    startLine?: number | null;
-    endLine?: number | null;
-    truncated?: boolean;
-  } | null>(null);
+  const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const previewApi = useMemo(() => createApiClient({ onError: () => {} }), []);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
 
-  const openFilePreview = useCallback((fileHref: string) => {
-    setFilePreview({ href: fileHref, loading: true });
-    void previewApi
-      .post<{ ok: boolean; path: string; name: string; content: string; startLine?: number | null; endLine?: number | null; truncated?: boolean }>(
-        '/api/chat/file-preview',
-        { href: fileHref },
-      )
-      .then((res) => {
-        setFilePreview({
-          href: fileHref,
-          loading: false,
-          path: res.path,
-          name: res.name,
-          content: res.content,
-          startLine: res.startLine,
-          endLine: res.endLine,
-          truncated: res.truncated,
-        });
-      })
-      .catch((err) => {
-        setFilePreview({
-          href: fileHref,
-          loading: false,
-          error: err instanceof Error ? err.message : '无法预览该文件',
-        });
-      });
+  const openFilePreview = useCallback((href: string) => {
+    const loading = { href, loading: true };
+    setFilePreview(loading);
+    void previewApi.post<FilePreview>('/api/chat/file-preview', { href })
+      .then(res => setFilePreview(current => current === loading ? { ...res, href, loading: false } : current))
+      .catch(err => setFilePreview(current => current === loading ? {
+        href, loading: false, error: err instanceof Error ? err.message : '无法预览该文件',
+      } : current));
+  }, [previewApi]);
+
+  const fileAction = useCallback((href: string, action: 'openInSystem' | 'revealInFolder') => {
+    void previewApi.post('/api/chat/file-preview', { href, [action]: true })
+      .catch(err => toast(err instanceof Error ? err.message : '打开失败', 'error'));
   }, [previewApi]);
 
   const handleLinkClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
@@ -333,7 +330,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
 
   const handleContextMenu = useCallback((event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
-    if (!target || target.closest('.chat-attachment')) return;
+    if (event.defaultPrevented || !target || target.closest('.chat-attachment, textarea, input, [contenteditable]')) return;
 
     const img = target.closest('img');
     if (img && target.closest('.chat-message__body')) {
@@ -365,70 +362,49 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
       return;
     }
 
+    const selection = window.getSelection();
+    const selected = selection?.anchorNode && event.currentTarget.contains(selection.anchorNode)
+      ? selection.toString() : '';
+    const items: ContextMenuItem[] = [];
+    if (selected) items.push({ label: '复制选中文字', onSelect: () => void copyWithNotice(selected, '选中文字') });
     const anchor = target.closest('a');
-    if (anchor) {
-      const fileHref = anchor.getAttribute('data-file-href') || (anchor.getAttribute('href')?.startsWith('file:') ? anchor.getAttribute('href') : null);
-      if (!fileHref) return;
-      event.preventDefault();
-      const decodedPath = (() => {
-        let raw = fileHref.split('#')[0] ?? fileHref;
-        raw = raw.replace(/^file:\/\//i, '');
-        try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
-        return /^\/[a-zA-Z]:\//.test(raw) ? raw.slice(1) : raw;
-      })();
-      setContextMenu({
-        x: event.clientX,
-        y: event.clientY,
-        items: [
-          {
-            label: '复制文件内容',
-            onSelect: () => {
-              void previewApi
-                .post<{ ok: boolean; path?: string; isDirectory?: boolean; content?: string }>('/api/chat/file-preview', { href: fileHref })
-                .then(async (res) => {
-                  if (res.isDirectory || typeof res.content !== 'string') {
-                    const ok = await copyToClipboard(res.path || decodedPath);
-                    if (ok) toast('目标是目录，已复制路径', 'info');
-                    return;
-                  }
-                  const ok = await copyToClipboard(res.content);
-                  toast(ok ? '已复制文件内容' : '复制文件内容失败', ok ? 'info' : 'error');
-                })
-                .catch((err) => toast(err instanceof Error ? err.message : '读取文件失败', 'error'));
-            },
-          },
-          {
-            label: '复制文件路径',
-            onSelect: () => {
-              void copyToClipboard(decodedPath).then((ok) => {
-                if (ok) toast('已复制文件路径', 'info');
-              });
-            },
-          },
-          {
-            label: '预览文件',
-            onSelect: () => openFilePreview(fileHref),
-          },
-        ],
-      });
+    const href = anchor?.getAttribute('data-file-href');
+    if (href) {
+      items.push(
+        { label: '预览文件', onSelect: () => openFilePreview(href) },
+        { label: '本地打开', onSelect: () => fileAction(href, 'openInSystem') },
+        { label: '在文件夹中显示', onSelect: () => fileAction(href, 'revealInFolder') },
+        { label: '复制文件路径', onSelect: () => void copyWithNotice(localFilePath(href), '文件路径') },
+        { label: '复制文件内容', onSelect: () => {
+          void previewApi.post<FilePreview>('/api/chat/file-preview', { href })
+            .then(res => {
+              if (res.isDirectory || res.binary || typeof res.content !== 'string') {
+                toast('仅支持复制文本文件的内容，请使用「复制文件路径」');
+              } else if (res.truncated) {
+                toast('预览不完整，请在本地打开文件后复制全文');
+              } else {
+                void copyWithNotice(res.content, '文件内容');
+              }
+            })
+            .catch(err => toast(err instanceof Error ? err.message : '读取文件失败'));
+        } },
+      );
+    } else {
+      if (anchor?.href) items.push({ label: '复制链接', onSelect: () => void copyWithNotice(anchor.href, '链接') });
+      const block = target.closest('.md-code-wrap')?.querySelector<HTMLButtonElement>('.md-copy-all');
+      if (block) items.push({ label: '复制整段内容', onSelect: () => block.click() });
+      const article = target.closest('[data-message-id]');
+      const message = article && messages.find(m => m.id === article.getAttribute('data-message-id'));
+      if (message?.content) {
+        items.push({ label: '复制整条消息', onSelect: () => void copyWithNotice(message.content, '整条消息') });
+      }
+      const body = target.closest('.chat-message__body, .chat-file-preview-content');
+      if (body) items.push({ label: '全选当前内容', onSelect: () => window.getSelection()?.selectAllChildren(body) });
     }
-  }, [openFilePreview, previewApi]);
-
-  const openPreviewInSystem = useCallback(() => {
-    if (!filePreview?.href) return;
-    void previewApi
-      .post('/api/chat/file-preview', { href: filePreview.href, openInSystem: true })
-      .then(() => toast('已用系统默认程序打开文件', 'info'))
-      .catch((err) => toast(err instanceof Error ? err.message : '打开失败', 'error'));
-  }, [filePreview?.href, previewApi]);
-
-  const revealPreviewInFolder = useCallback(() => {
-    if (!filePreview?.href) return;
-    void previewApi
-      .post('/api/chat/file-preview', { href: filePreview.href, revealInFolder: true })
-      .then(() => toast('已在文件夹中定位该文件', 'info'))
-      .catch((err) => toast(err instanceof Error ? err.message : '打开文件夹失败', 'error'));
-  }, [filePreview?.href, previewApi]);
+    if (!items.length) return;
+    event.preventDefault();
+    setContextMenu({ x: event.clientX, y: event.clientY, items });
+  }, [messages, openFilePreview, fileAction, previewApi]);
 
   const lastTailIdRef = useRef<string>('');
   const prependAnchor = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -443,6 +419,8 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
     followRef.current = true;
     setFollow(true);
     prependAnchor.current = null;
+    setFilePreview(null);
+    setContextMenu(null);
     if (scrollKey) writeChatDraft(scrollKey, '');
   }, [scrollKey]);
 
@@ -542,12 +520,11 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
   };
 
   const copy = useCallback(async (message: ChatMessage): Promise<void> => {
-    try {
-      await navigator.clipboard?.writeText(message.content);
+    if (await copyToClipboard(message.content)) {
       setCopiedId(message.id);
       setTimeout(() => setCopiedId((current) => (current === message.id ? null : current)), 1200);
-    } catch {
-      /* 剪贴板不可用时静默 */
+    } else {
+      toast('复制失败，请选中文字后按 Ctrl+C 或 ⌘C');
     }
   }, []);
 
@@ -586,6 +563,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
+          flexWrap: 'wrap',
           gap: 10,
           padding: '10px 14px',
           borderBottom: '1px solid var(--border, #e2e8f0)',
@@ -604,25 +582,21 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
             </small>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           {filePreview.path && (
             <button
               type="button"
               className="lw-secondary"
               style={{ padding: '3px 8px', fontSize: 12 }}
-              onClick={() => {
-                void copyToClipboard(filePreview.path!).then((ok) => {
-                  if (ok) toast('已复制文件路径', 'info');
-                });
-              }}
+              onClick={() => void copyWithNotice(filePreview.path!, '文件路径')}
             >
-              复制
+              复制路径
             </button>
           )}
-          <button type="button" className="lw-secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={revealPreviewInFolder}>
+          <button type="button" className="lw-secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => fileAction(filePreview.href, 'revealInFolder')}>
             在文件夹中打开
           </button>
-          <button type="button" className="lw-primary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={openPreviewInSystem}>
+          <button type="button" className="lw-primary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => fileAction(filePreview.href, 'openInSystem')}>
             本地打开
           </button>
           <button type="button" className="lw-secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => setFilePreview(null)}>
@@ -630,10 +604,12 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           </button>
         </div>
       </header>
-      <div style={{ flex: 1, overflow: 'auto', padding: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 12, lineHeight: 1.55 }}>
+      <div key={filePreview.href} className="chat-file-preview-content" style={{ flex: 1, overflow: 'auto', padding: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 12, lineHeight: 1.55 }}>
         {filePreview.loading && <p>正在读取文件内容…</p>}
         {filePreview.error && <p style={{ color: '#dc2626' }}>{filePreview.error}</p>}
-        {!filePreview.loading && !filePreview.error && (
+        {filePreview.binary && <p>此文件无法以纯文本预览，请选择「本地打开」或「在文件夹中打开」。</p>}
+        {filePreview.isDirectory && <p>这是一个文件夹，请选择「本地打开」。</p>}
+        {!filePreview.loading && !filePreview.error && !filePreview.binary && !filePreview.isDirectory && (
           <>
             {(filePreview.content ?? '').split(/\r?\n/).map((line, idx) => {
               const lineNo = idx + 1;

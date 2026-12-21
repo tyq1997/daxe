@@ -443,6 +443,7 @@ export function AccountPoolDrawer({
             <ProfileForm
               key={editing.mode === 'new' ? 'new' : editing.profile.id}
               agentId={agent.id}
+              agents={[agent]}
               profile={editing.mode === 'edit' ? editing.profile : null}
               existingDirs={profiles.map((profile) => profile.profileDir)}
               secretMasked={
@@ -496,14 +497,14 @@ export function AccountPoolDrawer({
                   <span
                     className="acct-status"
                     data-state={
-                      profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
+                      profile.state === 'healthy' && usageMap[profile.id]?.loggedIn !== true
                         ? 'cooling'
                         : profile.state
                     }
                     data-testid="account-profile-status"
                   >
-                    {profile.state === 'healthy' && profile.billingType !== 'api_key' && usageMap[profile.id]?.loggedIn === false
-                      ? '未登录'
+                    {profile.state === 'healthy' && usageMap[profile.id]?.loggedIn !== true
+                      ? (usageMap[profile.id] ? '未登录' : '待验证')
                       : profileStatusLabel(profile, now)}
                   </span>
                   <label className="acct-switch" title={profile.enabled ? '点击停用' : '点击启用'}>

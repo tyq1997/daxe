@@ -7,6 +7,8 @@ import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import {
   completeRemoteChatOutbox,
+  stopRemoteChat,
+  remoteStopDirectives,
   pollRemoteChatOutboxBatch,
   RemoteWorkerChat,
   renewRemoteChatOutbox,
@@ -168,4 +170,34 @@ test('远端长会话可读超过 200 条，同秒追加、跨会话游标不会
     Array.from({ length: 405 }, (_, i) => String(i)));
   await assert.rejects(chat.read('other', first.historyCursor), /游标/);
   await assert.rejects(new RemoteWorkerChat(db, { ...agent, id: 'other' }).read('s', first.historyCursor), /游标/);
+});
+
+test('停止远程会话精确匹配智能体、会话及回合，保留进度且不影响下一条', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  const send = (prompt: string) => chat.send({ sessionId: 'chat', prompt, signal: AbortSignal.timeout(2000),
+    onSession() {}, onDelta() {}, onQueued() {} });
+  await send('先执行');
+  const [first] = pollRemoteChatOutboxBatch(db, agent.id, true);
+  assert.ok(first);
+  await send('后执行');
+  assert.equal((await chat.read('chat')).remoteTurnId, first.id);
+  assert.equal((await chat.list())[0]?.busy, true);
+  assert.equal(stopRemoteChat(db, 'other', 'chat', first.id), false);
+  assert.equal(stopRemoteChat(db, agent.id, 'other', first.id), false);
+  renewRemoteChatOutbox(db, agent.id, first.id, { text: '保留部分回答' });
+  assert.ok(stopRemoteChat(db, agent.id, 'chat', first.id));
+  assert.equal((await chat.read('chat')).stopping, true);
+  assert.deepEqual(remoteStopDirectives(db, agent.id), { cancelMessageIds: [first.id] });
+  assert.deepEqual(remoteStopDirectives(db, 'other'), {});
+  assert.equal(pollRemoteChatOutboxBatch(db, agent.id, true).length, 0);
+  completeRemoteChatOutbox(db, agent.id, { id: first.id, error: '已手动停止' });
+  assert.deepEqual(remoteStopDirectives(db, agent.id), {});
+  const next = await chat.read('chat');
+  assert.match(next.messages.at(-1)!.content, /保留部分回答[\s\S]*已手动停止/);
+  assert.ok(next.remoteTurnId && next.remoteTurnId !== first.id);
+  assert.equal(stopRemoteChat(db, agent.id, 'chat', first.id), false);
+  assert.ok(stopRemoteChat(db, agent.id, 'chat', next.remoteTurnId));
+  assert.equal((await chat.read('chat')).busy, false);
+  assert.equal(pollRemoteChatOutboxBatch(db, agent.id, true).length, 0);
 });

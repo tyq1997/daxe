@@ -1,3 +1,4 @@
+// Daxe-Bridge: antigravity 4
 // Daxe remote Antigravity (agy) bridge.
 //
 // Standalone, zero-dependency ESM daemon. Install next to antigravity-remote.json:
@@ -11,7 +12,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
 import { accessSync, chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, hostname, cpus, totalmem, freemem } from 'node:os';
+import { tmpdir, homedir, hostname, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -570,15 +571,26 @@ export async function agyAccountUsage(binary, config, run = execFileText) {
     // Older versions may only support the models probe.
   }
   try {
-    const result = await run(binary, [...args, '--no-server', 'usage', '--json'], opts);
-    const groups = JSON.parse(result.stdout).command?.data?.groups ?? [];
-    const buckets = (groups.find((g) => /gemini/i.test(g.name)) ?? groups[0])?.buckets ?? [];
+    const usageOpts = { ...opts, timeoutMs: 15000 };
+    let result;
+    try {
+      result = await run(binary, [...args, '--no-server', 'usage', '--json'], usageOpts);
+    } catch (error) {
+      if (!/unknown (?:option|flag)|unrecognized|unexpected argument/i.test(error?.stderr ?? error?.message)) throw error;
+      result = await run(binary, [...args, 'usage', '--json'], usageOpts);
+    }
+    const parsed = JSON.parse(result.stdout.trim());
+    const data = parsed.command?.data ?? parsed.data ?? parsed;
+    const groups = data.groups ?? [data];
+    const available = groups.filter((g) => g.buckets?.some((b) => b.remaining_fraction != null || b.remainingFraction != null));
+    const buckets = (available.find((g) => /gemini/i.test(g.name)) ?? available[0])?.buckets ?? [];
     for (const [key, label, seconds, name] of [['primary', '5h', 18000, /five hour/i], ['secondary', 'weekly', 604800, /weekly/i]]) {
-      const row = buckets.find((b) => b.window === label || name.test(b.name));
-      if (!Number.isFinite(row?.remaining_fraction)) continue;
-      const reset = Date.parse(row.reset_time);
+      const row = buckets.find((b) => b.window === label || name.test(b.name) || (key === 'secondary' && b.window === '7d'));
+      const fraction = row?.remaining_fraction ?? row?.remainingFraction;
+      if (fraction == null || fraction === '' || !Number.isFinite(+fraction)) continue;
+      const reset = Date.parse(row.reset_time ?? row.resetTime);
       usage[key] = {
-        label, remainingPercent: Math.max(0, Math.min(100, Math.round(row.remaining_fraction * 100))),
+        label, remainingPercent: Math.max(0, Math.min(100, Math.round(fraction * 100))),
         windowSeconds: seconds, resetAt: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
       };
     }
@@ -1476,6 +1488,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
   const pendingReplies = new Map();
   const conversations = new Map();
   const turnControllers = new Set();
+  const chatControllers = new Map();
 
   function warn(error) {
     if (stopped) return;
@@ -1614,6 +1627,19 @@ export function createAntigravityBridge(rawConfig, options = {}) {
   }
 
   async function execute(cfg, message, task) {
+    let imageDir;
+    function stageImages(images) {
+      if (!Array.isArray(images) || !images.length) return [];
+      imageDir = bridgeFs.mkdtempSync(join(tmpdir(), 'daxe-images-'));
+      return images.map((image, index) => {
+        const type = String(image?.mediaType ?? image?.mimeType ?? '').toLowerCase();
+        if (!/^image\/(png|jpeg|jpg|webp|gif|bmp|avif)$/.test(type) || !image?.data || typeof image.data !== 'string')
+          throw Error('无效或不支持的图片附件');
+        const file = join(imageDir, index + '.' + type.slice(6));
+        bridgeFs.writeFileSync(file, Buffer.from(image.data, 'base64'), { mode: 0o600 });
+        return file;
+      });
+    }
     const sessionKey = task ? `task:${task.runId}` : message.sessionId;
     const receiptKey = task ? `task:${task.runId}` : `msg:${message.id}`;
     let latestProgress = null;
@@ -1689,12 +1715,11 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         preparedMessage = { ...message, cwd: worktreeDir };
       }
       const cwd = (task && worktreeDir) || preparedMessage.cwd || cfg.cwd || process.cwd();
+      const imagePaths = stageImages(task ? [] : message.images);
       const prompt = task
         ? (task.issue?.promptText || task.issue?.goal || '')
-        : preparedMessage.prompt;
-      if (typeof prompt !== 'string' || !prompt.trim()) throw Error('缺少 Antigravity 任务正文');
-      if (!task && Array.isArray(message.images) && message.images.length)
-        throw Error('Antigravity 远程桥接暂不支持图片附件');
+        : [preparedMessage.prompt, ...imagePaths.map(path => '请读取所附图片：' + JSON.stringify(path))].join('\n');
+      if (!prompt.trim()) throw Error('缺少 Antigravity 任务正文');
       const permission = message.permission ?? task?.permission ?? task?.issue?.permission ??
         task?.issue?.permissionMode ?? task?.runner?.permission ?? cfg.permission ?? cfg.permissionMode ??
         (cfg.skipPermissions ? 'danger-full-access' : cfg.mode ?? 'workspace-write');
@@ -1712,6 +1737,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
       let conversationId = task ? null : (message.nativeId || conversations.get(chatKey) || null);
       controller = new AbortController();
       turnControllers.add(controller);
+      if (!task) chatControllers.set(message.id, controller);
       let agyStreamText = '';
       let agyEvents = [];
       const reportAgyProgress = (progress) => {
@@ -1818,12 +1844,16 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         await sendReceipt(cfg, receiptKey, 'chat/reply', {
           id: message.id,
           sessionId: message.sessionId,
-          error: detail.slice(0, 2000),
+          error: controller?.signal.aborted ? '已手动停止' : detail.slice(0, 2000),
         });
       }
     } finally {
+      if (imageDir) {
+        try { bridgeFs.rmSync(imageDir, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { warn(err); }
+      }
       clearInterval(renew);
       if (controller) turnControllers.delete(controller);
+      if (!task) chatControllers.delete(message.id);
       activeSessions.delete(sessionKey);
     }
   }
@@ -1864,13 +1894,17 @@ export function createAntigravityBridge(rawConfig, options = {}) {
       const poll = await request(config, 'chat/poll', {
         resources,
         bridgeVersion: BRIDGE_VERSION,
-        busy: slots === 0,
+        busy: options.updates?.trial || slots === 0,
         maxMessages: Math.max(1, Math.min(100, slots)),
         activeSessionIds: [...activeSessions.keys()].slice(0, 200),
-        acceptsImages: false,
+        acceptsImages: true,
         ...pollExtras,
       });
       if (stopped) return;
+      if (Array.isArray(poll?.cancelMessageIds)) {
+        for (const id of poll.cancelMessageIds) chatControllers.get(id)?.abort(new Error('已手动停止'));
+      }
+      if (poll?.refreshQuota && Date.now() - lastProbeAt >= 5000) void refreshProbe().catch(warn);
       if (poll && (poll.authAction === 'start' || poll.auth === 'start' || poll.authStart === true ||
           [poll.control, poll.kind, poll.type, poll.action, poll.event].some(value =>
             typeof value === 'string' && /^(?:auth[/_.:-]?start|auth\.start|auth_start)$/i.test(value.trim())))) {
@@ -1889,6 +1923,8 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         await sendPresence().catch(warn);
       }
       const incoming = Array.isArray(poll?.messages) ? poll.messages : poll?.message ? [poll.message] : [];
+      if (options.updates && await options.updates.poll(config, (cfg, path, body) => forward(cfg, path, body, fetchImpl),
+          !incoming.length && !activeSessions.size && !pendingReplies.size && !probing)) return;
       if (incoming.length) {
         for (const message of incoming) {
           if (!message?.id || !message?.sessionId) continue;
@@ -2016,7 +2052,7 @@ function isMainModule() {
 
 async function main(argv = process.argv.slice(2)) {
   const { config, path } = readBridgeConfig(argv);
-  const bridge = createAntigravityBridge(config);
+  const bridge = superviseBridge({ config });
   let finished = false;
   let resolveDone;
   const done = new Promise(resolvePromise => { resolveDone = resolvePromise; });
@@ -2042,3 +2078,132 @@ if (isMainModule()) {
     process.exitCode = 1;
   });
 }
+
+export function launchBridge(options, updates) {
+  return createAntigravityBridge(options.config, { updates });
+}
+
+// BEGIN generated superviseBridge
+import * as bridgeFs from 'node:fs';
+import { fileURLToPath as bridgePath, pathToFileURL as bridgeURL } from 'node:url';
+
+// Keep a single owner of the polling loop (including in the DSH plugin host).
+// A candidate runs one busy poll before it may replace the installed script.
+export function superviseBridge(options, entry = import.meta.url, initial = launchBridge, timeoutMs = 120000) {
+  const file = bridgePath(entry);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const metadata = source => /^\/\/ Daxe-Bridge: ([a-z]+) (\d+)\r?\n/.exec(source);
+  const installed = readFileSync(file, 'utf8');
+  const [, platform, build] = metadata(installed) || [];
+  let current = { factory: initial, revision: Number(build), sha256: hash(installed) };
+  let active, staged, timer, checking, closed = false, nextCheck = 0;
+  const cleanFile = path => { try { bridgeFs.unlinkSync(path); } catch { /* already removed */ } };
+  const paired = (candidate, config) => config.autoUpdate !== false && config.channel &&
+    config.channel === candidate.channel && config.agentId === candidate.agentId && config.key === candidate.key;
+
+  async function check(config, send) {
+    // forward verifies the encrypted response, including request UUID and agent ID.
+    // Use a separate route state so update failures cannot delay normal traffic.
+    const result = await send({ ...config }, 'bridge/update', {
+      platform, revision: current.revision, sha256: current.sha256,
+    });
+    if (closed || result.status !== 200) return;
+    const { platform: target, revision, sha256, source } = JSON.parse(result.data);
+    if (target !== platform || !Number.isSafeInteger(revision) || revision <= current.revision ||
+        typeof source !== 'string' || source.length > 1024 * 1024 || hash(source) !== sha256 ||
+        !source.startsWith('// Daxe-Bridge: ' + platform + ' ' + revision + '\n')) throw Error('invalid update');
+    staged = { source, sha256, revision, channel: config.channel, agentId: config.agentId, key: config.key };
+  }
+
+  function commit(candidate) {
+    const backup = file + '.' + randomUUID() + '.bak';
+    if (hash(readFileSync(file)) !== current.sha256 || hash(readFileSync(candidate.path)) !== candidate.sha256)
+      throw Error('bridge changed');
+    bridgeFs.copyFileSync(file, backup, bridgeFs.constants.COPYFILE_EXCL);
+    try {
+      bridgeFs.renameSync(backup, file + '.bak');
+      bridgeFs.renameSync(candidate.path, file);
+    } finally { cleanFile(backup); }
+    current = { factory: candidate.factory, revision: candidate.revision, sha256: candidate.sha256 };
+    clearTimeout(timer);
+    console.info('[Daxe] 远程桥接已更新', platform, current.revision);
+  }
+
+  async function rollback(trial) {
+    if (closed || active !== trial || !trial.candidate) return;
+    active = undefined;
+    clearTimeout(timer);
+    cleanFile(trial.candidate.path);
+    nextCheck = Date.now() + 30 * 60000;
+    console.warn('[Daxe] 桥接更新未通过启动验证，恢复旧版');
+    await trial.bridge?.stop();
+    if (!closed) await boot();
+  }
+
+  async function swap(previous, candidate) {
+    const path = file + '.' + randomUUID() + '.mjs';
+    try {
+      if (hash(readFileSync(file)) !== current.sha256) throw Error('installed file changed');
+      bridgeFs.writeFileSync(path, candidate.source, { flag: 'wx', mode: bridgeFs.statSync(file).mode & 0o777 });
+      const module = await import(bridgeURL(path).href);
+      if (closed || typeof module.launchBridge !== 'function') throw Error('invalid entry');
+      await previous.bridge.stop();
+      if (closed) { cleanFile(path); return; }
+      await boot({ ...candidate, path, factory: module.launchBridge });
+    } catch {
+      cleanFile(path);
+      console.warn('[Daxe] 桥接更新加载失败，保留旧版');
+    }
+  }
+
+  async function boot(candidate) {
+    const owner = { candidate };
+    active = owner;
+    const updates = {
+      get trial() { return !!owner.candidate; },
+      poll(config, send, idle) {
+        if (closed || owner !== active) return true;
+        if (owner.candidate) {
+          try {
+            if (!paired(owner.candidate, config)) throw Error('pairing changed');
+            commit(owner.candidate);
+            owner.candidate = undefined;
+          } catch { void rollback(owner); }
+          return true;
+        }
+        if (staged && !paired(staged, config)) staged = undefined;
+        if (!platform || !config.channel || config.autoUpdate === false) return false;
+        if (staged && idle) {
+          const candidate = staged;
+          staged = undefined;
+          return swap(owner, candidate).then(() => true);
+        }
+        if (!checking && !staged && Date.now() >= nextCheck) {
+          nextCheck = Date.now() + 5 * 60000;
+          checking = check(config, send).catch(() => {
+            console.warn('[Daxe] 暂时无法验证桥接更新，稍后自动重试');
+          }).finally(() => { checking = undefined; });
+        }
+        return false;
+      },
+    };
+    try {
+      owner.bridge = (candidate || current).factory(options, updates);
+      if (candidate) timer = setTimeout(() => void rollback(owner), timeoutMs);
+      await owner.bridge.start();
+    } catch (error) {
+      if (!candidate) throw error;
+      await rollback(owner);
+    }
+  }
+  return {
+    start: () => boot(),
+    async stop() {
+      closed = true;
+      clearTimeout(timer);
+      if (active?.candidate) cleanFile(active.candidate.path);
+      await active?.bridge?.stop();
+    },
+  };
+}
+// END generated superviseBridge

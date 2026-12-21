@@ -42,6 +42,10 @@ export function ensureRemoteChatTables(db: DbHandle): void {
     updated_at TEXT NOT NULL
   )`);
   const outboxCols = db.sqlite.prepare("PRAGMA table_info('remote_chat_outbox')").all() as Array<{ name: string }>;
+  if (!outboxCols.some(col => col.name === 'cancel_requested')) {
+    db.sqlite.exec('ALTER TABLE remote_chat_outbox ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0');
+  }
+  db.sqlite.exec('CREATE INDEX IF NOT EXISTS idx_remote_active ON remote_chat_outbox(agent_id, status, session_id)');
   if (!outboxCols.some((col) => col.name === 'progress_json')) {
     db.sqlite.exec('ALTER TABLE remote_chat_outbox ADD COLUMN progress_json TEXT');
   }
@@ -1334,6 +1338,31 @@ export function renewRemoteChatOutbox(
   return { ok: res.changes > 0 };
 }
 
+// A stop is addressed to the turn the user saw, never to the next message in the same session.
+export function stopRemoteChat(db: DbHandle, agentId: string, sessionId: string, id: string) {
+  ensureRemoteChatTables(db);
+  return db.sqlite.transaction(() => {
+    const row = db.sqlite.prepare('SELECT status FROM remote_chat_outbox WHERE agent_id=? AND session_id=? AND id=?')
+      .get(agentId, sessionId, id) as { status: string } | undefined;
+    if (!row || !['pending', 'running'].includes(row.status)) return false;
+    const pending = row.status === 'pending';
+    db.sqlite.prepare("UPDATE remote_chat_outbox SET cancel_requested=1, status='running' WHERE id=?").run(id);
+    if (pending) completeRemoteChatOutbox(db, agentId, { id, sessionId, error: '已取消排队' });
+    return true;
+  })();
+}
+
+export function remoteStopDirectives(db: DbHandle, agentId: string) {
+  const rows = db.sqlite.prepare("SELECT id,updated_at AS at FROM remote_chat_outbox WHERE agent_id=? AND status='running' AND cancel_requested=1")
+    .all(agentId) as { id: string; at: string }[];
+  for (const row of rows) {
+    if (Date.parse(row.at) < Date.now() - 300_000) {
+      completeRemoteChatOutbox(db, agentId, { id: row.id, error: '远程桥接失联，未确认停止，请在远端检查' });
+    }
+  }
+  return rows.length ? { cancelMessageIds: rows.map(row => row.id) } : {};
+}
+
 export function pollRemoteChatOutboxBatch(
   db: DbHandle,
   agentId: string,
@@ -1376,7 +1405,7 @@ export function pollRemoteChatOutboxBatch(
       (SELECT auto FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS auto,
       (SELECT remote_git FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS remoteGit
     FROM remote_chat_outbox
-    WHERE agent_id = ? AND (status = 'pending' OR (status = 'running' AND updated_at < ?))
+    WHERE agent_id = ? AND cancel_requested=0 AND (status = 'pending' OR (status = 'running' AND updated_at < ?))
     ORDER BY created_at ASC
     LIMIT ?
   `).all(agentId, staleCutoff, Math.max(limit * 4, 24)) as Array<{
@@ -1536,8 +1565,8 @@ export function completeRemoteChatOutbox(
   const now = new Date().toISOString();
   const error = input.error === undefined ? undefined : (sanitizeRemoteError(input.error) ?? '远程执行失败');
   const existing = db.sqlite.prepare(
-    'SELECT id, status, session_id AS sessionId, progress_json AS progressJson FROM remote_chat_outbox WHERE id = ? AND agent_id = ?',
-  ).get(input.id, agentId) as { id: string; sessionId: string; status: string; progressJson: string | null } | undefined;
+    'SELECT id, status, cancel_requested AS stopping, session_id AS sessionId, progress_json AS progressJson FROM remote_chat_outbox WHERE id = ? AND agent_id = ?',
+  ).get(input.id, agentId) as { id: string; sessionId: string; status: string; stopping: number; progressJson: string | null } | undefined;
   if (!existing || (input.sessionId && input.sessionId !== existing.sessionId)) return { ok: false };
   if (existing.status !== 'running') return { ok: ['done', 'failed'].includes(existing.status) };
   const sessionId = existing.sessionId;
@@ -1551,12 +1580,19 @@ export function completeRemoteChatOutbox(
     ).run(status, input.reply ?? null, error ?? null, now, existing.id);
     db.sqlite.prepare('DELETE FROM remote_chat_outbox_images WHERE outbox_id=?').run(existing.id);
     db.sqlite.prepare('DELETE FROM remote_chat_outbox_options WHERE outbox_id=?').run(existing.id);
-    const text = error ? `（远程执行失败：${error}）` : (input.reply ?? '').trim();
+    const text = error && existing.stopping
+      ? [parseRemoteOutboxProgress(existing.progressJson)?.text, '（' + error + '）'].filter(Boolean).join('\n\n')
+      : error ? `（远程执行失败：${error}）` : (input.reply ?? '').trim();
     if (text) {
+      // DSH history sync uses the same per-session event sequence as the live reply.
+      // Codex may reuse item IDs across turns, so keep its outbox-scoped key.
+      const dshEvent = !error && input.replyId && /^event-\d+$/.test(input.replyId) &&
+        (readAgentRemotePlatform(db, agentId) ?? 'dsh') === 'dsh';
+      const replyKey = dshEvent ? messageKey(agentId, sessionId, input.replyId!) : `rmsg-${existing.id}-reply`;
       db.sqlite.prepare(
         `INSERT OR IGNORE INTO remote_chat_messages (id, agent_id, session_id, role, content, created_at)
          VALUES (?, ?, ?, 'assistant', ?, ?)`,
-      ).run(`rmsg-${existing.id}-reply`, agentId, sessionId, text.slice(0, 32_000), now);
+      ).run(replyKey, agentId, sessionId, text.slice(0, 32_000), now);
       db.sqlite.prepare(
         'UPDATE remote_chat_sessions SET updated_at = ? WHERE agent_id = ? AND session_id = ?',
       ).run(now, agentId, sessionId);
@@ -1646,21 +1682,23 @@ export class RemoteWorkerChat {
 
   async list(): Promise<NativeChatSummary[]> {
     const rows = this.db.sqlite.prepare(
-      `SELECT session_id AS id, title, cwd, updated_at AS updatedAt
-       FROM remote_chat_sessions
+      `SELECT session_id AS id, title, cwd, updated_at AS updatedAt,
+       EXISTS(SELECT 1 FROM remote_chat_outbox o WHERE o.agent_id=s.agent_id AND o.session_id=s.session_id AND o.status='running') AS busy
+       FROM remote_chat_sessions s
        WHERE agent_id = ?
        ORDER BY updated_at DESC
        LIMIT 100`,
-    ).all(this.agent.id) as Array<{ id: string; title: string; cwd: string; updatedAt: string }>;
+    ).all(this.agent.id) as Array<{ id: string; title: string; cwd: string; updatedAt: string; busy: number }>;
     return rows.map((row) => ({
       id: row.id,
+      busy: Boolean(row.busy),
       title: row.title || '远程会话',
       cwd: row.cwd || '',
       updatedAt: row.updatedAt,
     }));
   }
 
-  async read(id: string, cursor?: string): Promise<NativeChatSnapshot> {
+  async read(id: string, cursor?: string): Promise<NativeChatSnapshot & { remoteTurnId?: string; stopping?: boolean }> {
     const row = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt
        FROM remote_chat_sessions
@@ -1691,10 +1729,10 @@ export class RemoteWorkerChat {
        WHERE agent_id = ? AND session_id = ? AND status IN ('pending', 'running')`,
     ).get(this.agent.id, id) as { n: number; queued: number };
     const activeStream = this.db.sqlite.prepare(
-      `SELECT id, progress_json AS progressJson, updated_at AS updatedAt FROM remote_chat_outbox
-       WHERE agent_id = ? AND session_id = ? AND status = 'running' AND progress_json IS NOT NULL
-       ORDER BY updated_at DESC LIMIT 1`,
-    ).get(this.agent.id, id) as { id: string; progressJson: string | null; updatedAt: string } | undefined;
+      `SELECT id, status, cancel_requested AS stopping, progress_json AS progressJson, updated_at AS updatedAt FROM remote_chat_outbox
+       WHERE agent_id = ? AND session_id = ? AND status IN ('running','pending')
+       ORDER BY status='running' DESC, created_at ASC LIMIT 1`,
+    ).get(this.agent.id, id) as { id: string; status: string; stopping: number; progressJson: string | null; updatedAt: string } | undefined;
     const messages: NativeChatMessage[] = msgs.reverse().map((m) => ({
       id: m.id,
       role: m.role === 'user' ? 'user' : 'assistant',
@@ -1726,6 +1764,7 @@ export class RemoteWorkerChat {
       ...(historyCursor ? { historyCursor } : {}),
       busy: pending.n > 0,
       hasQueuedMessages: pending.queued > 0,
+      ...(activeStream ? { remoteTurnId: activeStream.id, stopping: Boolean(activeStream.stopping) } : {}),
     };
   }
 

@@ -22,6 +22,7 @@ import { buildDshMcpPatch, parseDshRunArgs } from '@daex/core/dsh-cli';
 import { AntigravityChat } from './antigravity-chat.ts';
 import { ClaudeChat } from './claude-chat.ts';
 import { GrokChat } from './grok-chat.ts';
+import { withDshSteering } from './dsh-steer.ts';
 import { DshDesktopBridge } from './dsh-desktop-bridge.ts';
 import { RemoteWorkerChat } from './remote-chat.ts';
 import { TraeChat } from './trae-chat.ts';
@@ -210,12 +211,16 @@ class DshChat implements ChatProvider {
         return;
       }
     }
+    return withDshSteering(input, patch => this.sendLocal(input, cwd, previous, patch));
+  }
+
+  private async sendLocal(input: NativeChatTurn, cwd: string, previous: NativeChatSnapshot | null, steerPatch?: string) {
     const permission = input.permission ?? this.options.permissionMode ?? 'danger-full-access';
     const hasImages = Boolean(input.images?.length);
     if (hasImages && !this.settingsScope && this.options.profile !== 'acp') {
       throw appError('CONFLICT', '当前 DSH 启动配置无法传递图片。请打开 DSH 桌面端中的原会话后重试。');
     }
-    if (hasImages || (this.settingsScope && previous && !this.options.addDirs?.length)) {
+    if (hasImages || (this.settingsScope && (!previous || !this.options.addDirs?.length))) {
       const launch = this.controls(cwd);
       const patchDir = input.memory ? await mkdtemp(join(tmpdir(), 'daxe-dsh-chat-')) : undefined;
       const patch = patchDir && join(patchDir, 'daxe-mcp.yml');
@@ -228,7 +233,7 @@ class DshChat implements ChatProvider {
             tokenEnv: 'DAEX_NATIVE_MCP_TOKEN', startupTimeoutMs: 8000 }), { mode: 0o600 });
         }
         const sessionId = await sendDshChatTurn({ ...launch, env, addDirs: this.options.addDirs,
-          patchFiles: [...(launch.patchFiles ?? []), ...(patch ? [patch] : [])] }, { ...input, permission });
+          patchFiles: [...(launch.patchFiles ?? []), ...(steerPatch ? [steerPatch] : []), ...(patch ? [patch] : [])] }, { ...input, permission });
         const session = previous?.session ?? (await this.readPersisted(sessionId)).session;
         input.onSession({ ...session, updatedAt: new Date().toISOString() });
       } finally {
@@ -265,7 +270,7 @@ class DshChat implements ChatProvider {
         }]), { mode: 0o600 });
       }
       await this.execute({ ...input, permission }, cwd, previous, runId, {
-        ...this.options, patchFiles: [...(this.options.patchFiles ?? []),
+        ...this.options, patchFiles: [...(this.options.patchFiles ?? []), ...(steerPatch ? [steerPatch] : []),
           ...(memoryPatch ? [memoryPatch] : []), ...(modelPatch ? [modelPatch] : [])],
       });
     } finally {

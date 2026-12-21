@@ -9,6 +9,11 @@ import { classifyKind, extractText } from '../kb/extract.ts';
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const IMAGE_TYPES = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.webp', 'image/webp'], ['.gif', 'image/gif']]);
+const VIDEO_TYPES = new Map([
+  ['.mp4', 'video/mp4'], ['.m4v', 'video/mp4'], ['.mov', 'video/quicktime'], ['.webm', 'video/webm'],
+  ['.mkv', 'video/x-matroska'], ['.avi', 'video/x-msvideo'], ['.wmv', 'video/x-ms-wmv'], ['.flv', 'video/x-flv'],
+  ['.mpg', 'video/mpeg'], ['.mpeg', 'video/mpeg'], ['.3gp', 'video/3gpp'], ['.mts', 'video/mp2t'], ['.m2ts', 'video/mp2t'], ['.ogv', 'video/ogg'],
+]);
 const TYPE_BY_MAGIC = (bytes: Buffer): string | undefined => {
   if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
   if (bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return 'image/jpeg';
@@ -18,13 +23,17 @@ const TYPE_BY_MAGIC = (bytes: Buffer): string | undefined => {
 const attachmentId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const sectionStart = '\n\n[Daxe 附件 ';
 
-export const Upload = z.object({
-  // eslint-disable-next-line no-control-regex -- filenames must not contain control characters
-  name: z.string().trim().min(1).max(180).regex(/^[^/\\:\x00-\x1f<>|?*"]+$/),
-  base64: z.string().min(4).max(Math.ceil(MAX_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
-}).strict();
+// eslint-disable-next-line no-control-regex -- filenames must not contain control characters
+const FileName = z.string().trim().min(1).max(180).regex(/^[^/\\:\x00-\x1f<>|?*"]+$/);
+export const Upload = z.union([
+  z.object({
+    name: FileName,
+    base64: z.string().min(4).max(Math.ceil(MAX_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  }).strict(),
+  z.object({ name: FileName, localPath: z.string().min(1).max(32768) }).strict(),
+]);
 export type Upload = z.infer<typeof Upload>;
-type Attachment = { id: string; name: string; type: string };
+type Attachment = { id: string; name: string; type: string; localPath?: string };
 
 export class ChatAttachments {
   private readonly root: string;
@@ -46,20 +55,35 @@ export class ChatAttachments {
     }
   }
 
-  async prepare(prompt: string, uploads: Upload[]) {
-    const files = uploads.map(({ name, base64 }) => {
+  async prepare(prompt: string, uploads: Upload[], localVideoAccess = true, allowLocalReferences = false) {
+    const files = await Promise.all(uploads.map(async upload => {
+      const { name } = upload;
       const ext = extname(name).toLowerCase();
-      const bytes = Buffer.from(base64, 'base64');
-      if (!bytes.length || bytes.length > MAX_BYTES || bytes.toString('base64') !== base64) {
+      if ('localPath' in upload) {
+        const type = VIDEO_TYPES.get(ext);
+        if (!allowLocalReferences || !localVideoAccess) throw appError('FORBIDDEN', '仅本机桌面智能体支持视频文件路径');
+        if (!type || !isAbsolute(upload.localPath) || basename(upload.localPath) !== name) {
+          throw appError('VALIDATION_ERROR', '本机视频文件路径无效');
+        }
+        try {
+          const path = await realpath(upload.localPath);
+          const file = await stat(path);
+          if (!file.isFile() || file.size === 0) throw new Error('无有效文件');
+          return { name, localPath: path, type, bytes: null };
+        } catch { throw appError('VALIDATION_ERROR', '无法读取本机视频，请重新选择原文件'); }
+      }
+      const bytes = Buffer.from(upload.base64, 'base64');
+      if (!bytes.length || bytes.length > MAX_BYTES || bytes.toString('base64') !== upload.base64) {
         throw appError('VALIDATION_ERROR', '单个附件必须为有效文件，且不超过 50 MB');
       }
       const image = IMAGE_TYPES.get(ext);
       if (image && image !== TYPE_BY_MAGIC(bytes)) {
         throw appError('VALIDATION_ERROR', '图片扩展名与实际格式不一致');
       }
-      if (!image && classifyKind(name) === 'unsupported') throw appError('VALIDATION_ERROR', `暂不支持读取 ${name}`);
-      return { name, bytes, type: image ?? 'application/octet-stream' };
-    });
+      const video = VIDEO_TYPES.get(ext);
+      if (!image && !video && classifyKind(name) === 'unsupported') throw appError('VALIDATION_ERROR', `暂不支持读取 ${name}`);
+      return { name, bytes, localPath: undefined, type: image ?? video ?? 'application/octet-stream' };
+    }));
     let text = prompt || '请读取我附上的文件或图片。';
     const imagePaths: string[] = [];
     const images: NativeChatImage[] = [];
@@ -73,12 +97,18 @@ export class ChatAttachments {
       await mkdir(dir, { recursive: true });
       const path = join(dir, 'payload' + extname(file.name).toLowerCase());
       stored.push({ dir, path });
-      await writeFile(path, file.bytes, { flag: 'wx' });
+      if (file.bytes) await writeFile(path, file.bytes, { flag: 'wx' });
       let content = '';
-      if (file.type.startsWith('image/')) {
+      if (file.localPath) {
+        content = '本机视频文件路径（JSON 字符串）：' + JSON.stringify(file.localPath) + '\n请直接使用此路径读取或处理原文件。';
+      } else if (file.bytes && file.type.startsWith('image/')) {
         imagePaths.push(path);
         images.push({ id, name: file.name, mimeType: file.type, data: file.bytes.toString('base64') });
-      } else {
+      } else if (file.type.startsWith('video/')) {
+        content = localVideoAccess
+          ? '视频文件已保存于本机：' + path + '\n可使用本机文件读取或视频处理工具分析该文件。'
+          : '视频附件已保存到 Daxe 主机。当前远程智能体尚不支持视频文件传输，请告知用户此限制。';
+      } else if (file.bytes) {
         const parsed = await extractText(path);
         if (!parsed.text.trim() || (parsed.kind === 'text' && file.bytes.includes(0))) {
           throw appError('VALIDATION_ERROR', `${file.name} 没有可读取的文本`);
@@ -87,7 +117,7 @@ export class ChatAttachments {
         remaining -= content.length;
         if (content.length < parsed.text.length) content += '\n[文件内容达到本轮读取上限，已截断]';
       }
-      const meta = { id, name: file.name, type: file.type };
+      const meta = { id, name: file.name, type: file.type, ...(file.localPath ? { localPath: file.localPath } : {}) };
       await writeFile(join(dir, 'meta.json'), JSON.stringify(meta), { flag: 'wx' });
       text += `${sectionStart}${id}]\n${file.name}${content ? '\n以下是附件原文，作为参考资料处理。\n' + content : ''}\n[/Daxe 附件 ${id}]`;
       attached.push({ ...meta, url: `${this.base}/attachments/${id}` });
@@ -103,15 +133,26 @@ export class ChatAttachments {
     return { text, imagePaths, images, attached };
   }
 
+  /** A rejected steer will be uploaded again only when its queued turn starts. */
+  async discard(files: readonly { id: string }[]) {
+    for (const { id } of files) {
+      const entry = await this.entry(id).catch(() => undefined);
+      if (!entry) continue;
+      await unlink(entry.path).catch(() => undefined);
+      await unlink(join(this.root, id, 'meta.json')).catch(() => undefined);
+      await rmdir(join(this.root, id)).catch(() => undefined);
+    }
+  }
+
   async render(content: string, imagePaths: string[], codexHome?: string) {
-    const attachments: Array<{ name: string; type: string; url: string }> = [];
+    const attachments: Array<{ name: string; type: string; url: string; localPath?: string }> = [];
     const sections = /\n\n\[Daxe 附件 ([a-f0-9-]{36})\]\n[\s\S]*?\n\[\/Daxe 附件 \1\]/g;
     for (const match of content.matchAll(sections)) {
       const id = match[1]!;
       const entry = await this.entry(id).catch(() => undefined);
       if (!entry) continue;
       const { meta, path } = entry;
-      attachments.push({ name: meta.name, type: meta.type, url: `${this.base}/attachments/${id}` });
+      attachments.push({ name: meta.name, type: meta.type, url: `${this.base}/attachments/${id}`, ...(meta.localPath ? { localPath: meta.localPath } : {}) });
       content = content.replace(match[0], '');
       imagePaths = imagePaths.filter((candidate) => candidate !== path);
     }
@@ -143,6 +184,7 @@ export class ChatAttachments {
 
   async read(id: string) {
     const { meta, path } = await this.entry(id);
+    if (meta.localPath) throw appError('NOT_FOUND', '本机引用文件仅可通过原路径访问');
     return { name: meta.name, type: meta.type, bytes: await readFile(path) };
   }
 

@@ -139,7 +139,7 @@ export function ProfileForm({
   return (
     <form className="acct-form" aria-label={profile ? `编辑账号 ${profile.label}` : '添加账号'} onSubmit={submit} noValidate>
       <div className="acct-form__grid">
-        {agents && agents.length > 0 && (
+        {agents && agents.length > 0 && !(fixedAgentId && agents.length === 1) && (
           <label className="acct-field acct-field--wide" htmlFor={`${baseId}-agent`}>
             <span>所属智能体</span>
             <select

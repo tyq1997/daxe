@@ -33,7 +33,7 @@ import type { AgentPresetView, AgentRecord, CreateAgentPayload, UpdateAgentPaylo
 import { McpCardSummary } from './mcp-health/McpHealth.tsx';
 import type { McpAgentView } from './mcp-health/logic.ts';
 import { ChatAgentIcon } from '../chat/ChatAgentIcon.tsx';
-import { MyDevicesPanel } from './MyDevicesPanel.tsx';
+import { MyDevicesPanel, type MyDevicesPanelProps } from './MyDevicesPanel.tsx';
 
 /**
  * `/agents` 卡片墙（TAN-9849）。
@@ -46,6 +46,7 @@ import { MyDevicesPanel } from './MyDevicesPanel.tsx';
  * TAN-11070 (D03)：可选筛选与「连接详情」回调由工作台传入；不传时行为与 D02 完全一致。
  */
 export interface AgentListProps {
+  onDevices?: MyDevicesPanelProps['onDevices'];
   visibleIds?: ReadonlySet<string>;
   onRegistryChanged?: () => void;
   onOpenConnection?: (agent: AgentRecord) => void;
@@ -57,6 +58,7 @@ export interface AgentListProps {
 
 export function AgentList({
   visibleIds,
+  onDevices,
   onRegistryChanged,
   onOpenConnection,
   onCreateTeam,
@@ -601,7 +603,7 @@ export function AgentList({
         </section>
       )}
 
-      {!loading && <MyDevicesPanel client={client} refreshKey={agents.length + statuses.length} />}
+      {!loading && <MyDevicesPanel onDevices={onDevices} client={client} refreshKey={agents.length + statuses.length} />}
 
       <section className="agent-grid" data-testid="agent-grid">
         {visible.map((agent) => {

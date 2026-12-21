@@ -1,3 +1,4 @@
+// Daxe-Bridge: trae 4
 // Daxe remote Trae bridge — one standalone, dependency-free ESM file.
 //
 // Run it as a daemon next to trae-remote.json:
@@ -1507,7 +1508,7 @@ export function createTraeBridge(options = {}) {
       }
     };
 
-    active.set(key, { kind: task ? 'task' : 'chat', sessionId: message.sessionId, controller });
+    active.set(key, { id: message.id, kind: task ? 'task' : 'chat', sessionId: message.sessionId, controller });
     heartbeatTimer = setInterval(() => {
       if (closed) return;
       const extra = { activity: 'tool' };
@@ -1549,6 +1550,7 @@ export function createTraeBridge(options = {}) {
           mkdirSync(prepared.cwd, { recursive: true });
         }
         if (!existsSync(runCli.cwd)) mkdirSync(runCli.cwd, { recursive: true });
+        controller.signal.throwIfAborted();
         const result = await runAcpTurn(runCli, prepared, {
           signal: controller.signal,
           permission,
@@ -1582,7 +1584,7 @@ export function createTraeBridge(options = {}) {
         const detail = cleanupLogValue(error?.message || 'Trae 执行失败').slice(0, 1000);
         const [path, body] = task
           ? ['report', { runId: task.runId, outcome: 'failed', summary: detail }]
-          : ['chat/reply', { id: message.id, sessionId: message.sessionId, error: detail }];
+          : ['chat/reply', { id: message.id, sessionId: message.sessionId, error: controller.signal.aborted ? '已手动停止' : detail }];
         await sendReceipt(config, receiptKey, path, body);
       } finally {
         closed = true;
@@ -1667,7 +1669,7 @@ export function createTraeBridge(options = {}) {
         bridgeVersion: 2,
         bridge: 'trae',
         platform: 'trae',
-        busy: slots === 0,
+        busy: options.updates?.trial || slots === 0,
         maxMessages: Math.max(1, Math.min(100, slots)),
         activeSessionIds: [...active.values()]
           .filter(entry => entry.kind === 'chat' && entry.sessionId)
@@ -1679,7 +1681,14 @@ export function createTraeBridge(options = {}) {
         ...(state.currentModel ? { currentModel: state.currentModel } : {}),
       });
       if (stopped) return;
+      for (const entry of active.values()) {
+        if (entry.kind === 'chat' && Array.isArray(poll?.cancelMessageIds) && poll.cancelMessageIds.includes(entry.id)) {
+          entry.controller.abort(new Error('已手动停止'));
+        }
+      }
       const incoming = Array.isArray(poll.messages) ? poll.messages : poll.message ? [poll.message] : [];
+      if (options.updates && await options.updates.poll(config, (cfg, path, body) => forward(cfg, path, body, fetchImpl),
+          !incoming.length && !active.size && !pendingReplies.size && !probing && !modelProbing)) return;
       let started = 0;
       if (incoming.length) {
         for (const message of incoming) {
@@ -1858,7 +1867,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     console.error('[Daxe] 未找到 Trae 远程桥接配置：' + configPath);
     return 1;
   }
-  const bridge = createTraeBridge({ config, configPath, env, ...(config.bridgeOptions || {}) });
+  const bridge = superviseBridge({ config, configPath, env, ...(config.bridgeOptions || {}) });
   const shutdown = () => {
     bridge.stop();
     setTimeout(() => process.exit(0), 50).unref?.();
@@ -1889,3 +1898,132 @@ if (isMainModule()) {
     process.exitCode = 1;
   });
 }
+
+export function launchBridge(options, updates) {
+  return createTraeBridge({ ...options, updates });
+}
+
+// BEGIN generated superviseBridge
+import * as bridgeFs from 'node:fs';
+import { fileURLToPath as bridgePath, pathToFileURL as bridgeURL } from 'node:url';
+
+// Keep a single owner of the polling loop (including in the DSH plugin host).
+// A candidate runs one busy poll before it may replace the installed script.
+export function superviseBridge(options, entry = import.meta.url, initial = launchBridge, timeoutMs = 120000) {
+  const file = bridgePath(entry);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const metadata = source => /^\/\/ Daxe-Bridge: ([a-z]+) (\d+)\r?\n/.exec(source);
+  const installed = readFileSync(file, 'utf8');
+  const [, platform, build] = metadata(installed) || [];
+  let current = { factory: initial, revision: Number(build), sha256: hash(installed) };
+  let active, staged, timer, checking, closed = false, nextCheck = 0;
+  const cleanFile = path => { try { bridgeFs.unlinkSync(path); } catch { /* already removed */ } };
+  const paired = (candidate, config) => config.autoUpdate !== false && config.channel &&
+    config.channel === candidate.channel && config.agentId === candidate.agentId && config.key === candidate.key;
+
+  async function check(config, send) {
+    // forward verifies the encrypted response, including request UUID and agent ID.
+    // Use a separate route state so update failures cannot delay normal traffic.
+    const result = await send({ ...config }, 'bridge/update', {
+      platform, revision: current.revision, sha256: current.sha256,
+    });
+    if (closed || result.status !== 200) return;
+    const { platform: target, revision, sha256, source } = JSON.parse(result.data);
+    if (target !== platform || !Number.isSafeInteger(revision) || revision <= current.revision ||
+        typeof source !== 'string' || source.length > 1024 * 1024 || hash(source) !== sha256 ||
+        !source.startsWith('// Daxe-Bridge: ' + platform + ' ' + revision + '\n')) throw Error('invalid update');
+    staged = { source, sha256, revision, channel: config.channel, agentId: config.agentId, key: config.key };
+  }
+
+  function commit(candidate) {
+    const backup = file + '.' + randomUUID() + '.bak';
+    if (hash(readFileSync(file)) !== current.sha256 || hash(readFileSync(candidate.path)) !== candidate.sha256)
+      throw Error('bridge changed');
+    bridgeFs.copyFileSync(file, backup, bridgeFs.constants.COPYFILE_EXCL);
+    try {
+      bridgeFs.renameSync(backup, file + '.bak');
+      bridgeFs.renameSync(candidate.path, file);
+    } finally { cleanFile(backup); }
+    current = { factory: candidate.factory, revision: candidate.revision, sha256: candidate.sha256 };
+    clearTimeout(timer);
+    console.info('[Daxe] 远程桥接已更新', platform, current.revision);
+  }
+
+  async function rollback(trial) {
+    if (closed || active !== trial || !trial.candidate) return;
+    active = undefined;
+    clearTimeout(timer);
+    cleanFile(trial.candidate.path);
+    nextCheck = Date.now() + 30 * 60000;
+    console.warn('[Daxe] 桥接更新未通过启动验证，恢复旧版');
+    await trial.bridge?.stop();
+    if (!closed) await boot();
+  }
+
+  async function swap(previous, candidate) {
+    const path = file + '.' + randomUUID() + '.mjs';
+    try {
+      if (hash(readFileSync(file)) !== current.sha256) throw Error('installed file changed');
+      bridgeFs.writeFileSync(path, candidate.source, { flag: 'wx', mode: bridgeFs.statSync(file).mode & 0o777 });
+      const module = await import(bridgeURL(path).href);
+      if (closed || typeof module.launchBridge !== 'function') throw Error('invalid entry');
+      await previous.bridge.stop();
+      if (closed) { cleanFile(path); return; }
+      await boot({ ...candidate, path, factory: module.launchBridge });
+    } catch {
+      cleanFile(path);
+      console.warn('[Daxe] 桥接更新加载失败，保留旧版');
+    }
+  }
+
+  async function boot(candidate) {
+    const owner = { candidate };
+    active = owner;
+    const updates = {
+      get trial() { return !!owner.candidate; },
+      poll(config, send, idle) {
+        if (closed || owner !== active) return true;
+        if (owner.candidate) {
+          try {
+            if (!paired(owner.candidate, config)) throw Error('pairing changed');
+            commit(owner.candidate);
+            owner.candidate = undefined;
+          } catch { void rollback(owner); }
+          return true;
+        }
+        if (staged && !paired(staged, config)) staged = undefined;
+        if (!platform || !config.channel || config.autoUpdate === false) return false;
+        if (staged && idle) {
+          const candidate = staged;
+          staged = undefined;
+          return swap(owner, candidate).then(() => true);
+        }
+        if (!checking && !staged && Date.now() >= nextCheck) {
+          nextCheck = Date.now() + 5 * 60000;
+          checking = check(config, send).catch(() => {
+            console.warn('[Daxe] 暂时无法验证桥接更新，稍后自动重试');
+          }).finally(() => { checking = undefined; });
+        }
+        return false;
+      },
+    };
+    try {
+      owner.bridge = (candidate || current).factory(options, updates);
+      if (candidate) timer = setTimeout(() => void rollback(owner), timeoutMs);
+      await owner.bridge.start();
+    } catch (error) {
+      if (!candidate) throw error;
+      await rollback(owner);
+    }
+  }
+  return {
+    start: () => boot(),
+    async stop() {
+      closed = true;
+      clearTimeout(timer);
+      if (active?.candidate) cleanFile(active.candidate.path);
+      await active?.bridge?.stop();
+    },
+  };
+}
+// END generated superviseBridge

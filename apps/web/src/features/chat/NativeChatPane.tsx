@@ -9,12 +9,11 @@ import {
 } from 'react';
 import { LiveElapsed } from '../../components/LiveElapsed.tsx';
 import { ApiError, createApiClient, defaultToken, normalizeResponseError } from '../../lib/api.ts';
-import { encodeFile } from '../../lib/encode-file.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
 import { agentTeamHeaders } from '../agents/team-auth.ts';
 import { formatEffortLabel, formatModelDisplay, formatModelLabel } from '../agents/model-display.ts';
 import { readCurrentTeam } from '../teams/team-context.ts';
-import { DraftAttachmentItem, hasTransferredFiles, transferredChatFiles, useChatAttachments } from './ChatAttachments.tsx';
+import { DraftAttachmentItem, encodeChatFile, hasTransferredFiles, transferredChatFiles, useChatAttachments } from './ChatAttachments.tsx';
 import { ChatAgentIcon } from './ChatAgentIcon.tsx';
 import type { ChatAttachment, ChatMessage, ChatPaneState, ChatTraceStep } from './chatStore.ts';
 import { MessageList } from './MessageList.tsx';
@@ -22,12 +21,14 @@ import {
   defaultNativeRegistry,
   formatThinkingElapsed,
   historyNeedsConfirmation,
+  reconcileTurns,
   nativeTurnSlot,
   readChatDraft,
   visibleUserText,
   writeChatDraft,
   type NativeActiveTurnRecord,
   type NativeCachedHistory,
+  type QueuedTurn,
 } from './native-state.ts';
 import { WorktreeControls } from './WorktreePopover.tsx';
 import { ChatAccountBadge, useChatAccounts } from './ChatAccountBadge.tsx';
@@ -95,20 +96,24 @@ interface NativeSnapshot {
   session: NativeSession;
   messages: ChatMessage[];
   busy: boolean;
+  serverActive?: boolean;
   interrupted?: boolean;
   interruptedReason?: string;
   historyCursor?: string;
   hasQueuedMessages?: boolean;
+  remoteTurnId?: string;
+  stopping?: boolean;
   desktopSync?: boolean;
 }
 
 type ChatEvent =
-  | { type: 'session'; session: NativeSession }
+  | { type: 'session'; session: NativeSession; continued?: boolean }
   | { type: 'delta'; text: string }
   | { type: 'trace'; step: ChatTraceStep; append?: boolean }
   | { type: 'attachments'; items: ChatAttachment[] }
   | { type: 'error'; message: string; code?: string }
   | { type: 'accepted' }
+  | { type: 'steerReady'; turnId: string }
   | { type: 'queued' }
   | { type: 'done' };
 
@@ -120,6 +125,7 @@ async function streamTurn(
   url: string,
   prompt: string,
   files: File[],
+  allowLocalVideo: boolean,
   id: string | null,
   cwd: string | null | undefined,
   fork: boolean,
@@ -130,7 +136,7 @@ async function streamTurn(
 ): Promise<void> {
   const token = defaultToken();
   const teamId = readCurrentTeam(localStorage);
-  const attachments = await Promise.all(files.map(encodeFile));
+  const attachments = await Promise.all(files.map(file => encodeChatFile(file, allowLocalVideo)));
   const response = await fetchWithSession(url, {
     method: 'POST',
     signal,
@@ -180,13 +186,14 @@ async function streamTurn(
 export interface NativeChatPaneProps {
   pane: ChatPaneState;
   paneIndex: number;
+  queueOnly?: boolean;
   splitMode: '1' | '2' | '4';
   isFocused: boolean;
   agentName: string;
-  agents: ReadonlyArray<{ id: string; name: string; adapterType?: string | null; platformId?: string | null; remotePlatform?: string | null }>;
+  agents: ReadonlyArray<{ id: string; name: string; adapterType?: string | null; platformId?: string | null; remotePlatform?: string | null; scope?: 'local' | 'remote' | null; deviceId?: string | null }>;
   scope: number;
   teamId: string | null;
-  onAccountBlocked?: (agentId: string, blocked: boolean) => void;
+  onAccountBlocked?: (agentId: string, blocked: boolean, profileId?: string) => void;
   sharedInfo?: NativeSessionList;
   usesSharedInfo?: boolean;
   sharedChecking?: boolean;
@@ -200,7 +207,7 @@ export interface NativeChatPaneProps {
   onClearPreparedSettings?: () => void;
   onCloseDesktopHandoff?: () => void;
   onFocusPane: () => void;
-  onSelectSession: (sessionId: string | null, hasDraft?: boolean) => void;
+  onSelectSession: (sessionId: string | null, hasDraft?: boolean, worktreeCwd?: string | null) => void;
   onChangeAgent: (agentId: string) => void;
   onBindSession: (paneId: string, agentId: string, session: NativeSession) => void;
   onCreatedIsolatedWorktree: (paneId: string, cwd: string) => void;
@@ -233,6 +240,7 @@ function ThinkingElapsed({
 export function NativeChatPane({
   pane,
   paneIndex,
+  queueOnly = false,
   splitMode,
   isFocused,
   agentName,
@@ -320,14 +328,20 @@ export function NativeChatPane({
   currentSelection.current = active;
   const initialEntry = active ? cache.get(active) : undefined;
   const [history, setHistory] = useState<ChatMessage[]>(() => initialEntry?.messages ?? []);
+  const [queueReady, setQueueReady] = useState(!queueOnly);
   const [opening, setOpening] = useState(() => Boolean(active && !initialEntry && !activeTurnsMap.has(slot)));
   const [olderHistory, setOlderHistory] = useState<ChatMessage[]>(() => initialEntry?.olderMessages ?? []);
   const [olderCursor, setOlderCursor] = useState<string | null>(() => initialEntry?.cursor ?? null);
   const [olderError, setOlderError] = useState('');
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [continuedId, setContinuedId] = useState<string>();
+  const [serverActive, setServerActive] = useState(() => initialEntry?.serverActive ?? false);
   const [otherClientBusy, setOtherClientBusy] = useState(() => initialEntry?.busy ?? false);
   const [hasQueuedMessages, setHasQueuedMessages] = useState(() => initialEntry?.queued ?? false);
   const [desktopSync, setDesktopSync] = useState(() => initialEntry?.desktopSync ?? false);
+  const [remoteTurn, setRemoteTurn] = useState<{ slot: string; id: string; stopping: boolean }>();
+  const [stopRequest, setStopRequest] = useState('');
+  const [stopRevision, refreshAfterStop] = useState(0);
   const [sessionError, setSessionError] = useState('');
   const [sendError, setSendError] = useState('');
   const [conflict, setConflict] = useState<'running' | 'writer' | 'dsh-writer' | 'settings' | null>(null);
@@ -341,34 +355,40 @@ export function NativeChatPane({
   const olderRequest = useRef<AbortController>();
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const lastSavedId = useRef<string | undefined>(initialEntry?.lastSavedId);
-  const pending = useRef<{ afterId?: string; user: ChatMessage; answer: ChatMessage }>();
   const alive = useRef(true);
   const [wtOpen, setWtOpen] = useState(false);
   const [wtRefreshKey, setWtRefreshKey] = useState(0);
   const originAgent = agents.find((a) => a.id === agentId);
-  const fallbackScope = !info && (sharedListError || ownListError)
-    ? originAgent?.adapterType === 'external' && ['codex', 'antigravity'].includes(originAgent.remotePlatform ?? '')
-      ? 'remote' : ['codex', 'antigravity', 'grok', 'claude'].includes(originAgent?.platformId || originAgent?.adapterType || '') ? 'local' : undefined
-    : undefined;
-  const accounts = useChatAccounts(agentId, info?.accountScope ?? fallbackScope);
-  const accountBlocked = Boolean(accounts.scope && !accounts.profiles.length);
-  useEffect(() => {
-    if (isFocused && info) onAccountBlocked?.(agentId, accountBlocked);
-  }, [accountBlocked, agentId, info, isFocused, onAccountBlocked]);
+  const allowLocalVideo = Boolean(originAgent && originAgent.scope !== 'remote' && !originAgent.deviceId && !originAgent.remotePlatform && originAgent.adapterType !== 'external');
+  const fallbackScope = originAgent?.adapterType === 'external'
+    ? (['codex', 'antigravity'].includes(originAgent.remotePlatform ?? '') ? 'remote' : undefined)
+    : ['codex', 'antigravity', 'anti-gravity', 'grok', 'claude'].includes(originAgent?.platformId || originAgent?.adapterType || '') ? 'local' : undefined;
+  const isAgy = ['antigravity', 'anti-gravity'].includes(originAgent?.platformId || originAgent?.adapterType || '');
   const accountProfileKey = `${storage}accountProfile:${active || 'new'}`;
   const boundAccount = info?.items.find((s) => s.id === active)?.accountProfileId;
-  const [selectedAccountProfileId, setSelectedAccountProfileId] = useState(() => readChatDraft(accountProfileKey) || boundAccount || '');
+  const [selection, setSelection] = useState<{ key: string; id: string }>();
+  // Resolve during render. An effect would paint the previous thread's quota first.
+  const preferred = useMemo(() => isAgy ? '' : selection?.key === accountProfileKey ? selection.id
+    : readChatDraft(accountProfileKey) || boundAccount || '', [isAgy, selection, accountProfileKey, boundAccount]);
+  const accountState = useChatAccounts(agentId, info ? info.accountScope : fallbackScope, teamId, active, preferred, isAgy);
+  const accounts = !info && active && !preferred && accountState.scope === 'local' && !listError
+    ? { ...accountState, profiles: [], loading: true } : accountState;
+  const managedLogin = accounts.scope === 'local' && (isAgy || accounts.profiles.some(p => p.usage.activeInSystem !== undefined));
+  const activeProfile = accounts.profiles.find(p => p.usage.activeInSystem);
+  const accountBlocked = Boolean(accounts.scope && (managedLogin ? !activeProfile : !accounts.profiles.length));
+  const selectedAccountProfileId = managedLogin ? activeProfile?.id ?? '' : accounts.scope === 'local' && !accounts.profiles.some((p) => p.id === preferred)
+    ? accounts.profiles[0]?.id ?? '' : preferred;
   useEffect(() => {
-    setSelectedAccountProfileId(readChatDraft(accountProfileKey) || boundAccount || '');
-  }, [accountProfileKey, boundAccount]);
+    if (isFocused && info) onAccountBlocked?.(agentId, accountBlocked, selectedAccountProfileId);
+  }, [accountBlocked, agentId, info, isFocused, onAccountBlocked, selectedAccountProfileId]);
   const handleSelectAccountProfile = useCallback((profileId: string) => {
-    setSelectedAccountProfileId(profileId);
+    setSelection({ key: accountProfileKey, id: profileId });
     writeChatDraft(accountProfileKey, profileId);
   }, [accountProfileKey]);
   const [dragState, setDragState] = useState<'none' | 'files' | 'session'>('none');
 
   const draftKey = storage + 'draft.' + (active ? `thread:${active}` : `new:${pane.paneId}`);
-  const attachments = useChatAttachments(draftKey, fileDrafts);
+  const attachments = useChatAttachments(draftKey, fileDrafts, allowLocalVideo);
   const [draft, setDraft] = useState(() => readChatDraft(draftKey));
   const [modelChoice, setModelChoice] = useState(() => readChatDraft(draftKey + '.model'));
   const [effortChoice, setEffortChoice] = useState(() => readChatDraft(draftKey + '.effort'));
@@ -401,12 +421,13 @@ export function NativeChatPane({
     setOlderCursor(entry?.cursor ?? null);
     setOlderError('');
     setLoadingOlder(false);
-    pending.current = undefined;
     lastSavedId.current = entry?.lastSavedId;
     const baseMessages = entry?.messages ?? [];
     if (running) {
       const merged = new Map(baseMessages.map((row) => [row.id, row]));
       merged.set(running.user.id, running.user);
+      merged.delete(running.answer.id);
+      for (const addition of running.additions ?? []) merged.set(addition.id, addition);
       merged.set(running.answer.id, { ...running.answer });
       setHistory([...merged.values()]);
     } else {
@@ -421,6 +442,8 @@ export function NativeChatPane({
     setMemoryWrite(true);
     setSendError('');
     setSessionError('');
+    setRemoteTurn(undefined);
+    setServerActive(entry?.serverActive ?? false);
     setOtherClientBusy(entry?.busy ?? false);
     setHasQueuedMessages(entry?.queued ?? false);
     setDesktopSync(entry?.desktopSync ?? false);
@@ -484,7 +507,7 @@ export function NativeChatPane({
   }, [externalThinking, active]);
   const thinkingStartedAt = currentTurnRecord?.startedAt ?? externalBusySince;
 
-  const interruptedNotice = !busy
+  const interruptedNotice = !busy && !otherClientBusy
     ? interruptedMap.get(slot) ??
       (active && cache.get(active)?.interrupted
         ? '上一轮回复已中断，可发送「继续」让智能体接着执行。'
@@ -522,7 +545,7 @@ export function NativeChatPane({
       if ((first || !document.hidden) && !activeTurnsMap.has(active)) {
         reading = true;
         try {
-          const recheck = pending.current || cache.get(active)?.stale || Date.now() - lastFullRead >= 120_000;
+          const recheck = bucket.unconfirmed.has(active) || cache.get(active)?.stale || Date.now() - lastFullRead >= 120_000;
           const result = await readPage(active, controller.signal, undefined, recheck ? undefined : revision);
           if (controller.signal.aborted || activeTurnsMap.has(active)) return;
           if (!result) {
@@ -530,7 +553,7 @@ export function NativeChatPane({
             setSessionError('');
             return;
           }
-          if (!confirmingHistory && !pending.current && historyNeedsConfirmation(cache.get(active), result.messages)) {
+          if (!confirmingHistory && !bucket.unconfirmed.has(active) && historyNeedsConfirmation(cache.get(active), result.messages)) {
             confirmingHistory = true;
             revision = undefined;
             return;
@@ -542,27 +565,20 @@ export function NativeChatPane({
             item.role === 'user' ? { ...item, content: visibleUserText(item.content) } : item,
           );
           lastSavedId.current = saved.at(-1)?.id;
-          const turn = pending.current;
-          let nextHistory = saved;
-          if (turn) {
-            const start = turn.afterId ? saved.findIndex((item) => item.id === turn.afterId) + 1 : 0;
-            const index = saved.findIndex(
-              (item, position) =>
-                position >= start &&
-                item.role === 'user' &&
-                visibleUserText(item.content).trim() === visibleUserText(turn.user.content).trim(),
-            );
-            if (index < 0) nextHistory = [...saved, turn.user, turn.answer];
-            else if (saved.slice(index + 1).some((item) => item.role === 'assistant')) pending.current = undefined;
-            else nextHistory = [...saved, turn.answer];
-          }
+          const awaiting = bucket.unconfirmed.get(active) ?? [];
+          const { messages: nextHistory, remaining } = reconcileTurns(saved, awaiting);
+          if (remaining.length) bucket.unconfirmed.set(active, remaining);
+          else bucket.unconfirmed.delete(active);
           const paged = cache.get(active);
           let older = paged?.olderMessages ?? [];
           let cursor = result.historyCursor ?? null;
-          if (paged && older.length && saved.length && result.historyCursor) {
+          if (paged && saved.length && result.historyCursor) {
             const overlap = paged.messages.findIndex(item => item.id === saved[0]!.id);
             if (overlap >= 0) {
-              if (overlap) older = [...older, ...paged.messages.slice(0, overlap)];
+              if (overlap) {
+                const localIds = new Set(awaiting.flatMap(t => [t.user.id, t.answer.id]));
+                older = [...older, ...paged.messages.slice(0, overlap).filter(m => !localIds.has(m.id))];
+              }
               cursor = paged.cursor;
             } else {
               // 相隔超过一页时从最新游标重新衔接，避免跳过中间记录。
@@ -570,6 +586,8 @@ export function NativeChatPane({
             }
           } else if (!result.historyCursor) older = [];
           if (older !== paged?.olderMessages) setOlderHistory(older);
+          const activityChanged = Boolean(paged?.busy) !== result.busy ||
+            Boolean(paged?.queued) !== Boolean(result.hasQueuedMessages);
           cache.set(active, {
             messages: nextHistory,
             olderMessages: older,
@@ -577,11 +595,13 @@ export function NativeChatPane({
             lastSavedId: lastSavedId.current,
             updatedAt: listed?.updatedAt ?? result.session.updatedAt,
             busy: result.busy,
+            serverActive: result.serverActive,
             interrupted: Boolean(result.interrupted),
             queued: Boolean(result.hasQueuedMessages),
             desktopSync: result.desktopSync,
-            stale: Boolean(pending.current),
+            stale: remaining.length > 0,
           });
+          if (activityChanged) defaultNativeRegistry.notifyGlobal();
           if (result.interrupted) {
             interruptedMap.set(active, result.interruptedReason || '上一轮回复已中断，可发送「继续」让智能体接着执行。');
           } else {
@@ -596,6 +616,9 @@ export function NativeChatPane({
           if (latestSaved?.role === 'assistant' && latestSaved.status === 'done' && !result.busy && !result.interrupted) {
             setSendError((current) => (/已取消|连接.*关闭|aborted|canceled/i.test(current) ? '' : current));
           }
+          setRemoteTurn(result.remoteTurnId ? { slot: active, id: result.remoteTurnId, stopping: !!result.stopping } : undefined);
+          setQueueReady(true);
+          setServerActive(Boolean(result.serverActive));
           setOtherClientBusy(result.busy);
           setHasQueuedMessages(Boolean(result.hasQueuedMessages));
           setDesktopSync(Boolean(result.desktopSync));
@@ -627,7 +650,23 @@ export function NativeChatPane({
       controller.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [active, activeTurnsMap, busy, cache, interruptedMap, readPage, refreshSignal]);
+  }, [active, activeTurnsMap, busy, cache, interruptedMap, readPage, refreshSignal, stopRevision]);
+
+  const stopRemote = async () => {
+    if (!active || remoteTurn?.slot !== active || stopRequest || remoteTurn.stopping) return;
+    setStopRequest(remoteTurn.id);
+    try {
+      await api.post(`${base}/sessions/${encodeURIComponent(active)}/stop`, { turnId: remoteTurn.id },
+        { headers: agentTeamHeaders(teamId), retries: 0 });
+      if (currentSelection.current === active) {
+        setRemoteTurn({ ...remoteTurn, stopping: true });
+        refreshAfterStop(n => n + 1);
+        onRefreshList(agentId, true);
+      }
+    } catch (error) {
+      if (currentSelection.current === active) setSendError(errText(error));
+    } finally { setStopRequest(''); }
+  };
 
   const loadOlder = useCallback(async () => {
     if (!active || !olderCursor || olderRequest.current) return;
@@ -639,7 +678,7 @@ export function NativeChatPane({
       const result = await readPage(active, controller.signal, olderCursor);
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
-      if (!entry) return;
+      if (!entry || entry.cursor !== olderCursor) return;
       entry.olderMessages = [...result.messages, ...entry.olderMessages];
       entry.cursor = result.historyCursor || null;
       setOlderHistory(entry.olderMessages);
@@ -655,10 +694,10 @@ export function NativeChatPane({
   }, [active, olderCursor, cache, readPage]);
 
   useEffect(() => {
-    if (active && unreadSet.delete(active)) {
+    if (!queueOnly && active && unreadSet.delete(active)) {
       defaultNativeRegistry.notifyGlobal();
     }
-  }, [active, unreadSet]);
+  }, [active, unreadSet, queueOnly]);
 
   // 合并本窗格独占的流式消息（按 slot 隔离，切页回来自动衔接）
   useEffect(() => {
@@ -667,10 +706,12 @@ export function NativeChatPane({
     setHistory((previous) => {
       const merged = new Map(previous.map((row) => [row.id, row]));
       merged.set(running.user.id, running.user);
+      merged.delete(running.answer.id);
+      for (const addition of running.additions ?? []) merged.set(addition.id, addition);
       merged.set(running.answer.id, { ...running.answer });
       return [...merged.values()];
     });
-  }, [activeTurnsMap, slot, currentTurnRecord?.answer.content, currentTurnRecord?.answer.status]);
+  }, [activeTurnsMap, slot, currentTurnRecord?.additions?.length, currentTurnRecord?.answer.content, currentTurnRecord?.answer.status]);
 
   const messages = useMemo(() => {
     if (!olderHistory.length) return history;
@@ -724,6 +765,23 @@ export function NativeChatPane({
     !desktopSync && info?.memoryWriteTeam && (!selectedTeam || info.memoryWriteTeam === selectedTeam),
   );
   const currentSession = info?.items.find((row) => row.id === active);
+  const missingEmptyThread = originAgent?.adapterType === 'codex' && active && !messages.length &&
+    /thread not loaded|no rollout found/i.test(sessionError);
+  const recoverDraft = () => {
+    const target = storage + 'draft.new:' + pane.paneId;
+    const existing = readChatDraft(target);
+    if (draft && existing !== draft) writeChatDraft(target, [existing, draft].filter(Boolean).join('\n'));
+    if (attachments.files.length) {
+      const files = [...(fileDrafts.get(target) ?? []), ...attachments.files];
+      fileDrafts.set(target, [...new Set(files)]);
+    }
+    for (const suffix of ['.model', '.effort', '.effortModel', '.permission']) {
+      const value = readChatDraft(draftKey + suffix);
+      if (value) writeChatDraft(target + suffix, value);
+    }
+    if (selectedAccountProfileId) writeChatDraft(storage + 'accountProfile:new', selectedAccountProfileId);
+    onSelectSession(null, true, pane.worktreeCwd ?? currentSession?.cwd ?? null);
+  };
   const permissionModes = info?.permissionModes ?? [];
   const permission = permissionModes.find((mode) => mode === permissionChoice);
   const inheritedModel =
@@ -753,7 +811,8 @@ export function NativeChatPane({
       (settingsScope !== 'session' || busy || id === settings?.currentModel || Boolean(modelChoice)),
   );
   const unavailableModel = Boolean(modelOverride && !selectedModel);
-  const canQueue = desktopSync || Boolean(info?.canQueue);
+  // Another Daxe pane holds the server lock. Its native queue cannot accept a second /turns request.
+  const canQueue = !serverActive && (desktopSync || Boolean(info?.canQueue));
   const canCompose = Boolean(
     info?.canSend && !accountBlocked &&
       (active || hasDraftSession || info?.canCreate) &&
@@ -765,12 +824,61 @@ export function NativeChatPane({
   const canSend = Boolean(canCompose && (!otherClientBusy || canQueue));
   // An external owner may accept text in its native queue, but a second attachment
   // upload can race the active session lock. Keep these files in this pane until idle.
-  const canQueueLocally = Boolean(canCompose && (busy || (otherClientBusy && (!canQueue || attachments.files.length > 0))));
-  const [localQueue, setLocalQueue] = useState<
-    Array<{ id: string; slotKey: string; text: string; files: typeof attachments.files }>
-  >([]);
-  const slotQueue = useMemo(() => localQueue.filter((item) => item.slotKey === slot), [localQueue, slot]);
-  const interjectingRef = useRef(false);
+  const slotQueue = bucket.queue.get(slot);
+  const canQueueLocally = Boolean(info?.canSend && !accountBlocked &&
+    (busy || slotQueue?.length || (otherClientBusy && (!canQueue || attachments.files.length > 0))));
+  const setLocalQueue = (change: (items: QueuedTurn[]) => QueuedTurn[], key = slot) => {
+    const next = change(bucket.queue.get(key) ?? []);
+    if (next.length) bucket.queue.set(key, next);
+    else bucket.queue.delete(key);
+    defaultNativeRegistry.notifySlot(scopeKey, key);
+  };
+  const interject = async (item: QueuedTurn) => {
+    const current = activeTurnsMap.get(slot);
+    const pending = bucket.queue.get(slot);
+    if (!pending?.includes(item) || pending.some(q => q.steering)) return;
+    const promote = (next: QueuedTurn) =>
+      setLocalQueue(items => [next, ...items.filter(q => q.id !== item.id)], slot);
+    if (desktopSync && !current && canSend && !item.failed) {
+      await send(false, true, item.text, item.files, item);
+      return;
+    }
+    if (!active || !current?.steerId || item.failed || current.controller.signal.aborted) {
+      promote({ ...item, priority: true });
+      return;
+    }
+    // Hold the item across split panes until the exact live turn acknowledges it.
+    promote({ ...item, steering: true });
+    try {
+      const uploads = await Promise.all(item.files.map(file => encodeChatFile(file, allowLocalVideo)));
+      if (activeTurnsMap.get(slot) !== current || current.controller.signal.aborted) {
+        promote({ ...item, priority: true });
+        return;
+      }
+      const result = await api.post<{ accepted: boolean; items?: ChatAttachment[] }>(
+        `${base}/sessions/${encodeURIComponent(active)}/steer`,
+        { turnId: current.steerId, text: item.text, ...(uploads.length ? { attachments: uploads } : {}) },
+        { headers: agentTeamHeaders(teamId), retries: 0, timeoutMs: uploads.length ? 90_000 : 30_000 },
+      );
+      if (result.accepted === false) {
+        promote({ ...item, priority: true });
+        return;
+      }
+      if (!result.accepted) throw new Error('未收到插话回执');
+      const addition: ChatMessage = {
+        id: item.id, role: 'user', content: item.text || '请读取我附上的文件或图片。',
+        attachments: result.items, status: 'done', createdAt: new Date().toISOString(),
+      };
+      current.additions = [...(current.additions ?? []), addition];
+      setLocalQueue(items => items.filter(q => q.id !== item.id), slot);
+      if (!activeTurnsMap.has(slot)) onRefreshList(agentId, true);
+    } catch (error) {
+      // A lost acknowledgement may still mean delivery. Never replay it automatically.
+      promote({ ...item, failed: true });
+      if (slotRef.current === slot) setSendError(error instanceof ApiError ? errText(error) :
+        '插话未确认，已保留消息和附件，请核对会话记录后再重试。');
+    }
+  };
 
   const acceptFilesRef = useRef<(files: File[]) => void>(() => {});
   acceptFilesRef.current = (files: File[]) => {
@@ -873,7 +981,7 @@ export function NativeChatPane({
     inheritSettings = false,
     overridePrompt?: string,
     overrideFiles?: typeof attachments.files,
-    forceNow = false,
+    fromQueue?: QueuedTurn,
   ) => {
     const isManualSubmit = overridePrompt === undefined && overrideFiles === undefined;
     const text = (overridePrompt ?? draft).trim();
@@ -882,7 +990,10 @@ export function NativeChatPane({
     const startSlot = nativeTurnSlot(startSession, pane.paneId);
     if (!text && !files.length) return;
     if (isManualSubmit && !fork && canQueueLocally) {
-      setLocalQueue((prev) => [...prev, { id: crypto.randomUUID(), slotKey: startSlot, text, files: [...files] }]);
+      setLocalQueue((prev) => [...prev, {
+        id: crypto.randomUUID(), text, files: [...files], memoryWrite: canWriteMemory && memoryWrite,
+        inheritSettings: inheritSettings || (otherClientBusy && canQueue),
+      }], startSlot);
       setDraft('');
       writeChatDraft(draftKey, '');
       if (files.length) attachments.reset();
@@ -891,12 +1002,17 @@ export function NativeChatPane({
     }
     if (
       accountBlocked ||
-      (!(forceNow ? canCompose : canSend) && !(fork && info?.canFork && startSession)) ||
+      (!canSend && !(fork && info?.canFork && startSession)) ||
       activeTurnsMap.has(startSlot) ||
       modelUpdate.current ||
       creatingSession
     ) {
       return;
+    }
+    // Claim only after send gates pass. Another split pane may already have taken this item.
+    if (fromQueue) {
+      if (!bucket.queue.get(startSlot)?.some(item => item.id === fromQueue.id)) return;
+      setLocalQueue(items => items.filter(item => item.id !== fromQueue.id), startSlot);
     }
     let upstream = startSession;
     let activeSlot = startSlot;
@@ -942,10 +1058,11 @@ export function NativeChatPane({
         `${base}/turns`,
         text,
         files,
+        allowLocalVideo,
         startSession,
         pane.worktreeCwd,
         fork,
-        canWriteMemory && memoryWrite,
+        canWriteMemory && (fromQueue?.memoryWrite ?? memoryWrite),
         inheritSettings || desktopSync
           ? (accounts.scope !== 'remote' && selectedAccountProfileId ? { accountProfileId: selectedAccountProfileId } : {})
           : {
@@ -959,15 +1076,11 @@ export function NativeChatPane({
           if (event.type === 'session') {
             const wasViewing = isViewingTurn();
             upstream = event.session.id;
+            if (event.continued) setContinuedId(upstream);
             if (activeSlot !== upstream) {
               const oldSlot = activeSlot;
               activeSlot = upstream;
               defaultNativeRegistry.migrateTurn(scopeKey, oldSlot, activeSlot);
-              setLocalQueue((prev) =>
-                prev.some((item) => item.slotKey === oldSlot)
-                  ? prev.map((item) => (item.slotKey === oldSlot ? { ...item, slotKey: activeSlot } : item))
-                  : prev,
-              );
             }
             const entry = cache.get(upstream);
             if (entry) entry.stale = true;
@@ -976,7 +1089,7 @@ export function NativeChatPane({
                 const prevEntry = cache.get(startSession);
                 if (prevEntry) prevEntry.busy = false;
               }
-              if (accounts.scope === 'local' && selectedAccountProfileId) {
+              if (accounts.scope === 'local' && !managedLogin && selectedAccountProfileId) {
                 writeChatDraft(storage + 'accountProfile:' + upstream, selectedAccountProfileId);
               }
               const target = storage + 'draft.thread:' + upstream;
@@ -1002,6 +1115,10 @@ export function NativeChatPane({
             if (wasViewing) {
               currentSelection.current = upstream;
             }
+          }
+          if (event.type === 'steerReady') {
+            turnRecord.steerId = event.turnId;
+            defaultNativeRegistry.notifySlot(scopeKey, activeSlot);
           }
           if (event.type === 'accepted' || event.type === 'queued' || event.type === 'delta' || event.type === 'trace') accept();
           if (event.type === 'queued') queued = true;
@@ -1046,10 +1163,13 @@ export function NativeChatPane({
           ? `中断原因：单轮超时（${rawMsg}），可发送「继续」让智能体接着执行。`
           : `中断原因：${rawMsg}，可发送「继续」让智能体接着执行。`;
       defaultNativeRegistry.finishTurn(scopeKey, activeSlot, status, {
-        interruptReason,
+        ...(accepted || controller.signal.aborted ? { interruptReason } : {}),
         markUnreadForSessionId: upstream && !isViewingTurn() ? upstream : null,
       });
-      if (!accepted) {
+      if (!accepted && fromQueue) {
+        // Never replay an unconfirmed upload. Keep the text and files together for an explicit retry.
+        setLocalQueue(items => [{ ...fromQueue, failed: true }, ...items], activeSlot);
+      } else if (!accepted) {
         const target =
           upstream && upstream !== startSession
             ? storage + 'draft.thread:' + upstream
@@ -1100,14 +1220,20 @@ export function NativeChatPane({
       if (upstream) {
         const cached = cache.get(upstream);
         if (cached) cached.stale = true;
+        if (!queued && (accepted || answer.content || answer.trace?.length)) {
+          const turns = bucket.unconfirmed.get(upstream) ?? [];
+          const users = [user, ...(turnRecord.additions ?? [])];
+          for (const message of users) {
+            turns.push({ afterId, user: message, answer: message === users.at(-1)
+              ? { ...answer } : { ...answer, content: '', trace: undefined, error: undefined } });
+          }
+          bucket.unconfirmed.set(upstream, turns.slice(-40));
+          if (cached) cached.messages = [...cached.messages, ...users, { ...answer }];
+        }
       }
       if (alive.current) {
         if (isViewingTurn()) {
           if (accepted) setMemoryWrite(true);
-          pending.current =
-            upstream && !queued && (answer.status === 'done' || answer.status === 'error')
-              ? { afterId, user, answer: { ...answer } }
-              : undefined;
           setHistory((previous) =>
             queued
               ? previous.filter((row) => row.id !== user.id && row.id !== answer.id)
@@ -1123,21 +1249,12 @@ export function NativeChatPane({
   const sendRef = useRef(send);
   sendRef.current = send;
   useEffect(() => {
-    if (busy || !canSend || !slotQueue.length) return;
+    if (!queueReady || busy || !canSend || !slotQueue?.length || slotQueue[0]?.failed || slotQueue[0]?.steering) return;
     const next = slotQueue[0]!;
-    if (otherClientBusy && next.files.length) return;
-    const sendNext = () => {
-      interjectingRef.current = false;
-      setLocalQueue((prev) => prev.filter((item) => item.id !== next.id));
-      void sendRef.current(false, false, next.text, next.files);
-    };
-    if (interjectingRef.current) {
-      // 给服务端中断回调留出释放会话锁与子进程的时间，避免插话并发触发兜底新建会话。
-      const timer = setTimeout(sendNext, 350);
-      return () => clearTimeout(timer);
-    }
-    sendNext();
-  }, [busy, canSend, otherClientBusy, slotQueue]);
+    if (next.files.length && (otherClientBusy || hasQueuedMessages)) return;
+    if (slotRef.current !== slot || bucket.queue.get(slot)?.[0] !== next) return;
+    void sendRef.current(false, next.inheritSettings, next.text, next.files, next);
+  }, [queueReady, busy, canSend, otherClientBusy, hasQueuedMessages, slotQueue, bucket, slot]);
 
   const newDesktopTasks = sharedDesktopBaseline
     ? info?.items.filter((session) => session.workBuddySource === 'desktop' && !sharedDesktopBaseline.has(session.id)) ??
@@ -1214,6 +1331,7 @@ export function NativeChatPane({
     [agentId, agentName, agents],
   );
 
+  if (queueOnly) return <></>;
   return (
     <section
       className={`chat-pane chat-page__main${isFocused ? ' is-focused' : ''}${dragState === 'files' ? ' is-dragging' : ''}${dragState === 'session' ? ' is-session-drop' : ''}`}
@@ -1223,6 +1341,7 @@ export function NativeChatPane({
       data-pane-session-id={active ?? ''}
       data-pane-focused={isFocused ? 'true' : 'false'}
       aria-label={`会话窗格 ${paneIndex + 1} · ${agentName}`}
+      aria-busy={checking || busy}
       onMouseDown={onFocusPane}
       onFocusCapture={onFocusPane}
       onDragEnter={handleDragEnter}
@@ -1245,10 +1364,10 @@ export function NativeChatPane({
               <select
                 aria-label={`窗格 ${paneIndex + 1} 智能体`}
                 className="chat-pane__agent-select"
-                title={agentName}
+                title={active ? agentName + ' · 已绑定此会话' : agentName}
                 value={agentId}
-                disabled={busy}
-                onChange={(event) => onChangeAgent(event.currentTarget.value)}
+                disabled={busy || creatingSession || Boolean(active)}
+                onChange={(event) => { if (!active && !busy && !creatingSession) onChangeAgent(event.currentTarget.value); }}
               >
                 {agents.map((item) => (
                   <option key={item.id} value={item.id}>
@@ -1271,13 +1390,15 @@ export function NativeChatPane({
                 onCreatedIsolatedWorktree(pane.paneId, created.path);
               }}
             />
-            <ChatAccountBadge
+            {(info || accounts.scope) && <ChatAccountBadge
+              key={JSON.stringify([scopeKey, active, accounts.scope])}
               accounts={accounts}
               agentId={agentId}
+              managedLogin={managedLogin}
               selectedProfileId={selectedAccountProfileId}
               onSelectProfile={handleSelectAccountProfile}
               disabled={busy}
-            />
+            />}
           </div>
           <div className="chat-pane__head-actions">
             {splitMode !== '1' && isFocused && (
@@ -1376,7 +1497,10 @@ export function NativeChatPane({
         )}
         {sessionError && (
           <p className="chat-native-error" role="alert">
-            {sessionError}
+            {missingEmptyThread ? <>
+              Codex 找不到此会话的历史。可以将当前输入和附件带到新草稿，原记录会保留。
+              <button type="button" className="chat-page__new" onClick={recoverDraft}>转到新草稿</button>
+            </> : sessionError}
           </p>
         )}
         {messages.length > 0 ? (
@@ -1437,6 +1561,9 @@ export function NativeChatPane({
       )}
 
       <footer className={`chat-page__composer${hasDraftSession && !active ? ' is-new' : ''}`}>
+        {continuedId && continuedId === active && (
+          <p className="chat-page__hint" role="status">已读取原会话的近期文字记录，在新会话中继续。原会话仍可查看。</p>
+        )}
         {sendError && (
           <p className="chat-native-error" role="alert">
             {sendError}
@@ -1497,11 +1624,13 @@ export function NativeChatPane({
             ))}
           </ul>
         )}
-        {slotQueue.length > 0 && (
+        {slotQueue && slotQueue.length > 0 && (
           <div className="chat-page__local-queue" role="status">
             {slotQueue.map((item) => (
               <div key={item.id} className="chat-queue-item" data-queue-item-id={item.id}>
-                <span className="chat-queue-item__badge">排队中</span>
+                <span className="chat-queue-item__badge">{item.steering ? '插话中' : item.failed ? '待重试' : item.priority ? '优先发送 · 等待当前回复结束' : '排队中'}</span>
+                {item.failed && <button type="button" className="chat-queue-item__btn"
+                  onClick={() => setLocalQueue(prev => prev.map(q => q.id === item.id ? { ...q, failed: false } : q))}>重试</button>}
                 <span
                   className="chat-queue-item__text"
                   title={item.text || `附件（${item.files.length} 个）`}
@@ -1513,6 +1642,7 @@ export function NativeChatPane({
                   <button
                     type="button"
                     className="chat-queue-item__btn"
+                    disabled={item.steering}
                     title="编辑（放回输入框修改）"
                     aria-label="编辑排队消息"
                     onClick={() => {
@@ -1536,23 +1666,12 @@ export function NativeChatPane({
                   <button
                     type="button"
                     className="chat-queue-item__btn is-interject"
-                    title={item.files.length ? '优先排队，当前回复结束后发送' : busy ? '插话（中断当前回复并立即发送）' : '立即发送'}
-                    aria-label={item.files.length ? '优先排队，当前回复结束后发送' : busy ? '插话并立即发送' : '立即发送'}
-                    onClick={() => {
-                      if (item.files.length) {
-                        setLocalQueue((prev) => [item, ...prev.filter((q) => q.id !== item.id)]);
-                        return;
-                      }
-                      if (!busy) {
-                        setLocalQueue((prev) => prev.filter((q) => q.id !== item.id));
-                        void send(false, false, item.text, item.files, true);
-                        return;
-                      }
-                      // 置顶到队列首位，中断当前回合后等待服务端释放锁再由队列 effect 自动发送
-                      interjectingRef.current = true;
-                      setLocalQueue((prev) => [item, ...prev.filter((q) => q.id !== item.id)]);
-                      activeTurnsMap.get(slotRef.current)?.controller.abort();
-                    }}
+                    disabled={item.failed || slotQueue.some(q => q.steering)}
+                    title={(busy && currentTurnRecord?.steerId) || (desktopSync && canSend && !busy)
+                      ? '插话，当前回复不会中断' : '优先排队，当前回复结束后发送'}
+                    aria-label={(busy && currentTurnRecord?.steerId) || (desktopSync && canSend && !busy)
+                      ? '插话，当前回复不会中断' : '优先排队，当前回复结束后发送'}
+                    onClick={() => void interject(item)}
                   >
                     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       <path d="M9.1 1.8 3.6 9h4.1l-.8 5.2L12.4 7H8.3l.8-5.2Z" />
@@ -1561,6 +1680,7 @@ export function NativeChatPane({
                   <button
                     type="button"
                     className="chat-queue-item__btn is-danger"
+                    disabled={item.steering}
                     title="取消排队"
                     aria-label="取消排队"
                     onClick={() => setLocalQueue((prev) => prev.filter((q) => q.id !== item.id))}
@@ -1575,12 +1695,12 @@ export function NativeChatPane({
           </div>
         )}
         {accountBlocked && (
-          <div role="status" className="chat-account-notice">
+          <div role="status" className="chat-account-notice" aria-busy={accounts.loading}>
             <span>{accounts.loading ? '正在检查账号登录状态…' : accounts.failed ? '暂时无法读取账号状态，请重试。'
               : accounts.scope === 'remote' ? '请先在远程电脑上登录此智能体，并确保远程桥接在线。'
               : '请先在账号池中添加并登录此智能体的账号。'}</span>
             {!accounts.loading && accounts.scope === 'local' && (
-              <a className="btn" href={'#/account-usage?agentId=' + encodeURIComponent(agentId)}>前往账号管理</a>
+              <a className="chat-account-notice__login" href={'#/account-usage?agentId=' + encodeURIComponent(agentId)}>去添加或登录账号</a>
             )}
             {!accounts.loading && <button type="button" className="btn" disabled={accounts.refreshing}
               onClick={() => void accounts.refresh(true)}>刷新账号状态</button>}
@@ -1748,6 +1868,13 @@ export function NativeChatPane({
               >
                 添加附件
               </button>
+              {!busy && remoteTurn?.slot === slot && (
+                <button type="button" className="chat-page__send is-stop" onClick={() => void stopRemote()}
+                  disabled={!!stopRequest || remoteTurn.stopping}
+                  title="仅停止当前远程消息，保留后续排队消息">
+                  {stopRequest || remoteTurn.stopping ? '等待远端停止…' : '停止'}
+                </button>
+              )}
               {busy ? (
                 <>
                   {(draft.trim() || attachments.files.length > 0) && canQueueLocally && (

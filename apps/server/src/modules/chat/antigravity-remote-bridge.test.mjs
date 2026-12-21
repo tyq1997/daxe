@@ -506,3 +506,14 @@ test('Antigravity remote quota reads the signed-in account and Gemini windows', 
     throw Object.assign(new Error('exit 1'), { stderr: 'Not signed in' });
   }), null);
 });
+
+test('Antigravity remote accepts alternate CLI output and a nonempty quota group', async () => {
+  const { agyAccountUsage } = await import('./antigravity-remote-bridge.mjs');
+  const usage = await agyAccountUsage('agy', {}, async (_, args) => {
+    if (args.includes('--status')) return { stdout: 'Signed in as a@example.org' };
+    if (args.includes('--no-server')) throw Error('unknown flag: --no-server');
+    return { stdout: JSON.stringify({ groups: [{ name: 'Gemini', buckets: [] },
+      { buckets: [{ window: '7d', remainingFraction: '0.19' }] }] }) };
+  });
+  assert.equal(usage.secondary.remainingPercent, 19);
+});

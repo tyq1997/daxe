@@ -1,4 +1,6 @@
-﻿import type { ReactNode } from 'react';
+﻿import { ChatCodeBlock } from './ChatCodeBlock.ts';
+import { localFileHref } from './file-links.ts';
+import type { ReactNode } from 'react';
 import { sanitizeHtml } from '../../lib/markdown.ts';
 import { createElement, Fragment } from 'react';
 
@@ -21,7 +23,6 @@ function isTableStart(lines: readonly string[], index: number): boolean {
 function isBlockStart(lines: readonly string[], index: number): boolean {
   const line = lines[index] ?? '';
   if (line.trim() === '') return true;
-  if (FENCE_RE.test(line)) return true;
   if (/^#{1,6}\s+/.test(line)) return true;
   if (/^\s*>\s?/.test(line)) return true;
   if (HR_RE.test(line)) return true;
@@ -49,7 +50,32 @@ function parseAlignments(sepLine: string): Align[] {
  * 所有文本走 React 文本节点，天然转义，不做 dangerouslySetInnerHTML。
  */
 export function renderMarkdown(source: string): ReactNode[] {
-  // TAN-9866：先清洗危险 HTML（script/iframe/onerror/javascript:），其余标签作为文本渲染。
+  // Keep literal fenced content intact for copying. React escapes it as a text node.
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let from = 0;
+  function prose(to: number) {
+    if (to > from) blocks.push(createElement(Fragment, { key: `prose-${from}` },
+      ...renderProse(lines.slice(from, to).join('\n'))));
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const fence = FENCE_RE.exec(lines[i]!);
+    if (!fence) continue;
+    prose(i);
+    const marker = fence[1]!;
+    const close = new RegExp('^\\s*' + marker[0] + '{' + marker.length + ',}\\s*$');
+    const first = ++i;
+    while (i < lines.length && !close.test(lines[i]!)) i++;
+    blocks.push(createElement(ChatCodeBlock, {
+      key: `code-${first}`, language: fence[2] ?? '', lines: lines.slice(first, i),
+    }));
+    from = i + 1;
+  }
+  prose(lines.length);
+  return blocks;
+}
+
+function renderProse(source: string): ReactNode[] {
   const safeSource = sanitizeHtml(source);
   const lines = safeSource.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
@@ -61,35 +87,6 @@ export function renderMarkdown(source: string): ReactNode[] {
 
     if (line.trim() === '') {
       index += 1;
-      continue;
-    }
-
-    const fence = FENCE_RE.exec(line);
-    if (fence) {
-      const marker = fence[1] ?? '```';
-      const markerChar = marker[0]!;
-      const markerLen = marker.length;
-      const lang = (fence[2] ?? '').trim();
-      const closeRe = new RegExp(`^\\s*${markerChar}{${markerLen},}\\s*$`);
-      const code: string[] = [];
-      index += 1;
-      while (index < lines.length && !closeRe.test(lines[index] ?? '')) {
-        code.push(lines[index] ?? '');
-        index += 1;
-      }
-      if (index < lines.length) index += 1; // 跳过结束围栏
-      blocks.push(
-        createElement(
-          'div',
-          { key: `code-wrap-${key++}`, className: 'md-code-wrap' },
-          lang ? createElement('div', { className: 'md-code-lang' }, lang) : null,
-          createElement(
-            'pre',
-            { className: 'md-code', 'data-lang': lang },
-            createElement('code', null, code.join('\n')),
-          ),
-        ),
-      );
       continue;
     }
 
@@ -286,8 +283,8 @@ function safeHref(raw: string): string | null {
   const href = raw.trim();
   if (!href) return null;
   if (href.startsWith('#/')) return href;
-  if (/^(?:https?|mailto|file):/i.test(href)) return href;
-  return null;
+  if (/^(?:https?|mailto):/i.test(href)) return href;
+  return localFileHref(href);
 }
 
 /** 行内：`code`、[label](url)、裸 URL、**bold**、~~del~~、*italic*；其余按纯文本返回。 */
@@ -295,7 +292,7 @@ export function renderInline(text: string, depth = 0): ReactNode[] {
   if (!text || depth > 4) return text ? [text] : [];
   const nodes: ReactNode[] = [];
   // 使用线性无回溯的括号匹配，避免未闭合的 [text](... 触发指数级 ReDoS 卡死渲染进程。
-  const pattern = /(`[^`]+`|\[[^\]\n]+\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
+  const pattern = /(`[^`]+`|\[[^\]\n]+\]\((?:<[^<>\n]+>|(?:[^()\s]|\([^()\n]*\))*|(?:file:\/\/|\/(?!\/)|[a-zA-Z]:[\\/])(?:[^()\n]|\([^()\n]*\))*)\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
   let lastIndex = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -325,7 +322,8 @@ export function renderInline(text: string, depth = 0): ReactNode[] {
                   ? {}
                   : { target: '_blank', rel: 'noopener noreferrer' }),
             },
-            isFile ? `📄 ${label}` : label,
+            isFile ? createElement('span', { 'aria-hidden': true }, '📄') : null,
+            label,
           ),
         );
       } else {

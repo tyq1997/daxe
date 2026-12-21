@@ -452,6 +452,29 @@ function observeWorkspaceRenderer(window: BrowserWindow): void {
   const rememberLocation = (_event: unknown, url: string) => {
     if (server && url.startsWith(server.baseUrl + '/')) lastWorkspaceHash = new URL(url).hash;
   };
+  // Chromium dispatches this only for context menus not handled by the renderer.
+  // Native editing keeps undo history and routes image paste through the composer.
+  window.webContents.on('context-menu', (_event, { isEditable, selectionText, editFlags }) => {
+    if (!isEditable && !selectionText) return;
+    const template: Electron.MenuItemConstructorOptions[] = [];
+    if (isEditable) {
+      template.push(
+        { label: '撤销', role: 'undo', enabled: editFlags.canUndo },
+        { label: '重做', role: 'redo', enabled: editFlags.canRedo },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut', enabled: editFlags.canCut },
+      );
+    }
+    template.push({ label: '复制', role: 'copy', enabled: editFlags.canCopy });
+    if (isEditable) {
+      template.push(
+        { label: '粘贴', role: 'paste', enabled: editFlags.canPaste },
+        { type: 'separator' },
+        { label: '全选', role: 'selectAll', enabled: editFlags.canSelectAll },
+      );
+    }
+    Menu.buildFromTemplate(template).popup({ window });
+  });
   window.webContents.on('did-navigate', rememberLocation);
   window.webContents.on('did-navigate-in-page', (event, url, isMainFrame) => {
     if (isMainFrame) rememberLocation(event, url);
@@ -702,7 +725,14 @@ async function start(): Promise<void> {
     if (!trustedSender(event)) return false;
     if (typeof text !== 'string') return false;
     clipboard.writeText(text);
-    return true;
+    return clipboard.readText().replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n');
+  });
+  ipcMain.handle('daex:clipboard-write-image', (event: IpcMainInvokeEvent, bytes: unknown) => {
+    if (!trustedSender(event) || !(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > 100 * 1024 * 1024) return false;
+    const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+    if (image.isEmpty()) return false;
+    clipboard.writeImage(image);
+    return !clipboard.readImage().isEmpty();
   });
   function initialDirectory(value: unknown): string | undefined {
     if (typeof value !== 'string' || !isAbsolute(value)) return undefined;

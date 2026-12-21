@@ -109,10 +109,21 @@ test('DSH bridge: encrypted LAN → HTTPS relay → LAN, lost reply, MCP, chat a
   network = 'down';
   assert.equal((await request('chat/poll', { bridgeVersion: 2 })).message, null);
   assert.equal(lan, 2);
+  // Legacy paired DSH had no explicit platform marker.
+  const update = await request('bridge/update', { platform: 'dsh', revision: 1, sha256: '0'.repeat(64) });
+  assert.equal(update.sha256, key.bridgeSha256);
   const nativeId = 'session-' + randomUUID();
   await request('chat/bind', { id: message.id, nativeId });
   const receipt = await request('chat/reply', { id: message.id, sessionId: message.sessionId, reply: 'ok', replyId: 'event-4' });
   assert.equal(receipt.ok, true);
+  await provider.send({ sessionId: chat.id, prompt: 'stop only this turn', onSession() {} });
+  const running = (await request('chat/poll', { bridgeVersion: 2 })).message;
+  const stop = await api('/api/chat/native/' + agent.id + '/sessions/' + chat.id + '/stop', { turnId: running.id });
+  assert.equal(stop.ok, true);
+  const directives = await request('chat/poll', { bridgeVersion: 2, busy: true, activeSessionIds: [chat.id] });
+  assert.deepEqual(directives.cancelMessageIds, [running.id]);
+  await request('chat/reply', { id: running.id, sessionId: chat.id, error: '已手动停止' });
+  assert.equal((await provider.read(chat.id)).busy, false);
   await request('chat/sync', { sessions: [{ sessionId: nativeId, title: 'test', messages: [] }] });
   assert.equal((await request('claim')).task, null);
   db.sqlite.prepare(`INSERT INTO issues (id,identifier,title,description,state,creator_type,creator_id,team_id)

@@ -25,6 +25,7 @@ export interface MyDeviceView {
 export interface MyDevicesPanelProps {
   client: ApiClient;
   refreshKey: number;
+  onDevices?: (devices: MyDeviceView[]) => void;
 }
 
 function formatPlatform(platform: string | null): string {
@@ -35,7 +36,7 @@ function formatPlatform(platform: string | null): string {
   return platform;
 }
 
-export function MyDevicesPanel({ client, refreshKey }: MyDevicesPanelProps): JSX.Element | null {
+export function MyDevicesPanel({ client, refreshKey, onDevices }: MyDevicesPanelProps): JSX.Element | null {
   const [devices, setDevices] = useState<MyDeviceView[]>([]);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
@@ -46,11 +47,12 @@ export function MyDevicesPanel({ client, refreshKey }: MyDevicesPanelProps): JSX
     try {
       const res = await client.get<{ items: MyDeviceView[] }>('/api/agents/my-devices');
       setDevices(res.items ?? []);
+      onDevices?.(res.items ?? []);
       setError('');
     } catch {
       // Non-blocking: older server or offline state simply hides the panel.
     }
-  }, [client]);
+  }, [client, onDevices]);
 
   useEffect(() => {
     void load();

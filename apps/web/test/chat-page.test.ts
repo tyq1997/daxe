@@ -21,6 +21,16 @@ async function compileWeb(): Promise<string> {
   return outDir;
 }
 
+async function waitForElement(container: HTMLElement, selector: string) {
+  const deadline = Date.now() + 10000;
+  while (!container.querySelector(selector) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  const element = container.querySelector(selector);
+  assert.ok(element, '未出现预期的页面状态 ' + selector);
+  return element;
+}
+
 interface CapturedRequest {
   url: string;
   headers: Record<string, string>;
@@ -99,6 +109,7 @@ async function renderPage(hash: string, captured: CapturedRequest[] = [], hasAge
   const container = window.document.querySelector<HTMLElement>('#root')!;
   const root = createRoot(container);
   root.render(createElement(ChatPage));
+  if (hasAgents) await waitForElement(container, '.chat-pane__agent-select');
   await new Promise((resolve) => setTimeout(resolve, 120));
   return { container, root, window, outDir, ChatPage, createElement, createRoot };
 }
@@ -206,7 +217,7 @@ test('回到会话页恢复智能体和会话，支持粘贴图片和拖入文�
   let root = view.root;
   try {
     assert.equal(container.querySelector('[data-agent-id]')?.getAttribute('data-agent-id'), 'agent-2');
-    assert.ok(container.querySelector('[data-session-id="thread-b"].is-active'));
+    await waitForElement(container, '[data-session-id="thread-b"].is-active');
     root.unmount();
     window.location.hash = '#/issues';
     window.location.hash = '#/chat';
@@ -214,22 +225,30 @@ test('回到会话页恢复智能体和会话，支持粘贴图片和拖入文�
     root.render(createElement(ChatPage));
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(container.querySelector('[data-agent-id]')?.getAttribute('data-agent-id'), 'agent-2');
-    assert.ok(container.querySelector('[data-session-id="thread-b"].is-active'));
+    await waitForElement(container, '[data-session-id="thread-b"].is-active');
     const image = new window.File(['png-bytes'], 'image.png', { type: 'image/png' });
     const doc = new window.File(['document text'], 'notes.txt', { type: 'text/plain' });
+    const video = new window.File(['video bytes'], 'clip.mp4', { type: 'video/mp4' });
+    const secondVideo = new window.File(['video bytes'], 'clip.webm', { type: 'video/webm' });
     const paste = new window.Event('paste', { bubbles: true, cancelable: true });
     Object.defineProperty(paste, 'clipboardData', { value: { files: [], items: [{ kind: 'file', getAsFile: () => image }] } });
     window.dispatchEvent(paste);
     await new Promise(resolve => setTimeout(resolve, 20));
     const drop = new window.Event('drop', { bubbles: true, cancelable: true });
-    Object.defineProperty(drop, 'dataTransfer', { value: { files: [doc] } });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [doc, video] } });
     container.querySelector('.chat-page__composer')!.dispatchEvent(drop);
     await new Promise(resolve => setTimeout(resolve, 20));
+    const fileInput = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    assert.match(fileInput.accept, /video\/\*/);
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [secondVideo] });
+    const { Simulate } = await import('react-dom/test-utils');
+    Simulate.change(fileInput);
+    await new Promise(resolve => setTimeout(resolve, 20));
     const drafts = container.querySelector('.chat-attachment-drafts');
-    assert.match(drafts?.textContent ?? '', /image\.png.*notes\.txt/);
+    assert.match(drafts?.textContent ?? '', /image\.png.*notes\.txt.*clip\.mp4.*clip\.webm/);
     container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
     await new Promise(resolve => setTimeout(resolve, 80));
-    assert.deepEqual((captured[0]?.body as { attachments: Array<{ name: string }> }).attachments.map(item => item.name), ['image.png', 'notes.txt']);
+    assert.deepEqual((captured[0]?.body as { attachments: Array<{ name: string }> }).attachments.map(item => item.name), ['image.png', 'notes.txt', 'clip.mp4', 'clip.webm']);
   } finally {
     root.unmount();
     window.close();
@@ -420,6 +439,12 @@ test('会话仅显示人工会话并按本机/远程分类，展示跨智能体�
   );
   try {
     assert.equal(container.querySelector('.chat-page__agent-picker'), null, '侧栏不应再显示按智能体筛选的对话对象选择器');
+    await waitForElement(container, '[data-session-id="dsh-manual"]');
+    await waitForElement(container, '[data-session-id="codex-manual"]');
+    const remoteCountDeadline = Date.now() + 10000;
+    while (!/远程会话.*1/.test(container.querySelector('[data-session-origin="remote"]')?.textContent ?? '') && Date.now() < remoteCountDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
     const localTab = container.querySelector<HTMLButtonElement>('[data-session-origin="local"]')!;
     const remoteTab = container.querySelector<HTMLButtonElement>('[data-session-origin="remote"]')!;
     assert.equal(localTab.getAttribute('aria-selected'), 'true');
@@ -456,11 +481,21 @@ test('会话仅显示人工会话并按本机/远程分类，展示跨智能体�
       [['remote-manual', 'agent-3', 'remote']],
     );
 
-    // 窗格头部保留智能体下拉切换能力，单屏时不显示多屏焦点徽章
+    // 历史会话锁定绑定的智能体，新草稿才能选择。
     assert.equal(container.querySelector('[data-testid="chat-pane-focus-badge"]'), null);
-    const paneSelect = container.querySelector<HTMLSelectElement>('.chat-pane__agent-select')!;
-    assert.equal(paneSelect.value, 'agent-1');
+    remoteRows[0]!.querySelector<HTMLButtonElement>('.chat-page__session-main')!.click();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const locked = container.querySelector<HTMLSelectElement>('.chat-pane__agent-select')!;
+    assert.equal(locked.value, 'agent-3');
+    assert.equal(locked.disabled, true);
     const { Simulate } = await import('react-dom/test-utils');
+    locked.value = 'agent-2';
+    Simulate.change(locked);
+    assert.equal(container.querySelector('.chat-pane')?.getAttribute('data-pane-agent-id'), 'agent-3');
+    Array.from(container.querySelectorAll<HTMLButtonElement>('.chat-page__new')).find(button => button.textContent?.includes('新建'))!.click();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const paneSelect = container.querySelector<HTMLSelectElement>('.chat-pane__agent-select')!;
+    assert.equal(paneSelect.disabled, false);
     paneSelect.value = 'agent-2';
     Simulate.change(paneSelect);
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -649,7 +684,9 @@ test('登录限制只拦截发送，登录后刷新显示远程额度，远端�
       }] : [] }) : undefined,
       [{ id: 'a1', name: 'Codex', adapterType: scope === 'local' ? 'codex' : 'external', scope, enabled: true }]);
     try {
-      const notice = container.querySelector('.chat-account-notice')!;
+      const notice = await waitForElement(container, '.chat-account-notice[aria-busy="false"]');
+      assert.equal(notice.getAttribute('aria-busy'), 'false');
+      if (scope === 'local') assert.equal(notice.querySelector('a.chat-account-notice__login')?.textContent, '去添加或登录账号');
       assert.match(notice.textContent!, scope === 'remote' ? /远程电脑/ : /账号池/);
       assert.equal(notice.querySelector('a')?.getAttribute('href'), scope === 'remote' ? undefined : '#/account-usage?agentId=a1');
       const send = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '发送')!;
@@ -664,5 +701,498 @@ test('登录限制只拦截发送，登录后刷新显示远程额度，远端�
       window.close();
       rmSync(outDir, { recursive: true, force: true });
     }
+  }
+});
+
+test('切换同一智能体的会话立即使用各自绑定的账号，旧请求不能覆盖新额度', async () => {
+  const rows = ['one', 'two'].map((id) => ({ id, title: id, accountProfileId: id, cwd: '/repo', updatedAt: new Date().toISOString() }));
+  const data = (one: number, two: number) => Response.json({ profiles: rows.map(({ id }) => ({
+    id, label: 'user-' + id, state: 'healthy', usage: { loggedIn: true,
+      primary: { remainingPercent: id === 'one' ? one : two } },
+  })) });
+  let release!: (response: Response) => void;
+  const slow = new Promise<Response>((resolve) => { release = resolve; });
+  let phase = 0;
+  const { container, root, window, outDir } = await renderPage('#/chat', [], true, undefined,
+    () => Response.json({ items: rows, canCreate: true, canSend: true, mode: 'native', accountScope: 'local' }),
+    (url) => {
+      if (url.includes('/accounts')) return phase === 1 ? slow : phase === 2 ? data(5, 61) : data(17, 77);
+      const session = rows.find((r) => url.includes('/sessions/' + r.id));
+      return session ? Response.json({ session, messages: [], busy: false }) : undefined;
+    }, [{ id: 'a1', name: 'Codex', adapterType: 'codex', scope: 'local', enabled: true }]);
+  try {
+    const select = async (id: string) => {
+      container.querySelector<HTMLButtonElement>('[data-session-id="' + id + '"] .chat-page__session-main')!.click();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    await select('two');
+    assert.match(container.textContent!, /user-two77%/);
+    phase = 1;
+    await select('one');
+    assert.match(container.textContent!, /user-one17%/);
+    phase = 2;
+    await select('two');
+    release(data(10, 22));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.match(container.textContent!, /user-two61%/);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('远程会话只有周额度时显示周剩余百分比，刷新后无额度时不再显示上次的数字', async () => {
+  let hasQuota = true;
+  const { container, root, window, outDir } = await renderPage('#/chat', [], true, undefined,
+    () => Response.json({ items: [], canCreate: true, canSend: true, mode: 'native', accountScope: 'remote' }),
+    (url) => url.includes('/accounts') ? Response.json({ profiles: [{
+      id: 'remote', label: 'cloud', state: 'healthy', usage: { loggedIn: true,
+        secondary: hasQuota ? { label: 'weekly', remainingPercent: 0 } : undefined },
+    }] }) : undefined,
+    [{ id: 'a1', name: 'Codex', adapterType: 'external', scope: 'remote', remotePlatform: 'codex', enabled: true }]);
+  try {
+    assert.match(container.textContent!, /cloud周 0%/);
+    hasQuota = false;
+    window.dispatchEvent(new window.Event('focus'));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.match(container.textContent!, /cloud额度待更新/);
+    assert.doesNotMatch(container.textContent!, /周 0%/);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+const settleChat = () => new Promise(resolve => setTimeout(resolve, 90));
+
+test('AntiGravity 使用实际登录及其额度，其他账号仅跳转到管理页', async () => {
+  const session = { id: 'agy-thread', title: '切换登录', accountProfileId: 'saved', updatedAt: '2026-01-01' };
+  const { container, root, window, outDir } = await renderPage('#/chat?agent=agy&session=agy-thread', [], true, undefined,
+    () => Response.json({ items: [session], canCreate: true, canSend: true, mode: 'native', accountScope: 'local' }),
+    url => url.includes('/accounts') ? Response.json({ profiles: ['saved','current'].map(id => ({
+      id, label: '账号-' + id, state: 'healthy', usage: { loggedIn: true, activeInSystem: id === 'current',
+        primary: { remainingPercent: id === 'current' ? 83 : 27 } },
+    })) }) : url.includes('/sessions/agy-thread') ? Response.json({ session, messages: [], busy: false }) : undefined,
+    [{ id: 'agy', name: 'AntiGravity', adapterType: 'antigravity', scope: 'local', enabled: true }]);
+  try {
+    const badge = container.querySelector<HTMLButtonElement>('button[title^="当前账号"]')!;
+    assert.match(badge.textContent!, /账号-current83%/);
+    badge.click();
+    await settleChat();
+    const link = container.querySelector<HTMLAnchorElement>('[aria-label="当前会话账号与额度"] a')!;
+    assert.equal(link.textContent, '切换到此账号');
+    assert.equal(link.getAttribute('href'), '#/account-usage?agentId=agy&profileId=saved');
+    link.click();
+    await settleChat();
+    assert.equal(window.location.hash, '#/account-usage?agentId=agy&profileId=saved');
+    assert.match(badge.textContent!, /账号-current83%/);
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('远端思考时未选标签显示蓝点，选中恢复数量，停止提交原回合 ID', async () => {
+  const session = { id: 'cloud', title: '云对话', busy: true, updatedAt: '2026-01-01' };
+  let stopped = '';
+  const { container, root, window, outDir } = await renderPage('#/chat', [], true, undefined,
+    (_, url) => Response.json({ items: url.includes('/cloud-agent/') ? [session] : [], canCreate: true, canSend: true, mode: 'managed' }),
+    (url, init) => {
+      if (url.endsWith('/sessions/cloud/stop')) {
+        stopped = JSON.parse(String(init?.body)).turnId;
+        return Response.json({ ok: true });
+      }
+      if (url.includes('/sessions/cloud')) return Response.json({ session, messages: [], busy: true, remoteTurnId: 'rout-42', stopping: !!stopped });
+    }, [{ id: 'local', name: '本地', adapterType: 'dsh', scope: 'local', enabled: true },
+      { id: 'cloud-agent', name: '云端', adapterType: 'external', remotePlatform: 'dsh', scope: 'remote', enabled: true }]);
+  try {
+    const tab = container.querySelector<HTMLButtonElement>('[data-session-origin="remote"]')!;
+    assert.ok(tab.querySelector('.chat-page__thinking-dot'));
+    tab.click();
+    await settleChat();
+    assert.match(tab.textContent!, /远程会话1/);
+    assert.equal(tab.querySelector('.chat-page__thinking-dot'), null);
+    container.querySelector<HTMLButtonElement>('[data-session-id="cloud"] .chat-page__session-main')!.click();
+    await settleChat();
+    container.querySelector<HTMLButtonElement>('.is-stop')!.click();
+    await settleChat();
+    assert.equal(stopped, 'rout-42');
+    assert.equal(container.querySelector<HTMLButtonElement>('.is-stop')!.disabled, true);
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('文本分页后复制全文，文件链接及消息右键菜单可操作', async () => {
+  const session = { id: 'doc', title: '文件', updatedAt: '2026-01-01' };
+  const body = Array.from({ length: 14 }, (_, i) => '行' + i + ' <foo>').join('\n');
+  const content = '```text\n' + body + '\n```\n[升级提示词](</C:/我的 目录/升级(一).txt>)';
+  const { container, root, window, outDir } = await renderPage('#/chat?agent=agent-1&session=doc', [], true, undefined,
+    () => Response.json({ items: [session], mode: 'native', canSend: true }),
+    url => url.includes('/sessions/doc') ? Response.json({ session, messages: [
+      { id: 'response', role: 'assistant', content, status: 'done', createdAt: new Date().toISOString() },
+    ], busy: false }) : undefined);
+  try {
+    let copied = '';
+    Object.defineProperty(window, 'daexDesktop', { value: { copyText: async (value: string) => { copied = value; return true; } } });
+    assert.doesNotMatch(container.querySelector('.md-code')!.textContent!, /行13/);
+    container.querySelector<HTMLButtonElement>('.md-code-pages button:last-child')!.click();
+    await settleChat();
+    assert.match(container.querySelector('.md-code')!.textContent!, /行13/);
+    container.querySelector<HTMLButtonElement>('.md-copy-all')!.click();
+    await settleChat();
+    assert.equal(copied, body);
+    const link = container.querySelector<HTMLAnchorElement>('a[data-file-href]')!;
+    assert.equal(decodeURI(link.href), 'file:///C:/我的 目录/升级(一).txt');
+    link.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await settleChat();
+    const copyPath = Array.from(window.document.querySelectorAll('button')).find(b => b.textContent === '复制文件路径')!;
+    copyPath.click();
+    await settleChat();
+    assert.equal(copied, 'C:/我的 目录/升级(一).txt');
+    container.querySelector('.md-code')!.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await settleChat();
+    assert.match(window.document.body.textContent!, /复制整条消息/);
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('排队的纯文件上传被拒时保留附件，重试只提交一次且不覆盖输入框', async () => {
+  const session = { id: 'fileq', title: '队列', updatedAt: '2026-01-01' };
+  let busy = true;
+  const sent: CapturedRequest[] = [];
+  const { container, root, window, outDir } = await renderPage('#/chat?agent=agent-2&session=fileq', sent, true,
+    () => new Response(sent.length === 1 ? 'data: {"type":"error","message":"暂时不可用"}\n\n' : 'data: {"type":"done"}\n\n'),
+    () => Response.json({ items: [session], mode: 'native', canSend: true, canQueue: true }),
+    url => url.includes('/sessions/fileq') ? Response.json({ session, messages: [], busy }) : undefined);
+  try {
+    const picker = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    Object.defineProperty(picker, 'files', { value: [new window.File(['demo'], '需求.txt', { type: 'text/plain' })] });
+    picker.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await settleChat();
+    container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+    await settleChat();
+    const textarea = container.querySelector<HTMLTextAreaElement>('.chat-page__input')!;
+    textarea.value = '尚未发送的草稿';
+    (await import('react-dom/test-utils')).Simulate.change(textarea);
+    await settleChat();
+    assert.equal(sent.length, 0);
+    busy = false;
+    window.dispatchEvent(new window.Event('focus'));
+    await settleChat();
+    assert.equal(sent.length, 1);
+    assert.match(container.textContent!, /待重试/);
+    container.querySelector<HTMLButtonElement>('.chat-queue-item button')!.click();
+    await settleChat();
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[0]?.body, sent[1]?.body);
+    assert.match(JSON.stringify(sent[1]?.body), /需求.txt/);
+    assert.equal(textarea.value, '尚未发送的草稿');
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('切换到另一条会话时原队列仍发送图文和文件，保留目标会话和顺序', async () => {
+  const rows = ['origin','other'].map(id => ({ id, title: id, updatedAt: '2026-01-01' }));
+  let busy = true;
+  const sent: CapturedRequest[] = [];
+  const { container, root, window, outDir } = await renderPage('#/chat?agent=agent-2&session=origin', sent, true,
+    undefined, () => Response.json({ items: rows, mode: 'native', canSend: true, canQueue: true }),
+    url => {
+      const session = rows.find(r => url.includes('/sessions/' + r.id));
+      return session ? Response.json({ session, messages: [], busy: session.id === 'origin' && busy }) : undefined;
+    });
+  try {
+    const textarea = container.querySelector<HTMLTextAreaElement>('.chat-page__input')!;
+    const { Simulate } = await import('react-dom/test-utils');
+    for (const filename of ['one.png', 'two.txt']) {
+      textarea.value = '排队' + filename;
+      Simulate.change(textarea);
+      const paste = new window.Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: { files: [new window.File(['data'], filename)] } });
+      textarea.dispatchEvent(paste);
+      await settleChat();
+      container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+      await settleChat();
+    }
+    assert.equal(container.querySelectorAll('.chat-queue-item').length, 2);
+    container.querySelector<HTMLButtonElement>('[data-session-id="other"] .chat-page__session-main')!.click();
+    await settleChat();
+    assert.equal(sent.length, 0);
+    busy = false;
+    window.dispatchEvent(new window.Event('focus'));
+    for (let i = 0; i < 15 && sent.length < 2; i++) await settleChat();
+    assert.deepEqual(sent.map(req => {
+      const body = req.body as { sessionId: string; prompt: string; attachments: Array<{ name: string }> };
+      return [body.sessionId, body.prompt, body.attachments[0]?.name];
+    }), [['origin','排队one.png','one.png'], ['origin','排队two.txt','two.txt']]);
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('Codex 插话使用当前回合，连续补充不取消原回复，过期插话仅在空闲后发送一次', async () => {
+  const session = { id: 'steer-thread', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  const steers: unknown[] = [];
+  let signal: AbortSignal | null | undefined;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const view = await renderPage('#/chat?agent=agent-2&session=steer-thread', captured, true,
+    () => captured.length === 1
+      ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }))
+      : new Response('data: {"type":"done"}\n\n'),
+    () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+    (url, init) => {
+      if (url.endsWith('/turns') && !signal) signal = init?.signal;
+      if (url.endsWith('/sessions/steer-thread/steer')) {
+        steers.push(JSON.parse(String(init?.body)));
+        return Response.json({ accepted: steers.length <= 2 });
+      }
+      if (url.includes('/sessions/steer-thread')) return Response.json({ session, messages: [], busy: false });
+    });
+  const { window, container, root, outDir } = view;
+  const wait = () => new Promise(resolve => setTimeout(resolve, 65));
+  const event = (data: object) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n'));
+  try {
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    const { Simulate } = await import('react-dom/test-utils');
+    const send = async (text: string) => {
+      textarea.value = text;
+      Simulate.change(textarea);
+      await wait();
+      container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
+      await wait();
+    };
+    await send('开始执行');
+    event({ type: 'accepted' });
+    event({ type: 'steerReady', turnId: 'live-1' });
+    event({ type: 'delta', text: '正在做' });
+    await wait();
+    for (const text of ['先测试', '再推送', '回合已结束']) {
+      await send(text);
+      container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+      await wait();
+      assert.deepEqual(steers.at(-1), { turnId: 'live-1', text });
+      assert.equal(signal?.aborted, false);
+      assert.equal(captured.length, 1);
+    }
+    event({ type: 'delta', text: '完成了' });
+    await wait();
+    assert.match(container.textContent ?? '', /完成了/);
+    assert.match(container.textContent ?? '', /先测试/);
+    assert.match(container.textContent ?? '', /再推送/);
+    assert.equal(container.querySelector('.chat-page__interrupted'), null);
+    event({ type: 'done' });
+    await wait();
+    await wait();
+    assert.equal(captured.length, 2);
+    assert.equal((captured[1]?.body as { prompt: string }).prompt, '回合已结束');
+    assert.equal(steers.length, 3);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('其他 Daxe 窗口持有原会话时，文字插话不会争抢会话锁或显示重启中断提示', async () => {
+  const session = { id: 'other-daxe', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  let busy = true;
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agent-2&session=other-daxe', captured, true,
+    undefined, () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+    url => url.includes('/sessions/other-daxe')
+      ? Response.json({ session, messages: [], busy, serverActive: busy, interrupted: busy }) : undefined);
+  const wait = () => new Promise(resolve => setTimeout(resolve, 80));
+  try {
+    const { Simulate } = await import('react-dom/test-utils');
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    textarea.value = '补充说明';
+    Simulate.change(textarea);
+    await wait();
+    container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
+    await wait();
+    container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+    await wait();
+    assert.equal(captured.length, 0);
+    assert.equal(container.querySelector('.chat-page__interrupted'), null);
+    busy = false;
+    window.dispatchEvent(new window.Event('focus'));
+    await wait();
+    await wait();
+    assert.equal(captured.length, 1);
+    assert.equal((captured[0]?.body as { sessionId: string }).sessionId, session.id);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+for (const adapterType of ['dsh', 'codex']) {
+  test(adapterType + ' 带附件插话直接进入当前回合，纯图片和文件不丢失、不重复、不停止原回复', async () => {
+    const session = { id: 'media-' + adapterType, title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
+    const captured: CapturedRequest[] = [];
+    const steers: Array<{ text: string; attachments: Array<{ name: string; base64: string }> }> = [];
+    let signal: AbortSignal | null | undefined;
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const agent = adapterType === 'dsh' ? 'agent-1' : 'agent-2';
+    const view = await renderPage('#/chat?agent=' + agent + '&session=' + session.id, captured, true,
+      () => new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } })),
+      () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+      (url, init) => {
+        if (url.endsWith('/turns')) signal = init?.signal;
+        if (url.endsWith('/sessions/' + session.id + '/steer')) {
+          const body = JSON.parse(String(init?.body));
+          steers.push(body);
+          return Response.json({ accepted: true, items: body.attachments.map((file: { name: string }) => ({
+            name: file.name, type: 'application/octet-stream', url: '/api/test',
+          })) });
+        }
+        if (url.includes('/sessions/' + session.id)) return Response.json({ session, messages: [], busy: false });
+      });
+    const { window, container, root, outDir } = view;
+    const wait = () => new Promise(resolve => setTimeout(resolve, 75));
+    try {
+      const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+      const { Simulate } = await import('react-dom/test-utils');
+      textarea.value = '开始';
+      Simulate.change(textarea);
+      await wait();
+      container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+      await wait();
+      stream.enqueue(new TextEncoder().encode('data: {"type":"steerReady","turnId":"media-turn"}\n\n'));
+      await wait();
+      for (const name of ['image.png', 'note.txt']) {
+        const picker = container.querySelector<HTMLInputElement>('input[type=file]')!;
+        Object.defineProperty(picker, 'files', { configurable: true, value: [
+          new window.File(['abcd'], name, { type: name.endsWith('.png') ? 'image/png' : 'text/plain' }),
+        ] });
+        picker.dispatchEvent(new window.Event('change', { bubbles: true }));
+        await wait();
+        container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
+        await wait();
+        container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+        await wait();
+        assert.equal(steers.at(-1)?.turnId, 'media-turn');
+        assert.equal(steers.at(-1)?.attachments[0].name, name);
+        assert.equal(steers.at(-1)?.attachments[0].base64, 'YWJjZA==');
+        assert.equal(signal?.aborted, false);
+        assert.equal(container.querySelector('.chat-queue-item'), null);
+      }
+      stream.enqueue(new TextEncoder().encode('data: {"type":"done"}\n\n'));
+      await wait();
+      await wait();
+      assert.equal(steers.length, 2);
+      assert.equal(captured.length, 1);
+    } finally {
+      root.unmount();
+      window.close();
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const [kind, agent] of [['Codex', 'agent-2'], ['DSH', 'agent-1']] as const) test(kind + ' 新建仅打开草稿，首条消息不携带空线程 ID', async () => {
+  const captured: CapturedRequest[] = [];
+  let prepared = 0;
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=' + agent, captured, true, undefined,
+    () => Response.json({ items: [], mode: 'native', canCreate: true, canSend: true, preparesNewSession: true }),
+    (url, init) => {
+      if (url.endsWith('/sessions') && init?.method === 'POST') {
+        prepared++;
+        return Response.json({ session: { id: 'lost', title: '新会话' }, settings: { models: [] } });
+      }
+    });
+  const wait = () => new Promise(resolve => setTimeout(resolve, 100));
+  try {
+    Array.from(container.querySelectorAll<HTMLButtonElement>('.chat-page__new'))
+      .find(button => button.textContent?.includes('新建'))!.click();
+    await wait();
+    assert.equal(prepared, 0);
+    assert.equal(container.querySelector<HTMLSelectElement>('.chat-pane__agent-select')?.disabled, false);
+    const { Simulate } = await import('react-dom/test-utils');
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    textarea.value = '第一条消息';
+    Simulate.change(textarea);
+    await wait();
+    container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+    await wait();
+    assert.equal(captured.length, 1);
+    assert.equal((captured[0]!.body as { sessionId?: string }).sessionId, undefined);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('Codex 旧空线程无法读取时可将文字与附件转到新草稿，不重试旧 ID', async () => {
+  const session = { id: 'lost-thread', title: '新会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agent-2&session=lost-thread',
+    captured, true, undefined,
+    () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true }),
+    url => url.includes('/sessions/lost-thread')
+      ? Response.json({ error: { message: 'thread not loaded: lost-thread' } }, { status: 409 })
+      : undefined);
+  const wait = () => new Promise(resolve => setTimeout(resolve, 120));
+  try {
+    const { Simulate } = await import('react-dom/test-utils');
+    const input = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    input().value = '保留这条消息';
+    Simulate.change(input());
+    const picker = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    Object.defineProperty(picker, 'files', { value: [new window.File(['abc'], 'note.txt', { type: 'text/plain' })] });
+    picker.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await wait();
+    await waitForElement(container, '.chat-native-error .chat-page__new');
+    const recover = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '转到新草稿');
+    assert.ok(recover);
+    recover.click();
+    await wait();
+    assert.equal(input().value, '保留这条消息');
+    assert.ok(container.querySelector('[aria-label="移除 note.txt"]'));
+    assert.equal(captured.length, 0);
+    container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+    await wait();
+    assert.equal(captured.length, 1);
+    const sent = captured[0]!.body as { sessionId?: string; attachments: { name: string }[] };
+    assert.equal(sent.sessionId, undefined);
+    assert.equal(sent.attachments[0]?.name, 'note.txt');
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('桌面本机大视频仅提交原路径，原生图片剪贴板可在浏览器 API 不可用时复制', async () => {
+  const captured: CapturedRequest[] = [];
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agent-2', captured);
+  const bridgeWindow = window as unknown as { daexDesktop?: { localFilePath(file: File): string; copyImage(bytes: Uint8Array): Promise<boolean> } };
+  const originalFetch = globalThis.fetch;
+  const path = 'D:/视频/large.mp4';
+  let copied = new Uint8Array();
+  bridgeWindow.daexDesktop = {
+    localFilePath: (file) => file.name === 'large.mp4' ? path : '',
+    copyImage: async bytes => { copied = bytes; return true; },
+  };
+  try {
+    const video = new window.File(['fixture'], 'large.mp4', { type: 'video/mp4' });
+    Object.defineProperty(video, 'size', { value: 1024 * 1024 * 1024 });
+    const drop = new window.Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: { files: [video] } });
+    container.querySelector('.chat-page__composer')!.dispatchEvent(drop);
+    await waitForElement(container, '.chat-attachment-drafts');
+    assert.match(container.querySelector('.chat-attachment-drafts')?.textContent ?? '', /large\.mp4/);
+    container.querySelector<HTMLButtonElement>('.chat-page__send')!.click();
+    const deadline = Date.now() + 10000;
+    while (!captured.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual((captured[0]?.body as { attachments: unknown[] }).attachments, [{ name: 'large.mp4', localPath: path }]);
+    const { copyImageSrcToClipboard } = await import(pathToFileURL(join(outDir, 'features/chat/ChatAttachments.js')).href);
+    const expected = new Uint8Array([137, 80, 78, 71]);
+    globalThis.fetch = (async () => new Response(expected)) as typeof fetch;
+    assert.equal(await copyImageSrcToClipboard('blob:fixture'), true);
+    assert.deepEqual(copied, expected);
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete bridgeWindow.daexDesktop;
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
   }
 });

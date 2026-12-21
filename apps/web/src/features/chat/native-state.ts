@@ -49,6 +49,7 @@ export interface NativeCachedHistory {
   lastSavedId?: string;
   updatedAt: string;
   busy: boolean;
+  serverActive?: boolean;
   interrupted?: boolean;
   queued: boolean;
   desktopSync?: boolean;
@@ -71,14 +72,70 @@ export function historyNeedsConfirmation(
   return !incoming.some(row => row.id === last.id) && previous.some(row => row.id === next.id);
 }
 
+export interface UnconfirmedTurn {
+  afterId?: string;
+  user: ChatMessage;
+  answer: ChatMessage;
+}
+
+// Match repeated prompts one at a time. A later turn's reply must never
+// acknowledge an earlier interrupted response.
+export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
+  const messages = [...saved];
+  const remaining: UnconfirmedTurn[] = [];
+  let from = 0;
+  for (const turn of turns) {
+    if (Date.now() - Date.parse(turn.user.createdAt) > 10 * 60_000) continue;
+    const anchor = turn.afterId ? messages.findIndex(m => m.id === turn.afterId) + 1 : 0;
+    const index = messages.findIndex((m, i) => i >= Math.max(from, anchor) && m.role === 'user' &&
+      visibleUserText(m.content).trim() === visibleUserText(turn.user.content).trim());
+    if (index < 0) {
+      remaining.push(turn);
+      messages.push(turn.user);
+      if (turn.answer.content || turn.answer.trace?.length || turn.answer.error) messages.push(turn.answer);
+      from = messages.length;
+      continue;
+    }
+    from = index + 1;
+    let end = from;
+    while (end < messages.length && messages[end]!.role !== 'user') end++;
+    const text = turn.answer.content.trim();
+    const replies = messages.slice(from, end);
+    if (!text || replies.some(m => m.content.trim() === text) ||
+        replies.map(m => m.content).join('').trim() === text) continue;
+    if (replies.some(m => m.content && !text.startsWith(m.content)) && turn.answer.status === 'done') continue;
+    const previousSaved = messages.slice(0, index).reverse().find(m => saved.includes(m));
+    remaining.push({ ...turn, afterId: previousSaved?.id ?? turn.afterId });
+    const partial = replies.findIndex(m => m.content && text.startsWith(m.content));
+    if (partial < 0) messages.splice(end, 0, turn.answer);
+    else messages[from + partial] = { ...turn.answer, id: replies[partial]!.id };
+  }
+  return { messages, remaining };
+}
+
 export interface NativeActiveTurnRecord {
+  steerId?: string;
+  additions?: ChatMessage[];
   controller: AbortController;
   user: ChatMessage;
   answer: ChatMessage;
   startedAt: number;
 }
 
+export interface QueuedTurn {
+  steering?: boolean;
+  priority?: boolean;
+  id: string;
+  text: string;
+  files: File[];
+  failed?: boolean;
+  memoryWrite: boolean;
+  inheritSettings: boolean;
+}
+
 export interface NativeScopeBucket {
+  queue: Map<string, QueuedTurn[]>;
+  unconfirmed: Map<string, UnconfirmedTurn[]>;
   histories: Map<string, NativeCachedHistory>;
   attachmentDrafts: Map<string, File[]>;
   runningTurns: Map<string, NativeActiveTurnRecord>;
@@ -133,6 +190,8 @@ export class NativeStateRegistry {
     let entry = this.buckets.get(scopeKey);
     if (!entry) {
       entry = {
+        queue: new Map(),
+        unconfirmed: new Map(),
         histories: new Map(),
         attachmentDrafts: new Map(),
         runningTurns: new Map(),
@@ -212,6 +271,11 @@ export class NativeStateRegistry {
     const b = this.bucket(scopeKey);
     const record = b.runningTurns.get(oldSlot);
     if (!record) return;
+    const pending = b.queue.get(oldSlot);
+    if (pending) {
+      b.queue.set(newSlot, [...(b.queue.get(newSlot) ?? []), ...pending]);
+      b.queue.delete(oldSlot);
+    }
     b.runningTurns.delete(oldSlot);
     b.runningTurns.set(newSlot, record);
     this.notifySlot(scopeKey, oldSlot);

@@ -204,3 +204,26 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
   const stale = await app.inject({ method: 'POST', url: '/api/agent-worker/chat/poll', payload: {}, headers });
   assert.equal(stale.statusCode, 401);
 });
+
+test('DSH 远端停止只取消本次 RPC，不能终止他人的后续回合', async () => {
+  const { runTurn } = await import('./dsh-remote-bridge.mjs');
+  for (const ours of [true, false]) {
+    const abort = new AbortController();
+    const cancelled = [];
+    const ctx = {
+      sessionController: {
+        state: async () => ({ cursor: 1 }),
+        prompt: async () => ({ accepted: true }),
+        wait: async (_, signal) => { abort.abort(); signal.throwIfAborted(); },
+        cancel: ({ sessionId }) => { cancelled.push(sessionId); },
+      },
+      sessionQuery: { observeSession: async () => ({
+        events: [{ type: 'user/message', data: { source: { rpcId: ours ? 'rout-1' : 'other' } } }],
+        [Symbol.dispose]() {},
+      }) },
+    };
+    await assert.rejects(runTurn(ctx, { sessionId: 'native', id: 'rout-1', prompt: 'test' },
+      undefined, undefined, undefined, abort.signal), ours ? /已手动停止/ : /无法确认/);
+    assert.deepEqual(cancelled, ours ? ['native'] : []);
+  }
+});

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, createApiClient } from '../../lib/api.ts';
 import { TeamAccessPrompt, classifyWorkflowAccess } from '../../components/TeamAccessPrompt.tsx';
 import { agentTeamHeaders } from './team-auth.ts';
+import type { MyDeviceView } from './MyDevicesPanel.tsx';
 import { AgentList } from './AgentList.tsx';
 import { ConnectionWizard } from './ConnectionWizard.tsx';
 import { ConnectPromptModal } from './ConnectPromptModal.tsx';
@@ -60,6 +61,7 @@ interface WorkbenchItem {
   name: string;
   platform: string;
   device: string;
+  deviceKey: string;
   authorization: string;
   model: string;
   scope: string;
@@ -138,13 +140,18 @@ function mapAgents(
   connections: AgentConnectionView[] | null,
   statuses: ReturnType<typeof useAgentStatus>['items'],
   mcpViews: ReadonlyMap<string, McpAgentView>,
+  devices: MyDeviceView[],
 ): WorkbenchItem[] {
+  const deviceByAgent = new Map(devices.flatMap(device =>
+    device.agents.map(agent => [agent.id, device] as const)));
   const byAgent = new Map<string, AgentConnectionView>();
   for (const connection of connections ?? []) {
     if (!byAgent.has(connection.agentId)) byAgent.set(connection.agentId, connection);
   }
   return agents.map((agent) => {
     const connection = byAgent.get(agent.id);
+    const device = deviceByAgent.get(agent.id);
+    const deviceName = device?.name ?? agentDevice(agent);
     const live = statuses.find(s => s.agentId === agent.id);
     const hasReply = live?.healthMatrix?.dimensions.some(d => d.key === 'sessionReady' && d.status === 'ok');
     const native = agent.scope === 'local' && !agent.deviceId;
@@ -169,7 +176,8 @@ function mapAgents(
       name: agent.name,
       description: agent.description ?? undefined,
       platform: agentPlatform(agent),
-      device: agentDevice(agent),
+      device: deviceName,
+      deviceKey: device?.key ?? 'fallback:' + deviceName,
       authorization: connections === null ? '授权状态未知' : connection?.authorization?.configured
         ? `已配置（${shortRef(connection.authorization.accountRef)}）`
         : agent.teamId
@@ -182,7 +190,7 @@ function mapAgents(
       mcp,
       facts: [
         ['平台', agentPlatform(agent)],
-        ['连接设备', agentDevice(agent)],
+        ['连接设备', deviceName],
         ['授权', connections === null ? '未知' : connection?.authorization?.configured
           ? `已配置账号引用 ${shortRef(connection.authorization.accountRef)}`
           : native ? '沿用本机客户端授权' : '未配置账号凭据'],
@@ -208,7 +216,7 @@ function matches(item: WorkbenchItem, filters: Filters): boolean {
   return (
     (!filters.search || corpus.includes(filters.search.toLocaleLowerCase())) &&
     (!filters.platform || filters.platform === item.platform) &&
-    (!filters.device || filters.device === item.device) &&
+    (!filters.device || filters.device === item.deviceKey) &&
     (!filters.status || filters.status === item.statusLabel) &&
     (!filters.mcp || filters.mcp === mcpFilterGroup(item.mcp.health))
   );
@@ -219,6 +227,7 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
   onCreateTeam?: () => void;
 }): JSX.Element {
   const client = useMemo(() => createApiClient({ onError: () => {} }), []);
+  const [devices, setDevices] = useState<MyDeviceView[]>([]);
   const [filters, setFilters] = useState<Filters>({ ...rememberedFilters });
   const [agents, setAgents] = useState<AgentRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -352,10 +361,12 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
     return map;
   }, [agents, agentStatuses, mcpEntries]);
   const items = useMemo(
-    () => mapAgents(codexDisplayAgents(agents, currentTeam).items, connections, agentStatuses, mcpViews),
-    [agents, connections, currentTeam, agentStatuses, mcpViews],
+    () => mapAgents(codexDisplayAgents(agents, currentTeam).items, connections, agentStatuses, mcpViews, devices),
+    [agents, connections, currentTeam, agentStatuses, mcpViews, devices],
   );
-  const filtered = useMemo(() => items.filter((item) => matches(item, filters)), [items, filters]);
+  const deviceOptions = new Map(devices.map(device => [device.key, device.name]));
+  for (const item of items) deviceOptions.set(item.deviceKey, item.device);
+  const filtered = useMemo(() => items.filter(item => matches(item, filters)), [items, filters]);
   const mcpCheckIds = useMemo(() => mcpCheckableIds(items), [items]);
   const visibleAgentIds = useMemo(() => new Set(filtered.map((item) => item.id)), [filtered]);
   const selected = items.find((item) => item.id === selectedId) ?? null;
@@ -366,7 +377,7 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
     () => connections?.find((connection) => connection.agentId === selectedId) ?? null,
     [connections, selectedId],
   );
-  const distinct = (key: 'platform' | 'device' | 'status'): string[] =>
+  const distinct = (key: 'platform' | 'status'): string[] =>
     [...new Set(items.map((item) => (key === 'status' ? item.statusLabel : item[key])))].sort();
 
   const recover = async (item: WorkbenchItem): Promise<void> => {
@@ -555,8 +566,8 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
             onChange={(event) => updateFilters({ device: event.target.value })}
           >
             <option value="">全部设备</option>
-            {distinct('device').map((value) => (
-              <option key={value} value={value}>{value}</option>
+            {Array.from(deviceOptions, ([value, name]) => (
+              <option key={value} value={value}>{name}</option>
             ))}
           </select>
         </label>
@@ -641,6 +652,7 @@ export function AgentWorkbench({ teams = [], onCreateTeam }: {
         <div className={`d03-layout${selected ? ' has-detail' : ''}`}>
           <div className="d03-list">
             <AgentList
+              onDevices={setDevices}
               visibleIds={visibleAgentIds}
               mcpHealth={mcpViews}
               mcpChecking={[...mcpChecking]}

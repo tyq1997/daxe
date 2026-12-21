@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -39,4 +39,45 @@ test('Codex 图片历史去掉生成的附件路径，保留正文并合并同�
 test('普通文字和用户手写的图片 URL 保留原样', () => {
   const content = '对照这个地址 https://example.com/notes/image.png 再修改。';
   assert.deepEqual(readCodexUserMessage([{ text: content }]), { content, imagePaths: [] });
+});
+
+test('视频附件保留二进制、类型及本机路径，历史消息恢复可下载文件', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'daxe-video-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from('00000018667479706d70343200000000', 'hex');
+  const files = new ChatAttachments(join(dir, 'data.db'), 'test-agent');
+  const result = await files.prepare('请编辑这个视频', [{ name: 'clip.mp4', base64: bytes.toString('base64') }]);
+  assert.equal(result.attached[0]?.type, 'video/mp4');
+  assert.equal(result.images.length, 0);
+  assert.equal(result.imagePaths.length, 0);
+  assert.match(result.text, /视频文件已保存于本机：.*payload\.mp4/);
+  assert.deepEqual((await files.read(result.attached[0]!.id)).bytes, bytes);
+  const saved = await files.render(result.text, []);
+  assert.equal(saved.content, '请编辑这个视频');
+  assert.equal(saved.attachments?.[0]?.name, 'clip.mp4');
+  const remote = await files.prepare('远程查看', [{ name: 'clip.mp4', base64: bytes.toString('base64') }], false);
+  assert.match(remote.text, /尚不支持视频文件传输/);
+  assert.doesNotMatch(remote.text, /payload\.mp4/);
+});
+
+test('本机大视频仅保存引用，不复制或删除原文件，未授权调用不可引用', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'daxe-video-reference-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'large.mp4');
+  await writeFile(path, Buffer.from('test'));
+  const size = 64 * 1024 * 1024;
+  await truncate(path, size);
+  const files = new ChatAttachments(join(dir, 'data.db'), 'test-agent');
+  const upload = { name: 'large.mp4', localPath: path };
+  await assert.rejects(files.prepare('处理', [upload]), /仅本机/);
+  const prepared = await files.prepare('处理', [upload], true, true);
+  assert.equal(prepared.images.length, 0);
+  const resolved = await realpath(path);
+  assert.equal(prepared.attached[0]?.localPath, resolved);
+  assert.ok(prepared.text.includes(JSON.stringify(resolved)));
+  assert.equal((await files.render(prepared.text, [])).attachments?.[0]?.localPath, resolved);
+  await assert.rejects(files.read(prepared.attached[0]!.id), /本机引用文件/);
+  await files.discard(prepared.attached);
+  assert.equal((await stat(path)).size, size);
+  await assert.rejects(files.prepare('远程', [upload], false, true), /仅本机/);
 });

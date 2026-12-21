@@ -5,6 +5,7 @@ import {
   formatThinkingElapsed,
   nativeTurnSlot,
   visibleUserText,
+  reconcileTurns,
 } from './native-state.ts';
 
 test('visibleUserText：普通消息原样返回', () => {
@@ -140,4 +141,18 @@ test('NativeStateRegistry：applyTrace 支持流式思考追加与工具状态�
   registry.applyTrace(scope, 'sess-1', { id: 'cmd-2', kind: 'tool', label: '读取文件', toolName: 'read_file', status: 'running' });
   registry.finishTurn(scope, 'sess-1', 'done');
   assert.equal(running?.trace?.[2]?.status, 'done');
+});
+
+test('多次插话保留各轮未同步内容，同文重复输入逐次核对，追平后不重复', () => {
+  const row = (id: string, role: 'assistant' | 'user', content: string) =>
+    ({ id, role, content, status: 'done' as const, createdAt: new Date().toISOString() });
+  const turns = [1, 2, 3].map(i => ({ user: row('u'+i, 'user', '继续'), answer: row('a'+i, 'assistant', '回复'+i) }));
+  const saved = [row('1','user','继续'), row('2','assistant','回复1'), row('3','user','继续')];
+  const first = reconcileTurns(saved, turns);
+  assert.deepEqual(first.messages.map(m => m.content), ['继续','回复1','继续','回复2','继续','回复3']);
+  assert.equal(first.remaining.length, 2);
+  const full = [...saved, row('4','assistant','回复2'), row('5','user','继续'), row('6','assistant','回复3')];
+  const next = reconcileTurns(full, first.remaining);
+  assert.deepEqual(next.messages, full);
+  assert.equal(next.remaining.length, 0);
 });

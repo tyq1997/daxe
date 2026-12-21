@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../../app.ts';
@@ -20,6 +21,7 @@ import {
 import { PatrolExecution } from '../automation-patrol/execution.ts';
 import { readRemoteLoad } from '../chat/remote-load.ts';
 import { RemoteWorkerChat } from '../chat/remote-chat.ts';
+import { seal, openPacket } from '../chat/dsh-remote-bridge.mjs';
 import { createCodexBridge, openPacket as openCodexPacket } from '../chat/codex-remote-bridge.mjs';
 import { createAntigravityBridge } from '../chat/antigravity-remote-bridge.mjs';
 import { simulatedHost } from '../chat/bridge-load-fixture.mjs';
@@ -259,6 +261,35 @@ test('TAN-11237/11244 五类桥接包经 direct 与加密 exchange 分发且 SHA
     assert.equal(sha256(direct.rawPayload), issued.bridgeSha256);
     assert.equal(direct.body, source.toString('utf8'));
 
+    const update = async (endpoint: 'direct' | 'exchange', body: object) => {
+      const requestId = randomUUID();
+      const { key, channel } = issued.relay;
+      const packet = seal(key, 'request', {
+        id: requestId, agentId: id, at: Date.now(), path: 'bridge/update', body,
+      });
+      const wire = endpoint === 'direct'
+        ? (await app.inject({ method: 'POST', url: base + '/direct', payload: { channel, packet } })).body
+        : await (await fetch(url + base + '/exchange', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ channel, packet }),
+        })).text();
+      const response = openPacket(key, 'response', wire) as { id: string; agentId: string; status: number; data: string };
+      assert.equal(response.id, requestId);
+      assert.equal(response.agentId, id);
+      return response;
+    };
+    const old = { platform: spec.platform, revision: 1, sha256: sha256('previous') };
+    assert.equal((await update('direct', { ...old, platform: spec.platform === 'dsh' ? 'codex' : 'dsh' })).status, 403);
+    assert.equal((await update('direct', { ...old, revision: -1 })).status, 400);
+    const same = source.toString('utf8').replace(/^(\/\/ Daxe-Bridge: \w+ )\d+/, (_, prefix) => prefix + '1');
+    assert.equal((await update('direct', { ...old, sha256: sha256(same) })).status, 204);
+    const newer = await update('direct', old);
+    assert.equal(newer.status, 200);
+    const manifest = JSON.parse(newer.data);
+    assert.equal(manifest.sha256, issued.bridgeSha256);
+    assert.equal(manifest.platform, spec.platform);
+    assert.equal(manifest.source, direct.body);
+    assert.equal((await update('direct', { ...old, revision: manifest.revision })).status, 204);
+
     let remoteSource: string | undefined;
     for (let i = 0; i < 80; i += 1) {
       const response = await fetch(url + base + '/exchange', {
@@ -275,6 +306,7 @@ test('TAN-11237/11244 五类桥接包经 direct 与加密 exchange 分发且 SHA
     assert.ok(remoteSource, `${spec.platform} 的云端中继应已上线`);
     assert.equal(sha256(remoteSource), issued.bridgeSha256);
     assert.equal(remoteSource, source.toString('utf8'));
+    assert.deepEqual(JSON.parse((await update('exchange', old)).data), manifest);
   }
 });
 
@@ -685,7 +717,7 @@ test('TAN-11239 Codex 真实桥接轮询：压力暂停新领取与 claim，续�
   const dir = mkdtempSync(join(tmpdir(), 'daxe-codex-bridge-poll-'));
   const cleanups: Array<() => Promise<void> | void> = [
     () => h.close(),
-    () => rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }),
+    () => rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }),
   ];
   t.after(async () => {
     for (const cleanup of cleanups.reverse()) await cleanup();
@@ -878,7 +910,8 @@ test('TAN-11239 Codex 真实桥接轮询：压力暂停新领取与 claim，续�
   assert.equal(invocations.length, 4, 'every message must be dispatched exactly once');
   const resumed = invocations.find((entry) => entry.stdin.includes('AFTER_RECONNECT codex'));
   assert.ok(resumed);
-  assert.equal(resumed.args[resumed.args.indexOf('resume') + 1], '11111111-1111-4111-8111-111111111111');
+  assert.deepEqual(resumed.args.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(resumed.args.slice(-2), ['11111111-1111-4111-8111-111111111111', '-']);
   const link = db.sqlite.prepare(
     'SELECT native_id AS nativeId FROM remote_chat_links WHERE agent_id = ? AND session_id = ?',
   ).get(id, sessionId) as { nativeId: string } | undefined;
@@ -895,7 +928,7 @@ test('TAN-11239 Antigravity 真实桥接轮询：压力暂停新领取与 claim�
   const dir = mkdtempSync(join(tmpdir(), 'daxe-agy-bridge-poll-'));
   const cleanups: Array<() => Promise<void> | void> = [
     () => h.close(),
-    () => rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }),
+    () => rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }),
   ];
   t.after(async () => {
     for (const cleanup of cleanups.reverse()) await cleanup();

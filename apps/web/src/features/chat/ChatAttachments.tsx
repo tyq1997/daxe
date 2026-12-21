@@ -5,11 +5,13 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { defaultToken, toast } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
+import { encodeFile } from '../../lib/encode-file.ts';
 import type { ChatAttachment } from './chatStore.ts';
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const MAX_ATTACHMENTS = 20;
 const IMAGES = /\.(png|jpe?g|gif|webp)$/i;
+const VIDEOS = /\.(mp4|m4v|mov|webm|mkv|avi|wmv|flv|mpg|mpeg|3gp|mts|m2ts|ogv)$/i;
 const DOCUMENTS = /\.(txt|md|markdown|mdx|pdf|docx|csv|tsv|json|jsonl|ya?ml|toml|ini|log|html?|xml|rst|tsx?|jsx?|mjs|cjs|py|go|rs|java|kt|kts|c|h|cpp|hpp|cs|rb|php|swift|sh|ps1|sql|s?css|vue|svelte)$/i;
 
 const IMAGE_EXTENSIONS: Record<string, string> = {
@@ -35,7 +37,26 @@ export function transferredChatFiles(data: DataTransfer | null | undefined): Fil
   });
 }
 
-export function useChatAttachments(key: string, drafts: Map<string, File[]>) {
+type DesktopAttachmentBridge = {
+  localFilePath?: (file: File) => string;
+  copyImage?: (bytes: Uint8Array) => Promise<boolean>;
+};
+function desktopAttachments(): DesktopAttachmentBridge | undefined {
+  return typeof window === 'undefined' ? undefined : (window as unknown as { daexDesktop?: DesktopAttachmentBridge }).daexDesktop;
+}
+function localVideoPath(file: File, allowLocal: boolean): string | undefined {
+  if (!allowLocal || !VIDEOS.test(file.name)) return undefined;
+  try { return desktopAttachments()?.localFilePath?.(file) || undefined; }
+  catch { return undefined; }
+}
+export async function encodeChatFile(file: File, allowLocal: boolean) {
+  const localPath = localVideoPath(file, allowLocal);
+  if (localPath) return { name: file.name, localPath };
+  if (!file.size || file.size > MAX_BYTES) throw new Error('上传附件不能超过 50 MB；本机视频请选择磁盘上的原文件。');
+  return encodeFile(file);
+}
+
+export function useChatAttachments(key: string, drafts: Map<string, File[]>, allowLocalVideo = false) {
   const files = drafts.get(key) ?? [];
   const [, refresh] = useState(0);
   const [failure, setFailure] = useState<{ key: string; message: string }>();
@@ -59,13 +80,13 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>) {
         : file;
     });
     if (!selected.length) return false;
-    const unsupported = selected.find((file) => !DOCUMENTS.test(file.name) && !IMAGES.test(file.name));
+    const unsupported = selected.find((file) => !DOCUMENTS.test(file.name) && !IMAGES.test(file.name) && !VIDEOS.test(file.name));
     if (unsupported) {
       setError(`不支持此附件格式：${unsupported.name}`);
       return false;
     }
-    if (current.length + selected.length > MAX_ATTACHMENTS || selected.some((file) => file.size === 0 || file.size > MAX_BYTES)) {
-      setError(`每条消息最多添加 ${MAX_ATTACHMENTS} 个附件，单个附件不能超过 50 MB`);
+    if (current.length + selected.length > MAX_ATTACHMENTS || selected.some((file) => file.size === 0 || (file.size > MAX_BYTES && !localVideoPath(file, allowLocalVideo)))) {
+      setError(`每条消息最多添加 ${MAX_ATTACHMENTS} 个附件，上传文件不能超过 50 MB；本机视频可直接选择原文件`);
       return false;
     }
     setError('');
@@ -81,7 +102,7 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>) {
   return {
     files, error, choose, reset, fail: setError,
     picker: <input ref={input} type="file" multiple hidden aria-label="选择图片或文件"
-      accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.docx,.txt,.md,.csv,.json"
+      accept="image/png,image/jpeg,image/gif,image/webp,video/*,.mp4,.m4v,.mov,.webm,.mkv,.avi,.wmv,.flv,.mpg,.mpeg,.3gp,.mts,.m2ts,.ogv,.pdf,.docx,.txt,.md,.csv,.json"
       onChange={(event) => {
         const selected = event.currentTarget.files;
         if (selected) choose(selected);
@@ -105,8 +126,14 @@ function attachmentRequest(url: string, signal?: AbortSignal): Promise<Response>
 }
 
 export async function copyImageSrcToClipboard(src: string): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
-    return false;
+  const nativeCopy = desktopAttachments()?.copyImage;
+  const browserCopy = typeof navigator !== 'undefined' && typeof navigator.clipboard?.write === 'function' && typeof ClipboardItem !== 'undefined';
+  if (!nativeCopy && !browserCopy) return false;
+  if (nativeCopy) {
+    try {
+      const response = await fetch(src);
+      if (response.ok && await nativeCopy(new Uint8Array(await response.arrayBuffer()))) return true;
+    } catch { /* Chromium may need to decode the format to PNG first. */ }
   }
   const img = new Image();
   img.crossOrigin = 'anonymous';
@@ -123,6 +150,11 @@ export async function copyImageSrcToClipboard(src: string): Promise<boolean> {
   ctx.drawImage(img, 0, 0);
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) return false;
+  if (nativeCopy) {
+    try { if (await nativeCopy(new Uint8Array(await blob.arrayBuffer()))) return true; }
+    catch { /* Fall back to browser clipboard when available. */ }
+  }
+  if (!browserCopy) return false;
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
   return true;
 }
@@ -606,6 +638,10 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
     setMenuPos({ x: event.clientX, y: event.clientY });
   };
 
+  if (attachment.localPath) return <div className="chat-attachment">
+    <span title={attachment.localPath}>{attachment.name} · 本机文件</span>
+    <button type="button" onClick={() => void copyToClipboard(attachment.localPath!).then(ok => toast(ok ? '已复制文件路径' : '复制失败', ok ? 'info' : 'error'))}>复制路径</button>
+  </div>;
   return <div className={`chat-attachment${isImage ? ' is-image' : ''}`} ref={host}>
     {preview && (
       <div style={{ position: 'relative', display: 'inline-block' }} onContextMenu={openMenu}>

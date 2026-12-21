@@ -128,10 +128,11 @@ async function mountReactComponent(
   moduleFile: string,
   exportName: string,
   props: Record<string, unknown> = {},
+  hash = '#/account-usage',
 ): Promise<Mounted> {
   const dom = new JSDOM(
     '<!doctype html><html><body><div id="root"></div></body></html>',
-    { url: 'http://localhost/#/account-usage', pretendToBeVisual: true },
+    { url: 'http://localhost/' + hash, pretendToBeVisual: true },
   );
   const w = dom.window;
   const g = globalThis as unknown as Record<string, unknown>;
@@ -280,6 +281,9 @@ function usageHandler(state: ReturnType<typeof setupUsageState>, calls: FetchRec
       string,
       unknown
     >;
+    if (path === '/api/account-profiles/usage') {
+      return { items: Object.fromEntries(state.profiles.map((profile) => [profile.id, { loggedIn: true }])) };
+    }
     if (path === '/api/account-profiles' && method === 'GET') {
       return { items: state.profiles };
     }
@@ -965,4 +969,22 @@ test('TAN-11217 轮巡展开面板：存在接力日志时展示紧凑轨迹与�
     },
   );
   assert.equal(empty.container.querySelector('[data-testid="relay-trajectory"]'), null);
+});
+
+test('会话登录引导按智能体过滤账号，未登录账号不计入可用数，可直接网页登录或添加账号', async (t) => {
+  const state = setupUsageState();
+  const handler = usageHandler(state, []);
+  installFetch((url, method, body) => {
+    if (url.pathname === '/api/account-profiles/usage') {
+      return { items: { p1: { loggedIn: false }, p4: { loggedIn: true } } };
+    }
+    return handler(url, method, body);
+  });
+  const { container, act } = await mountReactComponent(t, 'features/accounts/AccountUsagePage.js',
+    'AccountUsagePage', { now: NOW }, '#/account-usage?agentId=agent-1');
+  assert.match(container.querySelector('[data-testid="acc-kpi-healthy"]')!.textContent!, /1\s*\/\s*4/);
+  assert.equal(container.querySelector('tr[data-profile-id="p4"]'), null);
+  assert.match(container.querySelector('tr[data-profile-id="p1"]')!.textContent!, /打开网页登录/);
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="acc-add-account"]')!.click());
+  assert.ok(container.querySelector('form[aria-label="添加账号"]'));
 });

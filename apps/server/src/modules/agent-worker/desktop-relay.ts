@@ -4,11 +4,11 @@ import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import type { CloudTokenManager } from '../auth/cloud-session.ts';
 import { openPacket, seal } from '../chat/dsh-remote-bridge.mjs';
-import { platformForBridgePacket, readRemoteBridgeSource } from '../chat/remote-bridges.ts';
+import { platformForBridgePacket, readAgentRemotePlatform, readRemoteBridgeSource } from '../chat/remote-bridges.ts';
 import { base, channelOf, exchange } from './relay-hub.ts';
 
 const methods = ['heartbeat', 'claim', 'report', 'chat/sync', 'chat/poll', 'chat/bind', 'chat/reply',
-  'chat/heartbeat', 'git/credential', 'memory/search', 'memory/remember', 'auth/status', 'auth/poll', 'mcp'] as const;
+  'chat/heartbeat', 'git/credential', 'memory/search', 'memory/remember', 'auth/status', 'auth/poll', 'mcp', 'bridge/update'] as const;
 const request = z.object({
   id: z.string().uuid(), agentId: z.string().min(1).max(160), at: z.number().int(),
   path: z.enum(methods), body: z.record(z.string(), z.unknown()),
@@ -82,6 +82,27 @@ export function registerDesktopRelay(app: FastifyInstance, db: () => DbHandle,
       VALUES(?,?,?)`).run(channel, data.id, data.at + 120001).changes) return wrap(409, '');
     const run = async () => {
       try {
+        // Updates travel inside the authenticated, replay-protected envelope, never via the
+        // unauthenticated bootstrap download. Only serve the platform paired to this worker.
+        if (data.path === 'bridge/update') {
+          // Early v4 DSH pairings used the worker-key default and have no marker.
+          const platform = readAgentRemotePlatform(store, row.id) ?? 'dsh';
+          if (platform !== data.body['platform']) return wrap(403, '');
+          const current = data.body['revision'];
+          const digest = data.body['sha256'];
+          if (typeof current !== 'number' || !Number.isSafeInteger(current) || current < 1 ||
+              typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) return wrap(400, '');
+          const source = readRemoteBridgeSource(platform);
+          const header = '// Daxe-Bridge: ' + platform + ' ';
+          if (!source.startsWith(header)) return wrap(500, '');
+          const revision = Number(source.slice(header.length, source.indexOf('\n')));
+          if (!Number.isSafeInteger(revision) || revision <= current) return wrap(204, '');
+          // Repackaging an unchanged bridge should not restart it.
+          const sameBuild = source.replace(header + revision, header + current);
+          if (createHash('sha256').update(sameBuild).digest('hex') === digest) return wrap(204, '');
+          const sha256 = createHash('sha256').update(source).digest('hex');
+          return wrap(200, JSON.stringify({ platform, revision, sha256, source }));
+        }
         const res = await app.inject({ method: 'POST', url: '/api/agent-worker/' + data.path,
           headers: { host: '127.0.0.1', authorization: 'Bearer ' + row.token,
             accept: 'application/json, text/event-stream', 'content-type': 'application/json' },

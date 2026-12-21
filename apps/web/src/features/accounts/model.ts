@@ -187,14 +187,17 @@ export function sortProfilesForTable<T extends AccountProfile>(profiles: readonl
   );
 }
 
-export function profileStatusCounts(profiles: readonly AccountProfile[]): ProfileStatusCounts {
+export function profileStatusCounts(
+  profiles: readonly AccountProfile[],
+  usage?: Readonly<Record<string, { loggedIn: boolean }>>,
+): ProfileStatusCounts {
   let healthy = 0;
   let enabled = 0;
   let cooling = 0;
   let circuitOpen = 0;
   for (const profile of profiles) {
     if (profile.enabled) enabled += 1;
-    if (profile.enabled && profile.state === 'healthy') healthy += 1;
+    if (profile.enabled && profile.state === 'healthy' && (!usage || usage[profile.id]?.loggedIn === true)) healthy += 1;
     if (profile.state === 'cooling') cooling += 1;
     if (profile.state === 'circuit_open') circuitOpen += 1;
   }

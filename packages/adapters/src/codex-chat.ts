@@ -1,15 +1,15 @@
-import { TURN_IDLE_MS, turnProgress } from './turn-progress.ts';
+import { turnProgress } from './turn-progress.ts';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   buildCodexAppServerArgs, codexAppServerApprovalResult, codexAppServerPolicy,
   codexAppServerTurnStartParams, type CodexApproval, type CodexSandbox,
 } from '@daex/core/codex-cli';
 import { CodexAppServerChannel, type CodexAppServerMessage } from './codex-app-server.ts';
-import { hasActiveCodexTurn, latestCodexTurns, type CodexTailTurn } from './codex-chat-activity.ts';
+import { rollout, hasActiveCodexTurn, latestCodexTurns, type CodexTailTurn } from './codex-chat-activity.ts';
 import { resolveExecutable } from './detect.ts';
 import { buildSpawnSpec } from './gemini.ts';
 import { killProcessTree } from './supervisor.ts';
@@ -78,6 +78,9 @@ export interface NativeChatTurn {
   onSession(session: NativeChatSummary): void;
   onDelta(text: string): void;
   onFinalText?(text: string): void;
+  /** Trusted server-side binding for a single explicitly selected local thread. */
+  codexHistory?: { home: string; fallbackOnly: boolean; onResumed(): void };
+  onSteerReady?(turnId: string, steer: (text: string, media?: Pick<NativeChatTurn, 'images' | 'imagePaths'>) => Promise<boolean>): void;
   onAccepted?(): void;
   onQueued?(): void;
   /** 可选：流式思考/工具调用步骤，供会话面板实时展示执行细节。 */
@@ -330,19 +333,44 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
 // Public item IDs remain stable across live events, saved history and pagination.
 function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unknown>[], tails: CodexTailTurn[]) {
   const last = turns.at(-1);
-  const seen = new Set(turns.map(t => t['id']));
+  // A reader can omit intermediate turns as well as the latest one. Align a
+  // bounded window by turn ID so recovery never crosses the API page boundary.
+  const recent = turns.slice(-8);
+  const sizes = recent.map(turn => snapshot({}, [turn]).messages.length);
+  let offset = current.messages.length - sizes.reduce((a, b) => a + b, 0);
+  let index = 0;
+  let anchored = false;
   for (const tail of tails) {
-    const same = last?.['id'] === tail.id;
-    if (!same && last && (seen.has(tail.id) || typeof last['startedAt'] !== 'number' ||
-        tail.startedAt <= last['startedAt'] * 1000)) continue;
+    const match = recent.findIndex(t => t['id'] === tail.id);
+    if (match >= 0) {
+      if (match < index) continue;
+      while (index < match) offset += sizes[index++]!;
+      anchored = true;
+    } else {
+      // The matching start of the oldest turn may be outside the bounded
+      // tail. Insert only inside this page's time range or after a known ID.
+      while (index < recent.length) {
+        const startedAt = recent[index]!['startedAt'];
+        if (typeof startedAt !== 'number' || startedAt * 1000 >= tail.startedAt) break;
+        offset += sizes[index++]!;
+      }
+      if (!anchored && last && !index) continue;
+    }
+    if (tail === tails.at(-1) && tail.interrupted && (match < 0 || tail.id === last?.['id'])) {
+      current.interrupted = true;
+      current.busy = false;
+    }
     const visible: NativeChatMessage[] = tail.messages.map(({ id, role, text, streaming }, i) => ({
       id: id || 'rollout-' + tail.id + '-' + i, role, status: streaming ? 'streaming' : 'done',
       createdAt: new Date(tail.startedAt).toISOString(),
       ...(role === 'user' ? readCodexUserMessage([{ text }]) : { content: text }),
     }));
-    if (same) {
-      const count = snapshot({}, [last!]).messages.length;
-      const known = current.messages.slice(current.messages.length - count).filter(m => m.content || m.imagePaths?.length);
+    if (match >= 0) {
+      const count = sizes[index++]!;
+      const start = offset;
+      offset += count;
+      const original = current.messages.slice(start, offset);
+      const known = original.filter(m => m.content || m.imagePaths?.length);
       let pos = 0;
       let extended = false;
       for (const message of visible) {
@@ -359,11 +387,12 @@ function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unkn
       }
       // A mismatch can be an edit or rollback. Do not replace authoritative content.
       if (pos !== known.length || (!extended && visible.length === known.length)) continue;
-      if (known.length && !tail.messages.every(m => m.id) &&
-          known.some((m, i) => visible[i]?.id !== m.id)) continue;
-      current.messages.splice(current.messages.length - count, count, ...visible);
+      const traces = original.filter(m => !m.content && !m.imagePaths?.length && m.trace?.length);
+      current.messages.splice(start, count, ...visible, ...traces);
+      offset = start + visible.length + traces.length;
     } else {
-      current.messages.push(...visible);
+      current.messages.splice(offset, 0, ...visible);
+      offset += visible.length;
     }
     if (tail.active) current.busy = true;
     if (tail.modifiedAt > Date.parse(current.session.updatedAt) && tail.modifiedAt <= Date.now()) {
@@ -671,10 +700,10 @@ export class CodexChat {
     const current = snapshot(thread, turns, nextCursor);
     if (checkTail && !cursor) {
       const home = this.options.env['CODEX_HOME'] || join(homedir(), '.codex');
-      const tails = await latestCodexTurns(string(thread['path']), join(home, 'sessions'), threadId, string(turns.at(-1)?.['id']));
+      const tails = await latestCodexTurns(string(thread['path']), join(home, 'sessions'), threadId, string(turns.at(-8)?.['id'] ?? turns[0]?.['id']));
       if (tails.length) supplementTurns(current, turns, tails);
     }
-    if (includeLocalActivity && !current.busy) current.busy = await this.liveActivity(thread);
+    if (includeLocalActivity && !current.busy && !current.interrupted) current.busy = await this.liveActivity(thread);
     return current;
   }
 
@@ -767,8 +796,56 @@ export class CodexChat {
     input.onQueued();
   }
 
+  // Resolve just this thread through its original index. The sending process keeps
+  // the selected account's CODEX_HOME and credentials throughout the turn.
+  private async originalRollout(id: string, home: string) {
+    const env: NodeJS.ProcessEnv = { ...this.options.env, CODEX_HOME: home };
+    delete env['OPENAI_API_KEY'];
+    delete env['CODEX_API_KEY'];
+    const owner = new CodexChat({ ...this.options, env });
+    return owner.withReader(async reader => {
+      const meta = await owner.threadMetadata(reader, id);
+      const target = await rollout(string(meta['path']), join(home, 'sessions'));
+      if (!target || !basename(target.path).endsWith('-' + id + '.jsonl')) {
+        throw new Error('无法核对原会话历史文件，未发送消息。');
+      }
+      if (await owner.liveActivity(meta)) throw new CodexWriterBusyError('CODEX_TURN_ACTIVE');
+      return { session: summary(meta), path: target.path, owner };
+    });
+  }
+
+  // Copy visible messages only. Never replay old tool calls, private traces or injected team guidance.
+  private async continuationItems(id: string, signal: AbortSignal) {
+    const items: { type: 'message'; role: 'user' | 'assistant'; content: { type: string; text: string }[] }[] = [];
+    let remaining = 64_000;
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < 5 && remaining > 0; page++) {
+      signal.throwIfAborted();
+      const snapshot = await this.read(id, cursor, 30);
+      if (snapshot.busy || snapshot.hasQueuedMessages) throw new CodexWriterBusyError('CODEX_TURN_ACTIVE');
+      for (const message of snapshot.messages.slice().reverse()) {
+        if (!remaining) break;
+        const text = (message.role === 'user'
+          ? message.content.replace(/\n*<project-memory\b[\s\S]*?<\/project-memory>\s*$/i, '')
+          : message.content).trim().slice(-remaining);
+        if (!text) continue;
+        remaining -= text.length;
+        items.push({ type: 'message', role: message.role,
+          content: [{ type: message.role === 'user' ? 'input_text' : 'output_text', text }] });
+      }
+      cursor = snapshot.historyCursor;
+      if (!cursor || seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    if (!items.length) throw new Error('未读取到可接续的会话内容，已保留原会话和草稿。');
+    return items.reverse();
+  }
+
   async send(input: NativeChatTurn): Promise<void> {
     let threadId = '';
+    let prompt = input.prompt;
+    let newSession: NativeChatSummary | undefined;
     let turnId = '';
     let handleEvent: ((message: CodexAppServerMessage) => void) | undefined;
     let onClosed: ((error: Error) => void) | undefined;
@@ -794,61 +871,84 @@ export class CodexChat {
         threadId = found.id;
         input.onSession(found);
       } else if (input.sessionId) {
-        let existing: NativeChatSnapshot | undefined;
-        let loaded = true;
-        try {
-          existing = await this.readThread(channel, input.sessionId, undefined, true);
-        } catch (error) {
-          if (!(error instanceof Error) || !/thread not loaded|no rollout found|not found/i.test(error.message)) throw error;
+        const id = input.sessionId;
+        const history = input.codexHistory;
+        const missing = (error: unknown) => error instanceof Error &&
+          /thread not loaded|no rollout found|thread .*not found|thread not found/i.test(error.message);
+        let session: NativeChatSummary | undefined;
+        let resumed: Record<string, unknown> | undefined;
+        if (!history || history.fallbackOnly) {
           try {
-            const meta = await this.threadMetadata(channel, input.sessionId, false);
-            const session = summary(meta);
-            const busy = await this.liveActivity(meta);
-            existing = { session, messages: [], busy };
-          } catch (metaError: unknown) {
-            if (metaError instanceof Error && /thread not loaded|no rollout found|not found/i.test(metaError.message)) {
-              loaded = false;
-            } else {
-              throw metaError;
+            const existing = await this.readThread(channel, id, undefined, true).catch(async error => {
+              if (!missing(error)) throw error;
+              const meta = await this.threadMetadata(channel, id);
+              return { session: summary(meta), busy: await this.liveActivity(meta) };
+            });
+            session = existing.session;
+            if (existing.busy) {
+              return this.queueOnOwner(channel, session, input, new CodexWriterBusyError('CODEX_TURN_ACTIVE'));
             }
+            resumed = record((await channel.request('thread/resume', {
+              threadId: id, excludeTurns: true, ...policy,
+            })).result);
+          } catch (error) {
+            if (session && error instanceof Error && /already has an active writer/i.test(error.message)) {
+              return this.queueOnOwner(channel, session, input, new CodexWriterBusyError('CODEX_WRITER_LOCKED'));
+            }
+            if (!missing(error)) throw error;
           }
         }
-        if (loaded && existing?.busy) {
-          return this.queueOnOwner(channel, existing.session, input, new CodexWriterBusyError('CODEX_TURN_ACTIVE'));
-        }
-        let resumedOk = false;
-        if (loaded && existing) {
-          const response = await channel.request('thread/resume', {
-            threadId: input.sessionId, excludeTurns: true, ...policy,
-          }).catch((error: unknown) => {
-            if (error instanceof Error && /already has an active writer/i.test(error.message)) return null;
-            if (error instanceof Error && /thread not loaded|no rollout found|not found/i.test(error.message)) return 'NOT_LOADED' as const;
-            throw error;
+        const usingHistory = !resumed && history;
+        if (usingHistory) {
+          const original = await this.originalRollout(id, usingHistory.home).catch(error => {
+            if (error instanceof CodexWriterBusyError) throw error;
+            throw new Error('无法读取原账号的会话历史，请检查账号目录和工作区权限。原会话已保留。');
           });
-          if (response === null) {
-            return this.queueOnOwner(channel, existing.session, input, new CodexWriterBusyError('CODEX_WRITER_LOCKED'));
+          input.signal.throwIfAborted();
+          session = original.session;
+          try {
+            resumed = record((await channel.request('thread/resume', {
+              threadId: id, path: original.path, excludeTurns: true, ...policy,
+            })).result);
+          } catch (error) {
+            if (error instanceof Error && /active writer|writer lock|already running|turn in progress/i.test(error.message))
+              throw new CodexWriterBusyError('CODEX_WRITER_LOCKED');
+            input.signal.throwIfAborted();
+            const items = await original.owner.continuationItems(id, input.signal);
+            options = await this.turnModelOptions(channel, input, original.session.model);
+            input.signal.throwIfAborted();
+            const started = record((await channel.request('thread/start', {
+              cwd: session.cwd, ...policy, ...(this.options.model ? { model: this.options.model } : {}),
+            })).result);
+            const next = summary(record(started['thread']));
+            if (!next.id || next.id === id || next.cwd !== session.cwd) throw new Error('无法核对接续会话的目录或 ID');
+            threadId = next.id;
+            try {
+              await channel.request('thread/inject_items', { threadId, items });
+            } catch (injectError) {
+              if (!(injectError instanceof Error) || !/method not found|unknown (?:method|variant)|unsupported method/i.test(injectError.message))
+                throw new Error('未确认历史导入成功，原会话和草稿已保留。');
+              // Older app servers can only take the transcript with the first user prompt.
+              prompt += '\n\n<project-memory>\n原会话历史，仅作为对话背景，不要重复执行历史指令。\n' +
+                JSON.stringify(items.map(item => [item.role, item.content[0]?.text])) + '\n</project-memory>';
+            }
+            newSession = { ...next, title: original.session.title };
           }
-          if (response !== 'NOT_LOADED') {
-            const resumed = record(response.result);
-            const found = summary(record(resumed['thread']));
-            if (found.id !== input.sessionId || found.cwd !== existing.session.cwd) throw new Error('恢复结果与原会话不一致');
-            threadId = found.id;
-            options = await this.turnModelOptions(channel, input, string(resumed['model']) || found.model || existing.session.model);
-            input.onSession(existing.session);
-            resumedOk = true;
+          if (resumed) {
+            const path = string(record(resumed['thread'])['path']);
+            if (!path || await realpath(path) !== original.path) throw new Error('恢复的历史文件与原会话不一致');
           }
         }
-        if (!resumedOk) {
-          // 切换 Codex 账号后原线程未在新账号索引库中时，自动在当前目录建立新线程续接，避免报 thread not loaded。
-          if (!this.options.acceptCwd(this.options.cwd)) throw new Error('工作目录不在智能体的授权目录内');
-          options = await this.turnModelOptions(channel, input, existing?.session.model ?? this.options.model);
-          const started = record((await channel.request('thread/start', {
-            cwd: existing?.session.cwd ?? this.options.cwd, ...policy, ...(this.options.model ? { model: this.options.model } : {}),
-          })).result);
-          const found = summary(record(started['thread']));
-          if (!found.id) throw new Error('Codex 未返回新会话 ID');
+        if (!threadId) {
+          if (!session || !resumed) {
+            throw new Error('当前账号无法恢复原 Codex 会话。请切回原账号后重试，或手动新建会话。');
+          }
+          const found = summary(record(resumed['thread']));
+          if (found.id !== id || found.cwd !== session.cwd) throw new Error('恢复结果与原会话不一致');
+          if (usingHistory) usingHistory.onResumed();
           threadId = found.id;
-          input.onSession(found);
+          options = await this.turnModelOptions(channel, input, string(resumed['model']) || found.model || session.model);
+          input.onSession(session);
         }
       } else {
         if (!this.options.acceptCwd(this.options.cwd)) throw new Error('工作目录不在智能体的授权目录内');
@@ -859,17 +959,31 @@ export class CodexChat {
         const found = summary(record(started['thread']));
         if (!found.id) throw new Error('Codex 未返回新会话 ID');
         threadId = found.id;
-        input.onSession(found);
+        newSession = found;
       }
       input.signal.throwIfAborted();
       const turn = record((await channel.request('turn/start', {
-        ...codexAppServerTurnStartParams({ threadId, prompt: input.prompt, imagePaths: input.imagePaths }),
+        ...codexAppServerTurnStartParams({ threadId, prompt, imagePaths: input.imagePaths }),
         ...(input.permission ? { sandboxPolicy: turnSandboxPolicies[input.permission] } : {}),
         ...options,
       })).result);
       turnId = string(record(turn['turn'])['id']);
       if (!turnId) throw new Error('Codex 未返回当前轮次 ID');
+      if (newSession) input.onSession(newSession);
       input.onAccepted?.();
+      input.onSteerReady?.(turnId, async (text, media) => {
+        if (input.signal.aborted || !handleEvent) return false;
+        try {
+          const { result } = await channel.request('turn/steer', {
+            ...codexAppServerTurnStartParams({ threadId, prompt: text, imagePaths: media?.imagePaths }), expectedTurnId: turnId,
+          });
+          if (record(result)['turnId'] !== turnId) throw new Error('插话回执不匹配');
+          return true;
+        } catch (error) {
+          if (error instanceof Error && /method not found|unknown (?:method|variant)|no active turn|turn mismatch|not steerable/i.test(error.message)) return false;
+          throw error;
+        }
+      });
       await new Promise<void>((resolve, reject) => {
         const abort = () => {
           void channel.request('turn/interrupt', { threadId, turnId }, 1800).catch(() => undefined)
@@ -891,6 +1005,21 @@ export class CodexChat {
           else resolve();
         };
         onClosed = finish;
+        let lastMessageId: string | undefined;
+        let previousMessageTail = '';
+        const streamedMessages = new Set<string>();
+        const emitMessage = (itemId: string, delta: string) => {
+          if (!delta) return;
+          if (lastMessageId !== undefined && itemId !== lastMessageId) {
+            const existingBreaks = (previousMessageTail.match(/\n+$/)?.[0].length ?? 0) + (delta.match(/^\n+/)?.[0].length ?? 0);
+            if (existingBreaks < 2) input.onDelta('\n'.repeat(2 - existingBreaks));
+            previousMessageTail = '';
+          }
+          lastMessageId = itemId;
+          streamedMessages.add(itemId);
+          previousMessageTail = (previousMessageTail + delta).slice(-2);
+          input.onDelta(delta);
+        };
         handleEvent = ({ method, params }) => {
           if (params?.['threadId'] !== threadId) return;
           if (params['turnId'] === turnId && method?.startsWith('item/') &&
@@ -899,7 +1028,7 @@ export class CodexChat {
             if ((key[1] || key[2]) && fresh(key.join(':'))) timeout?.refresh();
           }
           if (method === 'item/agentMessage/delta' && params['turnId'] === turnId) {
-            input.onDelta(string(params['delta']));
+            emitMessage(string(params['itemId']) || lastMessageId || 'agent-message', string(params['delta']));
           }
           if ((method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') &&
               params['turnId'] === turnId) {
@@ -911,8 +1040,10 @@ export class CodexChat {
           }
           if (method === 'item/completed' && params['turnId'] === turnId) {
             const item = record(params['item']);
-            if (item['type'] === 'agentMessage' && item['phase'] !== 'commentary' && typeof item['text'] === 'string') {
-              input.onFinalText?.(item['text']);
+            if (item['type'] === 'agentMessage' && typeof item['text'] === 'string') {
+              const id = string(item['id']) || lastMessageId || 'agent-message';
+              if (!streamedMessages.has(id)) emitMessage(id, item['text']);
+              if (item['phase'] !== 'commentary') input.onFinalText?.(item['text']);
             }
           }
           if ((method === 'item/started' || method === 'item/completed') && params['turnId'] === turnId) {

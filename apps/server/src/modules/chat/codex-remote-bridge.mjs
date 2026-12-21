@@ -1,3 +1,4 @@
+// Daxe-Bridge: codex 4
 // Daxe remote Codex bridge (TAN-11235).
 //
 // A single-file, zero-runtime-dependency daemon that drives the official
@@ -19,7 +20,7 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, hostname, cpus, totalmem, freemem } from 'node:os';
+import { tmpdir, homedir, hostname, cpus, totalmem, freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -885,6 +886,11 @@ export async function runCodexTurn(options = {}) {
         }
       }
       if (type === 'turn.completed' && event.usage) usage = event.usage;
+      const limits = event.rate_limits ?? event.msg?.rate_limits ?? event.usage?.rate_limits;
+      if (limits && (type === 'token_count' || type === 'turn.completed')) {
+        const windows = codexQuotaWindows(limits);
+        if (windows.primary || windows.secondary) options.onQuota?.(windows);
+      }
       let mapped = [];
       try { mapped = mapCodexJsonEvent(event); } catch { mapped = []; }
       for (const mappedEvent of mapped) {
@@ -1049,37 +1055,50 @@ function inspectAuthFile(home) {
   } catch { return 'invalid'; }
 }
 
-// Only the official usage endpoint receives the token. The bridge sends a small
-// allowlisted projection to Daxe, never the auth file or the raw API response.
+// Both the usage API and native Codex events can supply rate limits.
+// Project only numeric window data. Never send raw events or auth files.
+export function codexQuotaWindows(limits) {
+  const windows = {};
+  for (const name of ['primary', 'secondary']) {
+    const row = limits?.[name + '_window'] ?? limits?.[name];
+    const used = row?.used_percent ?? row?.usedPercent;
+    if (used == null || used === '' || !Number.isFinite(Number(used))) continue;
+    const duration = row.limit_window_seconds ?? (row.window_minutes ?? row.windowDurationMins) * 60;
+    const seconds = Number.isInteger(+duration) && duration > 0 ? +duration : name === 'primary' ? 18000 : 604800;
+    const weekly = seconds >= 604800;
+    const resetAt = row.reset_at ?? row.resets_at ?? row.resetsAt;
+    const reset = resetAt != null ? +resetAt * 1000 : Date.now() + row.reset_after_seconds * 1000;
+    windows[weekly ? 'secondary' : 'primary'] = {
+      label: weekly ? 'weekly' : '5h', remainingPercent: Math.max(0, Math.min(100, Math.round(100 - Number(used)))),
+      windowSeconds: seconds, resetAt: Number.isFinite(new Date(reset).getTime()) ? new Date(reset).toISOString() : null,
+    };
+  }
+  return windows;
+}
+
 export async function codexAccountUsage(home, request = globalThis.fetch) {
   const usage = { checkedAt: new Date().toISOString() };
   try {
     const file = join(home, 'auth.json');
     if (!lstatSync(file).isFile()) return usage;
-    const { tokens, OPENAI_API_KEY } = JSON.parse(readFileSync(file, 'utf8'));
-    if (!tokens?.access_token) return OPENAI_API_KEY ? { ...usage, planType: 'API Key' } : usage;
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const tokens = raw.tokens ?? raw;
+    const accessToken = tokens.access_token || raw.access_token;
+    if (!accessToken) return raw.OPENAI_API_KEY || raw.api_key ? { ...usage, planType: 'API Key' } : usage;
     try {
-      const claims = JSON.parse(Buffer.from(tokens.id_token.split('.')[1], 'base64url').toString());
+      const claims = JSON.parse(Buffer.from((tokens.id_token || raw.id_token).split('.')[1], 'base64url').toString());
       if (typeof claims.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(claims.email)) usage.accountEmail = claims.email;
     } catch { /* keychain and older clients may omit id_token */ }
-    const headers = { Authorization: 'Bearer ' + tokens.access_token, 'User-Agent': 'codex-cli' };
-    if (tokens.account_id) headers['ChatGPT-Account-Id'] = tokens.account_id;
+    const headers = { Authorization: 'Bearer ' + accessToken, 'User-Agent': 'codex-cli', Accept: 'application/json' };
+    if (tokens.account_id || raw.account_id) headers['ChatGPT-Account-Id'] = tokens.account_id || raw.account_id;
     const response = await request('https://chatgpt.com/backend-api/wham/usage', {
-      headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers, redirect: 'error', signal: AbortSignal.timeout(10000),
     });
     if (response.status === 401) return null;
     if (!response.ok) return usage;
     const body = await response.json();
     if (typeof body.plan_type === 'string' && /^[a-z0-9 _-]{1,32}$/i.test(body.plan_type)) usage.planType = body.plan_type;
-    for (const [key, label, seconds] of [['primary', '5h', 18000], ['secondary', 'weekly', 604800]]) {
-      const row = body.rate_limit?.[key + '_window'];
-      if (!Number.isFinite(row?.used_percent)) continue;
-      const reset = Number.isFinite(row.reset_at) ? row.reset_at * 1000 : Date.now() + row.reset_after_seconds * 1000;
-      usage[key] = {
-        label, remainingPercent: Math.max(0, Math.min(100, Math.round(100 - row.used_percent))),
-        windowSeconds: row.limit_window_seconds || seconds, resetAt: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
-      };
-    }
+    Object.assign(usage, codexQuotaWindows(body.rate_limit ?? body.rate_limits ?? body.rateLimits));
   } catch { /* unavailable quota does not invalidate CLI authentication */ }
   return usage;
 }
@@ -1511,6 +1530,7 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
   const sampleResources = options.sampleResources ?? resourceSampler();
   const pendingReceipts = new Map();
   const controllers = new Set();
+  const chatControllers = new Map();
 
   function warn(error) {
     const reason = clean(String(error?.message || error || '桥接错误')).slice(0, 200);
@@ -1757,7 +1777,7 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
         void codexAccountUsage(home, options.usageFetch).then((usage) => {
           if (stopped || authInfo !== next) return;
           if (usage === null) next.authState = 'signed-out';
-          else next.accountUsage = usage;
+          else if (!next.accountUsage || next.accountUsage.checkedAt < usage.checkedAt) next.accountUsage = usage;
           if (ready) void sendPresence(config);
         });
       }
@@ -1859,8 +1879,22 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
   }
 
   async function executeChat(config, message) {
+    let imageDir;
+    function stageImages(images) {
+      if (!Array.isArray(images) || !images.length) return [];
+      imageDir = bridgeFs.mkdtempSync(join(tmpdir(), 'daxe-images-'));
+      return images.map((image, index) => {
+        const type = String(image?.mediaType ?? image?.mimeType ?? '').toLowerCase();
+        if (!/^image\/(png|jpeg|jpg|webp|gif|bmp|avif)$/.test(type) || !image?.data || typeof image.data !== 'string')
+          throw Error('无效或不支持的图片附件');
+        const file = join(imageDir, index + '.' + type.slice(6));
+        bridgeFs.writeFileSync(file, Buffer.from(image.data, 'base64'), { mode: 0o600 });
+        return file;
+      });
+    }
     const controller = new AbortController();
     controllers.add(controller);
+    chatControllers.set(message.id, controller);
     const keepalive = startKeepalive(config, { kind: 'chat', id: message.id }, controller);
     let worktreeDir;
     let remoteGit = null;
@@ -1899,9 +1933,11 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
           ...(codexEvents.length ? { events: codexEvents.slice(-8) } : {}),
         });
       };
+      const turnAccount = authInfo;
       const result = await runCodexTurn({
         config,
-        prompt: message.prompt,
+        prompt: message.prompt || (message.images?.length ? "请查看所附图片" : ""),
+        extraArgs: stageImages(message.images).flatMap(path => ["--image", path]),
         cwd,
         threadId: normalizeThreadId(message.nativeId),
         model: typeof message.model === 'string' && message.model.trim() ? message.model.trim() : config.model,
@@ -1917,6 +1953,10 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
         onThread: threadId => bindThread(config, message, threadId),
         onTool: () => keepalive.activity(),
         onEvent: pushCodexProgress,
+        onQuota: (windows) => {
+          if (authInfo !== turnAccount || authInfo.authState !== 'signed-in') return;
+          authInfo.accountUsage = { ...authInfo.accountUsage, ...windows, checkedAt: new Date().toISOString() };
+        },
       });
       if (!result.reply || !result.reply.trim()) throw new BridgeError('Codex 未返回文本回复', 'EMPTY');
       if (worktreeDir && remoteGit) {
@@ -1933,11 +1973,15 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
       await sendReceipt(config, `msg:${message.id}`, 'chat/reply', {
         id: message.id,
         sessionId: message.sessionId,
-        error: describeError(error),
+        error: controller.signal.aborted ? '已手动停止' : describeError(error),
       });
     } finally {
+      if (imageDir) {
+        try { bridgeFs.rmSync(imageDir, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { warn(err); }
+      }
       keepalive.stop();
       controllers.delete(controller);
+      chatControllers.delete(message.id);
     }
   }
 
@@ -2073,16 +2117,22 @@ export function createCodexBridge(rawConfig = {}, options = {}) {
       const poll = await post(config, 'chat/poll', {
         resources,
         bridgeVersion: 2,
-        busy: slots <= 0,
+        busy: options.updates?.trial || slots <= 0,
         maxMessages: Math.max(1, Math.min(100, slots)),
         activeSessionIds: [...active.keys()].slice(0, 200),
-        acceptsImages: false,
+        acceptsImages: true,
         ...pollExtras(),
       }, fetchImpl);
       if (stopped) return;
+      if (Array.isArray(poll?.cancelMessageIds)) {
+        for (const id of poll.cancelMessageIds) chatControllers.get(id)?.abort(new Error('已手动停止'));
+      }
+      if (poll?.refreshQuota && Date.now() - lastProbeAt >= 5000) void refreshProbe(config, true);
       const directive = authStartDirective(poll);
       if (directive) void handleAuthStart(config, directive);
       const incoming = Array.isArray(poll?.messages) ? poll.messages : poll?.message ? [poll.message] : [];
+      if (options.updates && await options.updates.poll(config, (cfg, path, body) => forward(cfg, path, body, fetchImpl),
+          !incoming.length && !active.size && !pendingReceipts.size && !authLogin && !pendingAuth && !probing)) return;
       if (incoming.length) {
         for (const message of incoming) {
           if (!message || typeof message !== 'object' || !message.id || !message.sessionId ||
@@ -2232,7 +2282,7 @@ async function main(argv = process.argv.slice(2)) {
     return;
   }
   const config = readBridgeConfigFile(configPath);
-  const bridge = createCodexBridge(config, { configPath, env: process.env });
+  const bridge = superviseBridge({ config, configPath, env: process.env });
   const shutdown = () => {
     bridge.stop().catch(() => {}).finally(() => { process.exitCode = 0; });
   };
@@ -2253,3 +2303,132 @@ if (isMain) {
     process.exitCode = 1;
   });
 }
+
+export function launchBridge(options, updates) {
+  return createCodexBridge(options.config, { ...options, updates });
+}
+
+// BEGIN generated superviseBridge
+import * as bridgeFs from 'node:fs';
+import { fileURLToPath as bridgePath, pathToFileURL as bridgeURL } from 'node:url';
+
+// Keep a single owner of the polling loop (including in the DSH plugin host).
+// A candidate runs one busy poll before it may replace the installed script.
+export function superviseBridge(options, entry = import.meta.url, initial = launchBridge, timeoutMs = 120000) {
+  const file = bridgePath(entry);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const metadata = source => /^\/\/ Daxe-Bridge: ([a-z]+) (\d+)\r?\n/.exec(source);
+  const installed = readFileSync(file, 'utf8');
+  const [, platform, build] = metadata(installed) || [];
+  let current = { factory: initial, revision: Number(build), sha256: hash(installed) };
+  let active, staged, timer, checking, closed = false, nextCheck = 0;
+  const cleanFile = path => { try { bridgeFs.unlinkSync(path); } catch { /* already removed */ } };
+  const paired = (candidate, config) => config.autoUpdate !== false && config.channel &&
+    config.channel === candidate.channel && config.agentId === candidate.agentId && config.key === candidate.key;
+
+  async function check(config, send) {
+    // forward verifies the encrypted response, including request UUID and agent ID.
+    // Use a separate route state so update failures cannot delay normal traffic.
+    const result = await send({ ...config }, 'bridge/update', {
+      platform, revision: current.revision, sha256: current.sha256,
+    });
+    if (closed || result.status !== 200) return;
+    const { platform: target, revision, sha256, source } = JSON.parse(result.data);
+    if (target !== platform || !Number.isSafeInteger(revision) || revision <= current.revision ||
+        typeof source !== 'string' || source.length > 1024 * 1024 || hash(source) !== sha256 ||
+        !source.startsWith('// Daxe-Bridge: ' + platform + ' ' + revision + '\n')) throw Error('invalid update');
+    staged = { source, sha256, revision, channel: config.channel, agentId: config.agentId, key: config.key };
+  }
+
+  function commit(candidate) {
+    const backup = file + '.' + randomUUID() + '.bak';
+    if (hash(readFileSync(file)) !== current.sha256 || hash(readFileSync(candidate.path)) !== candidate.sha256)
+      throw Error('bridge changed');
+    bridgeFs.copyFileSync(file, backup, bridgeFs.constants.COPYFILE_EXCL);
+    try {
+      bridgeFs.renameSync(backup, file + '.bak');
+      bridgeFs.renameSync(candidate.path, file);
+    } finally { cleanFile(backup); }
+    current = { factory: candidate.factory, revision: candidate.revision, sha256: candidate.sha256 };
+    clearTimeout(timer);
+    console.info('[Daxe] 远程桥接已更新', platform, current.revision);
+  }
+
+  async function rollback(trial) {
+    if (closed || active !== trial || !trial.candidate) return;
+    active = undefined;
+    clearTimeout(timer);
+    cleanFile(trial.candidate.path);
+    nextCheck = Date.now() + 30 * 60000;
+    console.warn('[Daxe] 桥接更新未通过启动验证，恢复旧版');
+    await trial.bridge?.stop();
+    if (!closed) await boot();
+  }
+
+  async function swap(previous, candidate) {
+    const path = file + '.' + randomUUID() + '.mjs';
+    try {
+      if (hash(readFileSync(file)) !== current.sha256) throw Error('installed file changed');
+      bridgeFs.writeFileSync(path, candidate.source, { flag: 'wx', mode: bridgeFs.statSync(file).mode & 0o777 });
+      const module = await import(bridgeURL(path).href);
+      if (closed || typeof module.launchBridge !== 'function') throw Error('invalid entry');
+      await previous.bridge.stop();
+      if (closed) { cleanFile(path); return; }
+      await boot({ ...candidate, path, factory: module.launchBridge });
+    } catch {
+      cleanFile(path);
+      console.warn('[Daxe] 桥接更新加载失败，保留旧版');
+    }
+  }
+
+  async function boot(candidate) {
+    const owner = { candidate };
+    active = owner;
+    const updates = {
+      get trial() { return !!owner.candidate; },
+      poll(config, send, idle) {
+        if (closed || owner !== active) return true;
+        if (owner.candidate) {
+          try {
+            if (!paired(owner.candidate, config)) throw Error('pairing changed');
+            commit(owner.candidate);
+            owner.candidate = undefined;
+          } catch { void rollback(owner); }
+          return true;
+        }
+        if (staged && !paired(staged, config)) staged = undefined;
+        if (!platform || !config.channel || config.autoUpdate === false) return false;
+        if (staged && idle) {
+          const candidate = staged;
+          staged = undefined;
+          return swap(owner, candidate).then(() => true);
+        }
+        if (!checking && !staged && Date.now() >= nextCheck) {
+          nextCheck = Date.now() + 5 * 60000;
+          checking = check(config, send).catch(() => {
+            console.warn('[Daxe] 暂时无法验证桥接更新，稍后自动重试');
+          }).finally(() => { checking = undefined; });
+        }
+        return false;
+      },
+    };
+    try {
+      owner.bridge = (candidate || current).factory(options, updates);
+      if (candidate) timer = setTimeout(() => void rollback(owner), timeoutMs);
+      await owner.bridge.start();
+    } catch (error) {
+      if (!candidate) throw error;
+      await rollback(owner);
+    }
+  }
+  return {
+    start: () => boot(),
+    async stop() {
+      closed = true;
+      clearTimeout(timer);
+      if (active?.candidate) cleanFile(active.candidate.path);
+      await active?.bridge?.stop();
+    },
+  };
+}
+// END generated superviseBridge

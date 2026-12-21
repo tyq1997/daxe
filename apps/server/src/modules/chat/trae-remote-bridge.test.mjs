@@ -4,8 +4,9 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -329,7 +330,7 @@ async function relayConfig(overrides = {}) {
 
 function makeTempDir(t, prefix = 'daxe-trae-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
 
@@ -444,7 +445,9 @@ test('零外部依赖单文件 ESM：仅导入 node: 内置模块，可独立启
   assert.ok(specifiers.length >= 8, '应只从 node: 内置模块导入');
   for (const specifier of specifiers) assert.ok(specifier.startsWith('node:'), specifier);
   assert.ok(!/\brequire\s*\(/.test(source));
-  assert.ok(!/\bimport\s*\(/.test(source));
+  // The only dynamic import is the authenticated local update, never a package or URL from the host.
+  assert.deepEqual(source.split('\n').filter(line => /\bimport\s*\(/.test(line)).map(line => line.trim()),
+    ['const module = await import(bridgeURL(path).href);']);
   const result = await new Promise(resolve => {
     const child = spawn(process.execPath, [BRIDGE_PATH, '--help'], { windowsHide: true });
     let stdout = '';

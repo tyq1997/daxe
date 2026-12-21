@@ -17,6 +17,13 @@ import { resolveProfileDirectory } from './profile-directory.ts';
 
 import type { SecretVault } from '../secrets/vault.ts';
 
+// Older account drawers saved subscriptions as provider=api_key. Their owning
+// agent identifies the platform, while billingType still selects the credential.
+export function profilePlatform(provider: string, adapterType?: string | null): string {
+  const platform = (provider === 'api_key' ? adapterType || provider : provider).toLowerCase();
+  return platform === 'anti-gravity' ? 'antigravity' : platform === 'claude-code' ? 'claude' : platform;
+}
+
 export function profileKey(vault: (() => SecretVault) | undefined, id: string): string | undefined {
   try {
     const store = vault?.();
@@ -84,7 +91,8 @@ interface RawGoogleQuotaBucket {
 }
 
 const CACHE_TTL_MS = 60_000;
-const usageCache = new Map<string, { expiresAt: number; snapshot: ProfileUsageSnapshot }>();
+type UsageEntry = { key: string; expiresAt: number; snapshot?: ProfileUsageSnapshot; pending?: Promise<ProfileUsageSnapshot> };
+const usageCache = new Map<string, UsageEntry>();
 
 export function clearProfileUsageCache(profileId?: string): void {
   if (profileId) usageCache.delete(profileId);
@@ -290,9 +298,9 @@ interface AgyUsageJson {
   };
 }
 
-async function probeAntigravityCliUsage(resolvedDir: string, checkedAt: string): Promise<ProfileUsageSnapshot | null> {
+async function probeAntigravityCliUsage(resolvedDir: string, checkedAt: string, login?: string | null): Promise<ProfileUsageSnapshot | null> {
   const vaultMeta = readAntigravityVaultMeta(resolvedDir);
-  const activeEmail = await getActiveAntigravityEmail();
+  const activeEmail = login === undefined ? await getActiveAntigravityEmail() : login;
 
   if (!vaultMeta) {
     return {
@@ -403,18 +411,42 @@ export async function probeProfileUsage(
   profilesRoot: string,
   profile: Pick<AccountProfileView, 'id' | 'provider' | 'billingType' | 'profileDir'>,
   adapterType?: string | null,
-  options: { forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean; activeEmail?: string | null } = {},
+): Promise<ProfileUsageSnapshot> {
+  const platform = profilePlatform(profile.provider, adapterType);
+  const login = options.activeEmail;
+  const key = JSON.stringify([profilesRoot, profile.profileDir, profile.billingType, platform,
+    login === undefined ? 'auto' : login?.toLowerCase()]);
+  const cached = usageCache.get(profile.id);
+  if (cached?.key === key) {
+    if (cached.pending) return cached.pending;
+    if (!options.forceRefresh && cached.snapshot && cached.expiresAt > Date.now()) return cached.snapshot;
+  }
+  // Share probes across panes, the dashboard and sends. Invalidation detaches
+  // the old entry, so a late response cannot populate a replacement profile.
+  const entry: UsageEntry = { key, expiresAt: 0 };
+  usageCache.set(profile.id, entry);
+  entry.pending = readProfileUsage(profilesRoot, profile, platform, login);
+  try {
+    const snapshot = await entry.pending;
+    entry.snapshot = snapshot;
+    entry.expiresAt = Date.now() + (snapshot.error ? 15_000 : snapshot.loggedIn ? CACHE_TTL_MS : 10_000);
+    return snapshot;
+  } finally {
+    delete entry.pending;
+  }
+}
+
+async function readProfileUsage(
+  profilesRoot: string,
+  profile: Pick<AccountProfileView, 'id' | 'provider' | 'billingType' | 'profileDir'>,
+  platform: string,
+  activeEmail?: string | null,
 ): Promise<ProfileUsageSnapshot> {
   const nowMs = Date.now();
-  const cached = usageCache.get(profile.id);
-  if (!options.forceRefresh && cached && cached.expiresAt > nowMs) {
-    return cached.snapshot;
-  }
-
   const checkedAt = new Date(nowMs).toISOString();
   if (profile.billingType === 'api_key') {
     const snapshot: ProfileUsageSnapshot = { loggedIn: true, checkedAt, note: 'API Key 按量计费' };
-    usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
     return snapshot;
   }
 
@@ -425,19 +457,15 @@ export async function probeProfileUsage(
     return { loggedIn: false, checkedAt };
   }
 
-  const platform = (profile.provider !== 'api_key' ? profile.provider : (adapterType || profile.provider)).toLowerCase();
-
   // 1. Codex (ChatGPT WHAM 5h + 7d usage API)
   if (platform === 'codex') {
     const { accessToken, accountId, accountEmail, hasAnyCred } = readCodexAuth(resolvedDir);
     if (!hasAnyCred) {
       const snapshot: ProfileUsageSnapshot = { loggedIn: false, checkedAt };
-      usageCache.set(profile.id, { expiresAt: nowMs + 10_000, snapshot });
       return snapshot;
     }
     if (!accessToken) {
       const snapshot: ProfileUsageSnapshot = { loggedIn: true, accountEmail, checkedAt };
-      usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
       return snapshot;
     }
     try {
@@ -457,7 +485,6 @@ export async function probeProfileUsage(
           checkedAt,
           error: res.status === 401 ? '登录凭据已过期，请重新网页登录' : `额度接口返回 HTTP ${res.status}`,
         };
-        usageCache.set(profile.id, { expiresAt: nowMs + 15_000, snapshot });
         return snapshot;
       }
       const body = (await res.json()) as RawWhamResponse;
@@ -469,7 +496,6 @@ export async function probeProfileUsage(
         secondary: parseWhamWindow(body.rate_limit?.secondary_window, '周额度'),
         checkedAt,
       };
-      usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
       return snapshot;
     } catch {
       const snapshot: ProfileUsageSnapshot = {
@@ -478,7 +504,6 @@ export async function probeProfileUsage(
         checkedAt,
         error: '额度查询超时，稍后自动重试',
       };
-      usageCache.set(profile.id, { expiresAt: nowMs + 15_000, snapshot });
       return snapshot;
     }
   }
@@ -488,12 +513,10 @@ export async function probeProfileUsage(
     const { accessToken, planType, accountEmail, hasAnyCred } = readClaudeAuth(resolvedDir);
     if (!hasAnyCred) {
       const snapshot: ProfileUsageSnapshot = { loggedIn: false, checkedAt };
-      usageCache.set(profile.id, { expiresAt: nowMs + 10_000, snapshot });
       return snapshot;
     }
     if (!accessToken) {
       const snapshot: ProfileUsageSnapshot = { loggedIn: true, planType, accountEmail, checkedAt };
-      usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
       return snapshot;
     }
     try {
@@ -513,7 +536,6 @@ export async function probeProfileUsage(
           checkedAt,
           ...(res.status === 401 ? { error: '登录凭据已过期，请重新网页登录' } : { note: `已登录（HTTP ${res.status}）` }),
         };
-        usageCache.set(profile.id, { expiresAt: nowMs + 15_000, snapshot });
         return snapshot;
       }
       const body = (await res.json()) as RawClaudeUsageResponse;
@@ -525,11 +547,9 @@ export async function probeProfileUsage(
         secondary: parseClaudeWindow(body.seven_day ?? body.seven_day_opus, '周额度', 604_800),
         checkedAt,
       };
-      usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
       return snapshot;
     } catch {
       const snapshot: ProfileUsageSnapshot = { loggedIn: true, planType, accountEmail, checkedAt, error: '额度查询超时' };
-      usageCache.set(profile.id, { expiresAt: nowMs + 15_000, snapshot });
       return snapshot;
     }
   }
@@ -537,25 +557,19 @@ export async function probeProfileUsage(
   // 3. Antigravity & Gemini CLI (agy usage / Google Cloud Code Assist quota API)
   if (platform === 'antigravity' || platform === 'anti-gravity' || platform === 'gemini') {
     if (platform === 'antigravity' || platform === 'anti-gravity') {
-      const cliSnapshot = await probeAntigravityCliUsage(resolvedDir, checkedAt);
+      const cliSnapshot = await probeAntigravityCliUsage(resolvedDir, checkedAt, activeEmail);
       if (cliSnapshot) {
-        usageCache.set(profile.id, {
-          expiresAt: nowMs + (cliSnapshot.loggedIn ? CACHE_TTL_MS : 10_000),
-          snapshot: cliSnapshot,
-        });
         return cliSnapshot;
       }
     }
     const { accessToken, hasAnyCred } = readGoogleOAuth(resolvedDir);
     if (!hasAnyCred) {
       const snapshot: ProfileUsageSnapshot = { loggedIn: false, checkedAt };
-      usageCache.set(profile.id, { expiresAt: nowMs + 10_000, snapshot });
       return snapshot;
     }
     const snapshot = accessToken
       ? await probeGoogleQuota(accessToken, checkedAt)
       : { loggedIn: true, checkedAt, note: '已登录' };
-    usageCache.set(profile.id, { expiresAt: nowMs + CACHE_TTL_MS, snapshot });
     return snapshot;
   }
 
@@ -570,6 +584,5 @@ export async function probeProfileUsage(
     checkedAt,
     ...(loggedIn ? { note: '已登录（平台未开放实时额度接口）' } : {}),
   };
-  usageCache.set(profile.id, { expiresAt: nowMs + 15_000, snapshot });
   return snapshot;
 }

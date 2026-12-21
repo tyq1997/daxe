@@ -1,4 +1,4 @@
-import { recordRemoteAccount, remoteAccountSchema } from '../chat/remote-account.ts';
+import { recordRemoteAccount, remoteAccountSchema, takeRemoteQuotaRequest } from '../chat/remote-account.ts';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -40,6 +40,7 @@ import {
   completeRemoteChatOutbox,
   hasRemoteBridgeReport,
   pollRemoteChatOutboxBatch,
+  remoteStopDirectives,
   remoteLoginDirective,
   renewRemoteChatOutbox,
   saveRemoteBridgeReport,
@@ -897,7 +898,10 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       const marker = readAgentRemotePlatform(db, agent.id);
       if (isRemoteLoginPlatform(marker)) platform = marker;
     }
-    const directiveFields = remoteLoginDirectiveFields(agent.id, platform);
+    const directiveFields = {
+      ...remoteLoginDirectiveFields(agent.id, platform),
+      ...(takeRemoteQuotaRequest(db, agent.id) ? { refreshQuota: true } : {}),
+    };
     if (poll.resources) recordRemoteLoad(db, agent.id, poll.resources);
     // Older bridges advertised up to 100 slots on every poll. Start one
     // session per polling interval instead of replaying an outage in a burst.
@@ -913,6 +917,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       activeSessionIds: poll.activeSessionIds,
       stagger: legacyDsh,
     });
+    Object.assign(directiveFields, remoteStopDirectives(db, agent.id));
     if (!claimedList.length) return { ok: true, message: null, messages: [], ...directiveFields };
     const attachments = new ChatAttachments(db.path, agent.id);
     const messages: Array<Record<string, unknown>> = [];
