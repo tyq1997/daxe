@@ -253,3 +253,14 @@ pnpm verify         # Full verification pipeline
 ## License
 
 [GNU AGPL v3.0](LICENSE)
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Signing policy: [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md)
+- Committers and reviewers: [tyq1997](https://github.com/tyq1997)
+- Approvers: [tyq1997](https://github.com/tyq1997)
+- Privacy policy: [docs/PRIVACY.md](docs/PRIVACY.md)
+
+Windows 发布包由 GitHub Actions 从本仓库标签自动构建并经 SignPath 签名，签名表示该二进制文件由本仓库源码构建生成。
