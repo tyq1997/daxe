@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -200,7 +201,8 @@ async function harness(t: test.TestContext, prefix: string) {
   const close = async () => {
     await app.close();
     closeDatabase(db);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+    // Give Windows subprocess handles time to close without blocking the event loop.
+    await rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
   };
   return { dir, db, app, post, get, close };
 }
