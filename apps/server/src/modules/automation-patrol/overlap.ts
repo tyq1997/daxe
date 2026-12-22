@@ -77,6 +77,7 @@ const coreLabel = /核心|共享|公共|契约/;
 const headingPattern = /^\s*(#{1,6})\s+(.+?)\s*$/;
 const referenceHeadingPattern =
   /(?:UI\s*与交互设计|设计基准|设计参考|设计规范|参考资料|参考文档|参考设计|背景与参考|前置参考|Design\s+Ref(?:erence)?s?|References?)/i;
+const prototypeReferenceLinePattern = /^\s*(?:[-*+]\s+)?(?:\*\*离线原型\*\*|离线原型)(?:\s|[:：]|$)/;
 const explicitTargetLinePattern = /(?:目标文件|已知变更路径|变更文件|修改文件|改动文件|涉及文件)\s*[:：]/;
 const referenceDocPrefixPattern = /^docs\/(?:design|ui-reference|adr|rfc|specs|patrol-dashboard)\//;
 const readOnlyIntroPattern =
@@ -238,7 +239,7 @@ export function extractChangePaths(text: string) {
         referenceHeadingLevel = null;
       }
     }
-    const inReferenceSection = referenceHeadingLevel !== null;
+    const inReferenceSection = referenceHeadingLevel !== null || prototypeReferenceLinePattern.test(line);
     const core = coreLabel.test(line);
     for (const match of line.matchAll(pathPattern)) {
       if (!match[1] || match.index === undefined) continue;

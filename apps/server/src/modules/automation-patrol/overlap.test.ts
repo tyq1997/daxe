@@ -71,6 +71,28 @@ test('从事项正文提取目标文件、目录和模块划分', () => {
   assert.deepEqual(known.unknown, []);
 });
 
+test('离线原型入口不占用文件或锚点，同一文件明确列为修改目标时仍错峰', () => {
+  const prototype = 'ui/mobile-next/index.html';
+  const reference = (screen: string) =>
+    `**离线原型**\u3000打开 \`${prototype}#${screen}\`，弹层直达 \`#${screen}/detail\`。`;
+  const first = changeSurface({
+    teamId: 'team', issueId: 'a', identifier: 'A', repository,
+    description: `## UI 定稿\n${reference('M8-3')}\n目标文件：${coreFile}`,
+  });
+  const second = changeSurface({
+    teamId: 'team', issueId: 'b', identifier: 'B', repository,
+    description: `## UI 定稿\n${reference('M9-3')}`,
+  });
+  assert.deepEqual(first.files, [coreFile]);
+  assert.deepEqual(second.files, []);
+  assert.deepEqual(second.directories, []);
+  const coordinator = new OverlapCoordinator();
+  coordinator.claim(first);
+  assert.equal(coordinator.evaluate(second).decision, 'admit');
+  coordinator.claim(surface('c', { description: `${reference('M9-3')}\n目标文件：${prototype}` }));
+  assert.equal(coordinator.evaluate(surface('d', { description: `目标文件：${prototype}` })).decision, 'stagger');
+});
+
 test('同仓同一文件高风险排队，记录冲突路径、让行原因与重评条件', () => {
   const coordinator = new OverlapCoordinator({ waitLimitMs: 30 * 60_000 });
   const first = surface('a');
