@@ -439,10 +439,10 @@ export function PatrolDashboard({ name, onVerify, patrol, issues, agents, signal
     const phase = task?.phase ?? (issue.state === 'done' ? 'done' : 'unfinished');
     const stage = phase === 'done' ? undefined : task?.automaticRecovery ? 'retry'
       : task?.mergeRepairing ? 'repair' : info?.stage;
-    const label = task?.automaticRecovery ? patrolTaskStatusLabel(task)
+    const label = task?.automaticRecovery || task?.remotePending ? patrolTaskStatusLabel(task)
       : phase === 'done' && task?.blocker ? '已完成（收尾异常）'
         : stage ? stages[stage] : task ? patrolTaskStatusLabel(task) : phase === 'done' ? '已完成' : '未轮巡';
-    const group = phase === 'blocked' ? 'blocked' : task?.automaticRecovery ? 'wait' : task?.mergeRepairPending && !stage && phase === 'approved' ? 'wait' : groupOf(phase, stage);
+    const group = phase === 'blocked' ? 'blocked' : task?.automaticRecovery || task?.remotePending ? 'wait' : task?.mergeRepairPending && !stage && phase === 'approved' ? 'wait' : groupOf(phase, stage);
     const agent = task?.agentName ?? (task?.agentId ? agents[task.agentId] : undefined) ?? info?.agent;
     return { ...issue, group, label, task, info, agent, phase };
   });

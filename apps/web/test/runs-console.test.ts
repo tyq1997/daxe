@@ -12,6 +12,20 @@ import {
 } from '../src/features/runs/runsModel.ts';
 import { createRunApi, streamRun } from '../src/features/runs/api.ts';
 
+test('运行详情、停止与事件流均跟随当前团队', async () => {
+  let team = 'team-a';
+  const seen: string[] = [];
+  const api = createRunApi({ teamId: () => team, fetchImpl: async (_url, init) => {
+    seen.push(new Headers(init?.headers).get('x-daex-team') ?? '');
+    return new Response('{}');
+  } });
+  await api.get('run');
+  await api.cancel('run');
+  team = 'team-b';
+  api.stream('run', { onEvent() {} }).abort();
+  assert.deepEqual(seen, ['team-a', 'team-a', 'team-b']);
+});
+
 const events = [
   { seq: 1, type: 'text', payload: { text: '开始执行\n读取文件' }, at: '2026-01-01T00:00:00.000Z' },
   { seq: 2, type: 'stderr', payload: { text: 'W/ 磁盘空间不足' }, at: '2026-01-01T00:00:01.000Z' },

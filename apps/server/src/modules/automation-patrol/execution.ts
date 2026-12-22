@@ -357,6 +357,7 @@ export class PatrolExecution {
       permission: runner.permission, imagePaths: turn.imagePaths, signal: turn.signal,
       timeoutMs: patrolTurnLimit(),
       waitForReply: true,
+      stopRemoteOnAbort: turn.mode === 'resolve',
       auto: true,
       ...(turn.remoteGit ? { remoteGit: turn.remoteGit } : {}),
       onSession: (info) => {

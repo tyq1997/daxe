@@ -1,5 +1,5 @@
 import type { FailureCode, RecoveryMode } from './contracts.ts';
-import { classifyFailure, resetAtFromError, type FailureClassification } from './recovery.ts';
+import { classifyFailure, isGitTransportFailure, resetAtFromError, type FailureClassification } from './recovery.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
 import {
   mayRelay,
@@ -268,6 +268,7 @@ export class LineHealthRegistry {
 
   recordFailure(key: LineKey, error: unknown): LineHealth | undefined {
     const classified = classifyFailure(error);
+    if (classified.code === 'network-transient' && isGitTransportFailure(error)) return undefined;
     if (!isLineFault(classified.code)) return undefined;
     const fault = classified.code;
     const now = this.now();
@@ -573,6 +574,10 @@ export type ProfileFailureClassification = {
  */
 export function classifyProfileFailure(error: unknown): ProfileFailureClassification {
   const status = failureStatusOf(error);
+  if (!status && isGitTransportFailure(error)) {
+    const classified = classifyFailure(error);
+    if (classified.code === 'network-transient') return { fault: null, classified };
+  }
   const text = textOf(error);
   const rate = /rate[ _-]?limit|\b429\b|too many requests|throttl|限流|请求(?:过于)?频繁/i;
   if (status === 403 || /\b403\b|forbidden|permission[ _-]?denied|risk[ _-]?(?:control|blocked)|风控|账号.{0,8}(?:封禁|被封|冻结)|access denied/i.test(text)) {

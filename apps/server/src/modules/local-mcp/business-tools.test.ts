@@ -459,6 +459,20 @@ test('扩展的 MCP 工具支持团队标签和事项关系，拒绝跨团队关
   assert.equal(status.patrol.phase, 'blocked');
   const dispatch = payload(await call(clientA, 'get_dispatch_status', { teamId: a.id, id: first.id }));
   assert.deepEqual(dispatch.runs, []);
+  const target = { teamId: a.id, runId: 'external-mcp-run-1' };
+  f.handle.sqlite.prepare("INSERT INTO agents (id,name,adapter_type,team_id) VALUES ('mcp-run-worker','worker','external',?)").run(a.id);
+  f.handle.sqlite.prepare("INSERT INTO runs(id,issue_id,agent_id,status) VALUES (?,?, 'mcp-run-worker','running')").run(target.runId, first.id);
+  f.handle.sqlite.prepare(`INSERT INTO dispatch_jobs(issue_id,agent_id,run_id,state,attempts,assignment_source,created_at,updated_at)
+    VALUES (?,'mcp-run-worker',?,'running',1,'manual',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`).run(first.id, target.runId);
+  assert.equal(payload(await call(clientA, 'list_runs', { teamId: a.id, issueId: first.identifier })).items[0].runId, target.runId);
+  assert.equal(payload(await call(clientA, 'get_run', target)).status, 'running');
+  assert.equal((await call(clientB, 'get_run', { ...target, teamId: b.id })).isError, true);
+  assert.equal((await call(clientA, 'cancel_run', { ...target, issueId: second.id })).isError, true);
+  assert.equal(payload(await call(clientA, 'cancel_run', { ...target, issueId: first.identifier })).status, 'canceled');
+  assert.equal(payload(await call(clientA, 'cancel_run', { ...target, issueId: first.id })).status, 'canceled');
+  const events = payload(await call(clientA, 'list_run_events', target)).events;
+  assert.ok(events.some((event: {type: string}) => event.type === 'cancel_request'));
+  assert.ok(events.every((event: object) => !('payload' in event)));
   const blockers = payload(await call(clientA, 'list_patrol_blockers', { teamId: a.id }));
   assert.equal(blockers.enabled, true);
   assert.equal(blockers.count, 1);
@@ -485,6 +499,11 @@ test('扩展的 MCP 工具支持团队标签和事项关系，拒绝跨团队关
   f.handle.sqlite.prepare('UPDATE automation_patrol_configs SET settings=?,enabled=0 WHERE team_id=?')
     .run(JSON.stringify({ enabled: false, dispatch: { agentId: 'test-agent' } }), a.id);
   const body = { teamId: a.id, issueId: first.identifier, text: '已完成检查，请继续验证' };
+  const blockedTarget = { teamId: a.id, patrolId: 'patrol-' + a.id, issueId: first.identifier };
+  assert.equal((await call(clientA, 'stop_failed_patrol_review', { ...blockedTarget, turnId: 'stale' })).isError, true);
+  assert.equal((await call(clientA, 'cancel_patrol_execution', { ...blockedTarget, sessionId: 'stale' })).isError, true);
+  assert.equal(payload(await call(clientA, 'run_patrol_blocker_action',
+    { ...blockedTarget, action: 'cancel-recovery' })).phase, 'blocked');
   assert.equal((await call(clientB, 'resolve_patrol_blocker', body)).isError, true);
   assert.equal((await call(clientA, 'resolve_patrol_blocker', { ...body, patrolId: 'outside' })).isError, true);
   const queued = payload(await call(clientA, 'resolve_patrol_blocker', body));
@@ -681,4 +700,16 @@ test('MCP 轮巡管理工具（create_patrol_task / update_patrol_capacity / set
   const listedAfter = payload(await call(ownerClientA, 'list_patrol_tasks', { teamId: teamA.id }));
   assert.equal(listedAfter.items.find((item: { id: string }) => item.id === created1.patrolId).enabled, true);
   assert.equal(listedAfter.items.find((item: { id: string }) => item.id === created2.patrolId).enabled, true);
+  const target = { teamId: teamA.id, patrolId: created2.patrolId };
+  assert.equal(payload(await call(ownerClientA, 'get_patrol_health', target)).enabled, true);
+  assert.ok(payload(await call(ownerClientA, 'get_patrol_queue', target)).queue);
+  assert.equal(errorCode(await call(memberClientA, 'scan_patrol', target)), 'FORBIDDEN');
+  assert.equal(errorCode(await call(projectScopedClient, 'get_patrol_health', target)), 'FORBIDDEN');
+  assert.equal(errorCode(await call(ownerClientB, 'get_patrol_queue', { ...target, teamId: teamB.id })), 'NOT_FOUND');
+  const renamed = payload(await call(ownerClientA, 'rename_patrol', { ...target, name: '已改名' }));
+  assert.equal(renamed.name, '已改名');
+  const archived = payload(await call(ownerClientA, 'set_patrol_archived', { ...target, archived: true, expectedVersion: renamed.version }));
+  assert.equal(archived.archived, true);
+  assert.equal(payload(await call(ownerClientA, 'list_patrol_tasks', { teamId: teamA.id, archived: true })).items[0].id, target.patrolId);
+  assert.equal(payload(await call(ownerClientA, 'set_patrol_archived', { ...target, archived: false, expectedVersion: archived.version })).state, 'paused');
 });

@@ -37,6 +37,7 @@ export const PatrolReportTask = z.object({
   phase: z.enum(PHASES),
   repairs: z.number().int().min(0),
   active: z.boolean().optional(),
+  remotePending: z.boolean().optional(),
   agentId: Id.nullable().optional(),
   agentName: Text(200).nullable().optional(),
   model: Text(160).nullable().optional(),

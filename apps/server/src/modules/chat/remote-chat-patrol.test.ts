@@ -40,6 +40,21 @@ function setupDb(t: test.TestContext) {
   return { db, agent };
 }
 
+test('超时的复核请求定向停止，执行会话保留', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  for (const review of [false, true]) {
+    const ctl = new AbortController();
+    const pending = chat.send({ prompt: 'test', signal: ctl.signal, waitForReply: true, stopRemoteOnAbort: review,
+      onSession() {}, onDelta() {} });
+    const [msg] = pollRemoteChatOutboxBatch(db, agent.id, true, false, true);
+    assert.ok(msg);
+    ctl.abort();
+    await assert.rejects(pending);
+    assert.deepEqual(remoteStopDirectives(db, agent.id), review ? { cancelMessageIds: [msg.id] } : {});
+  }
+});
+
 test('RemoteWorkerChat.send 在无 onQueued（轮巡模式）时等待远端心跳并收到完整回复', async (t) => {
   const { db, agent } = setupDb(t);
   const chat = new RemoteWorkerChat(db, agent);

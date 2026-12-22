@@ -8,6 +8,10 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { PatrolService } from '../automation-patrol/service.ts';
+import type { RunService } from '../runs/service.ts';
+import { RUN_STATES } from '../runs/schemas.ts';
+import { readRemoteLoad, remoteTurn } from '../chat/remote-load.ts';
+import { stopRemoteChat } from '../chat/remote-chat.ts';
 import { Settings as PatrolSettingsSchema, type Settings as PatrolSettings } from '../automation-patrol/contracts.ts';
 import { blockerView } from '../automation-patrol/blocker-attribution.ts';
 import type { DbHandle } from '../../db/client.ts';
@@ -40,6 +44,12 @@ import { agentModelsInput, agentSessionsInput, dispatchIssueInput, readAgentSess
 const Id = z.string().trim().min(1).max(128);
 const TeamRef = z.string().trim().min(1).max(128);
 
+function remoteTurnStatus(handle: DbHandle, session?: { id: string; agentId: string }) {
+  if (!session) return null;
+  const row = remoteTurn(handle, session.agentId, session.id, Date.now());
+  return row ? { turnId: row.id, status: row.status, updatedAt: row.updatedAt, offline: row.offline, reason: row.reason } : null;
+}
+
 /**
  * 工具执行守卫：由 local-mcp 路由注入，先做作用域/团队/角色门禁再执行。
  * recheck 在幂等回放命中时调用，用当前凭据/资源状态重做一次资源级授权。
@@ -59,9 +69,12 @@ export interface BusinessToolDeps {
   identity: () => McpIdentity;
   guard: BusinessToolGuard;
   delegation?: () => McpDelegation;
+  runs?: () => Pick<RunService, 'cancel'>;
   patrol?: () => Pick<
     PatrolService,
     'config' | 'queueResolution' | 'scopeIssues' | 'tasksForPatrol' | 'createPatrol' | 'updateCapacity' | 'setEnabled' | 'notify'
+    | 'resolvePatrol' | 'renamePatrol' | 'setArchived' | 'tick' | 'runBlockerAction' | 'cancelExecution' | 'cancelRecovery'
+    | 'capacityViews' | 'lineHealth' | 'queue' | 'runningIssues' | 'isProcessing' | 'isVerifying'
   >;
 }
 
@@ -659,6 +672,69 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
     z.strictObject({ teamId: TeamRef.optional() }), { readOnlyHint: true, destructiveHint: false }, (input, handle, identity) => ({
       items: new CycleService(handle).list(requireTeam(handle, identity, input)),
     }));
+  const runFields = `SELECT r.id AS runId,r.issue_id AS issueId,i.identifier,r.agent_id AS agentId,
+    r.status,r.created_at AS createdAt,r.started_at AS startedAt,r.finished_at AS finishedAt,r.error_code AS errorCode,
+    (SELECT max(created_at) FROM run_events WHERE run_id=r.id) AS lastEventAt,
+    EXISTS(SELECT 1 FROM run_events WHERE run_id=r.id AND type='cancel_request') AS cancelRequested
+    FROM runs r JOIN issues i ON i.id=r.issue_id WHERE i.team_id=?`;
+  const runTarget = { teamId: TeamRef, runId: Id };
+  const readOnly = { readOnlyHint: true, destructiveHint: false };
+  const loadRun = (handle: DbHandle, identity: McpIdentity, input: { teamId: string; runId: string }, write = false) => {
+    const team = requireTeam(handle, identity, input);
+    const row = handle.sqlite.prepare(runFields + ' AND r.id=?').get(team, input.runId) as
+      { runId: string; issueId: string; agentId: string; status: string } | undefined;
+    if (!row || (identity.executorIds?.length && !identity.executorIds.includes(row.agentId))) throw appError('NOT_FOUND', '运行不存在');
+    const issue = resolveIssue(handle, row.issueId, team);
+    if (identity.projectIds?.length && (!issue.projectId || !identity.projectIds.includes(issue.projectId))) throw appError('NOT_FOUND', '运行不存在');
+    assertResource(handle, identity, input, 'issue', row.issueId, write ? 'write' : 'read', team);
+    return row;
+  };
+  register('list_runs', '按团队、智能体、事项或状态查询最近的派单运行和最后事件时间，不读取正文。',
+    z.strictObject({ teamId: TeamRef, issueId: Id.optional(), agentId: Id.optional(), status: z.enum(RUN_STATES).optional(),
+      limit: z.number().int().min(1).max(100).default(30) }), readOnly, (input, handle, identity) => {
+      const team = requireTeam(handle, identity, input);
+      const args: (string | number)[] = [team];
+      let sql = runFields;
+      if (input.issueId) {
+        const issue = resolveIssue(handle, input.issueId, team);
+        assertResource(handle, identity, input, 'issue', issue.id, 'read', team);
+        sql += ' AND i.id=?'; args.push(issue.id);
+      }
+      if (input.agentId) { sql += ' AND r.agent_id=?'; args.push(input.agentId); }
+      if (input.status) { sql += ' AND r.status=?'; args.push(input.status); }
+      if (identity.projectIds?.length) {
+        sql += ' AND i.project_id IN (SELECT value FROM json_each(?))'; args.push(JSON.stringify(identity.projectIds));
+      }
+      if (identity.executorIds?.length) {
+        sql += ' AND r.agent_id IN (SELECT value FROM json_each(?))'; args.push(JSON.stringify(identity.executorIds));
+      }
+      return { items: handle.sqlite.prepare(sql + ' ORDER BY r.created_at DESC,r.id DESC LIMIT ?').all(...args, input.limit) };
+    });
+  register('get_run', '按 runId 核对派单运行、所属事项和取消请求。', z.strictObject(runTarget), readOnly,
+    (input, handle, identity) => loadRun(handle, identity, input));
+  register('list_run_events', '按序号查看运行事件类型和时间，省略原始输出、提示词及凭据。',
+    z.strictObject({ ...runTarget, after: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(200).default(50) }),
+    readOnly, (input, handle, identity) => {
+      const run = loadRun(handle, identity, input);
+      const rows = handle.sqlite.prepare('SELECT seq,type,created_at AS at FROM run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?')
+        .all(run.runId, input.after, input.limit + 1) as { seq: number }[];
+      const events = rows.slice(0, input.limit);
+      return { run, events, lastSeq: events.at(-1)?.seq ?? input.after, hasMore: rows.length > input.limit };
+    });
+  register('cancel_run', '仅在用户要求停止或确认残留运行后调用。核对事项与 runId，定向取消运行。取消请求不代表远端已停。',
+    z.strictObject({ ...runTarget, issueId: Id }), { readOnlyHint: false, destructiveHint: true },
+    (input, handle, identity, dryRun) => {
+      const row = loadRun(handle, identity, input, true);
+      if (resolveIssue(handle, input.issueId, requireTeam(handle, identity, input)).id !== row.issueId)
+        throw appError('CONFLICT', '运行与事项不匹配');
+      if (!identity.actingUserId && identity.kind !== 'user') throw appError('FORBIDDEN', '仅用户或代理用户可取消运行');
+      if (dryRun || row.status === 'canceled') return row;
+      if (!['queued', 'running', 'awaiting_approval'].includes(row.status)) throw appError('CONFLICT', '运行已经结束');
+      const runs = deps.runs?.();
+      if (!runs) throw appError('INTERNAL', '运行服务不可用');
+      runs.cancel(row.runId);
+      return loadRun(handle, identity, input);
+    });
   register('get_dispatch_status', '按事项编号查询派单、最近运行、会话 ID 和回执状态，不读取会话正文。',
     z.strictObject({ teamId: TeamRef.optional(), id: Id, limit: z.number().int().min(1).max(20).optional() }),
     { readOnlyHint: true, destructiveHint: false }, (input, handle, identity) => {
@@ -686,19 +762,19 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
       const t = JSON.parse(row.data) as { phase: string; head?: string; mergedSha?: string; session?: { id: string; agentId: string };
         mergeDiagnosis?: { verdict: string; base: string; matchedTests: string[]; retryAt?: string };
         trace?: { verification?: { status: string }; lastProgressAt?: string }; blocker?: { code?: string }; repairs?: number };
-      return { issue, patrol: { phase: t.phase, agentId: t.session?.agentId, sessionId: t.session?.id,
+      return { issue, patrol: { phase: t.phase, agentId: t.session?.agentId, sessionId: t.session?.id, remote: remoteTurnStatus(handle, t.session),
         head: t.head, mergedSha: t.mergedSha, verification: t.trace?.verification?.status, lastProgressAt: t.trace?.lastProgressAt,
         verdict: t.mergeDiagnosis?.verdict, base: t.mergeDiagnosis?.base, matchedTests: t.mergeDiagnosis?.matchedTests,
         retryAt: t.mergeDiagnosis?.retryAt, blockerCode: t.blocker?.code, repairs: t.repairs } };
     });
 
-  register('list_patrol_tasks', '列出团队的各个轮巡、启停状态和下次扫描时间，不返回密钥或原始配置。',
-    z.strictObject({ teamId: TeamRef.optional() }), { readOnlyHint: true, destructiveHint: false },
+  register('list_patrol_tasks', '列出团队的轮巡、版本、启停状态和下次扫描时间。可选择查看已归档轮巡。',
+    z.strictObject({ teamId: TeamRef.optional(), archived: z.boolean().optional() }), { readOnlyHint: true, destructiveHint: false },
     (input, handle, identity) => {
       const teamId = requireTeam(handle, identity, input);
       if (identity.projectIds?.length) throw appError('FORBIDDEN', '项目凭据请按事项查询 get_patrol_status');
-      const rows = handle.sqlite.prepare('SELECT id,name,enabled,next_at AS nextAt FROM automation_patrol_configs WHERE team_id=? AND archived_at IS NULL ORDER BY rowid DESC')
-        .all(teamId) as Array<{id: string; name: string; enabled: number; nextAt: number | null}>;
+      const rows = handle.sqlite.prepare('SELECT id,name,enabled,version,archived_at AS archivedAt,next_at AS nextAt FROM automation_patrol_configs WHERE team_id=? AND (archived_at IS NOT NULL)=? ORDER BY rowid DESC')
+        .all(teamId, input.archived ? 1 : 0) as Array<{id: string; name: string; enabled: number; nextAt: number | null}>;
       return { teamId, items: rows.map(row => ({ ...row, enabled: Boolean(row.enabled),
         nextAt: row.nextAt ? new Date(row.nextAt).toISOString() : null })) };
     });
@@ -953,6 +1029,123 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
       };
     },
   );
+
+  const patrolTarget = { teamId: TeamRef, patrolId: Id };
+  const patrolAccess = (input: { teamId: string; patrolId: string }, handle: DbHandle, identity: McpIdentity,
+    write: boolean, allowArchived = false) => {
+    const teamId = requireTeam(handle, identity, input);
+    if (identity.projectIds?.length) throw appError('FORBIDDEN', '此操作需要团队级凭据');
+    const actor = write ? requirePatrolManageActor(handle, identity, teamId) : '';
+    const service = deps.patrol?.();
+    if (!service) throw appError('INTERNAL', '轮巡服务不可用');
+    if (!handle.sqlite.prepare('SELECT 1 FROM automation_patrol_configs WHERE team_id=? AND id=?').get(teamId, input.patrolId))
+      throw appError('NOT_FOUND', '轮巡不存在');
+    const config = service.resolvePatrol(input.patrolId, { allowArchived });
+    assertPatrolExecutorsInScope(identity, config.settings);
+    return { service, config, actor };
+  };
+  const mutate = { readOnlyHint: false, destructiveHint: false };
+  register('get_patrol_queue', '查看轮巡的可开工事项、依赖等待、循环依赖、文件错峰与占用事项的运行 ID。',
+    z.strictObject(patrolTarget), readOnly, (input, handle, identity) => {
+      const { service, config } = patrolAccess(input, handle, identity, false);
+      const scope = new Set(service.scopeIssues(config.id, config.settings).map(i => i.issueId));
+      const runs = service.runningIssues(config.id).filter(r => scope.has(r.issueId) &&
+        (!identity.executorIds?.length || identity.executorIds.includes(r.agentId)));
+      return { patrolId: config.id, enabled: config.settings.enabled, queue: service.queue(config.id), runs };
+    });
+  register('get_patrol_health', '查看轮巡容量、线路冷却、事项处理、验证和远程领取状态。',
+    z.strictObject(patrolTarget), readOnly, (input, handle, identity) => {
+      const { service, config } = patrolAccess(input, handle, identity, false);
+      const visible = (id: string) => !identity.executorIds?.length || identity.executorIds.includes(id);
+      const lines = service.lineHealth(config.id).filter(l => visible(l.agentId))
+        .map(({ agentId, provider, model, state, code, until, failures }) => ({ agentId, provider, model, state, code, until, failures }));
+      const tasks = service.tasksForPatrol(config.id).filter(t => !t.session || visible(t.session.agentId)).map(t => ({
+        issueId: t.issueId, identifier: t.identifier, phase: t.phase, processing: service.isProcessing(t.issueId),
+        verifying: service.isVerifying(t.issueId), resolutionStatus: t.resolutionReceipt?.status,
+        remote: remoteTurnStatus(handle, t.session), sessionId: t.session?.id,
+        review: t.resolutionSession && visible(t.resolutionSession.agentId) ? remoteTurnStatus(handle, t.resolutionSession) : null,
+      }));
+      return { patrolId: config.id, enabled: config.settings.enabled, version: config.version, lines, tasks,
+        capacity: service.capacityViews(config.id).filter(row => visible(row.agentId)).map(row => {
+          const load = readRemoteLoad(handle, row.agentId);
+          return { ...row, remoteLoad: load ? { cpu: load.cpu, pressure: load.pressure, slots: load.slots,
+            availableMiB: load.availableMiB, active: load.active, at: load.at, stale: load.stale } : null };
+        }) };
+    });
+  register('scan_patrol', '立即扫描已启用的轮巡，保留依赖、并发和退避检查。', z.strictObject(patrolTarget), mutate,
+    (input, handle, identity, dryRun) => {
+      const { service, config } = patrolAccess(input, handle, identity, true);
+      if (dryRun) return;
+      if (!config.settings.enabled) throw appError('CONFLICT', '轮巡已暂停');
+      return service.tick(config.id, true).then(started => ({ patrolId: config.id, started }));
+    });
+  register('rename_patrol', '修改指定轮巡名称。', z.strictObject({ ...patrolTarget, name: z.string().trim().min(1).max(80) }),
+    mutate, (input, handle, identity, dryRun) => {
+      const { service, config, actor } = patrolAccess(input, handle, identity, true);
+      if (dryRun) return;
+      const updated = service.renamePatrol(config.id, actor, input.name);
+      return { patrolId: config.id, name: updated?.name, version: updated?.version };
+    });
+  register('set_patrol_archived', '按版本归档或恢复轮巡。恢复后保持暂停。版本从 list_patrol_tasks 获取。',
+    z.strictObject({ ...patrolTarget, archived: z.boolean(), expectedVersion: z.number().int().nonnegative() }),
+    { readOnlyHint: false, destructiveHint: true }, (input, handle, identity, dryRun) => {
+      const { service, config, actor } = patrolAccess(input, handle, identity, true, true);
+      if (dryRun) return;
+      return service.setArchived(config.id, actor, input.archived, input.expectedVersion);
+    });
+  const patrolIssueAccess = (input: { teamId: string; patrolId: string; issueId: string }, handle: DbHandle, identity: McpIdentity) => {
+    const access = patrolAccess(input, handle, identity, true);
+    const { config, service } = access;
+    const issue = resolveIssue(handle, input.issueId, config.teamId);
+    assertResource(handle, identity, input, 'issue', issue.id, 'write', config.teamId);
+    const task = service.tasksForPatrol(config.id).find(t => t.issueId === issue.id);
+    if (!task) throw appError('NOT_FOUND', '事项不属于该轮巡');
+    if (task.session && identity.executorIds?.length && !identity.executorIds.includes(task.session.agentId))
+      throw appError('FORBIDDEN', '执行智能体不在授权范围内');
+    return { ...access, issue, task };
+  };
+  register('run_patrol_blocker_action', '执行阻塞建议动作，无需另开说明复核。先查看 suggestedActions。retry-quota 将重试团队额度阻塞。',
+    z.strictObject({ ...patrolTarget, issueId: Id, action: z.enum(['retry','switch-model','retry-quota','repair-baseline',
+      'repair-merge','reconnect-mcp','cancel-recovery']), model: Id.optional() }),
+    mutate, (input, handle, identity, dryRun) => {
+      const { service, config, actor, issue } = patrolIssueAccess(input, handle, identity);
+      if (input.action === 'retry-quota' && identity.executorIds?.length) throw appError('FORBIDDEN', '团队额度重试需要完整执行器范围');
+      if (dryRun) return;
+      if (input.action === 'cancel-recovery') {
+        const result = service.cancelRecovery(config.id, issue.id);
+        return { issueId: issue.id, phase: result.phase, action: input.action };
+      }
+      return service.runBlockerAction(config.id, issue.id, actor, input.action, { model: input.model });
+    });
+  register('stop_failed_patrol_review', '只停止已经失败且仍占用远端的独立复核回合。先用 get_patrol_health 核对 review.turnId。',
+    z.strictObject({ ...patrolTarget, issueId: Id, turnId: Id }), { readOnlyHint: false, destructiveHint: true },
+    (input, handle, identity, dryRun) => {
+      const { task, issue } = patrolIssueAccess(input, handle, identity);
+      const review = task.resolutionSession;
+      if (!review || review.id === task.session?.id || task.resolutionReceipt?.status !== 'failed' ||
+          (identity.executorIds?.length && !identity.executorIds.includes(review.agentId)) ||
+          !task.resolutionReceipt.failedAt || remoteTurnStatus(handle, review)?.turnId !== input.turnId ||
+          !handle.sqlite.prepare(`SELECT 1 FROM remote_chat_outbox
+            WHERE id=? AND agent_id=? AND session_id=? AND status IN ('pending','running')
+              AND created_at BETWEEN ? AND ?
+              AND (instr(prompt,'复核 Daxe 阻塞恢复。')=1 OR instr(prompt,'只读诊断以下阻塞，')=1)`)
+            .get(input.turnId, review.agentId, review.id, task.resolutionReceipt.queuedAt, task.resolutionReceipt.failedAt))
+        throw appError('CONFLICT', '没有匹配的过期复核回合');
+      if (dryRun) return;
+      const requested = stopRemoteChat(handle, review.agentId, review.id, input.turnId);
+      return { issueId: issue.id, turnId: input.turnId, stopRequested: requested };
+    });
+  register('cancel_patrol_execution', '请求停止轮巡中指定事项的当前执行，必须核对 sessionId，等待实际停止回执。',
+    z.strictObject({ ...patrolTarget, issueId: Id, sessionId: Id }), { readOnlyHint: false, destructiveHint: true },
+    (input, handle, identity, dryRun) => {
+      const { service, config, issue, task } = patrolIssueAccess(input, handle, identity);
+      if (task.phase !== 'working' || task.session?.id !== input.sessionId ||
+          (task.activity?.sessionId && task.activity.sessionId !== input.sessionId))
+        throw appError('CONFLICT', '执行阶段或会话已变化，请重新核对');
+      if (dryRun) return;
+      service.cancelExecution(config.id, issue.id);
+      return { issueId: issue.id, sessionId: input.sessionId, stopRequested: true };
+    });
 
   register('list_patrol_blockers', '查询团队自动化轮巡的阻塞任务（含阻塞原因、建议、关联会话和恢复状态），可选按事项或全部阶段过滤',
     z.strictObject({

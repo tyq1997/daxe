@@ -290,10 +290,17 @@ test('虚拟时钟验证退避、重启、耗尽；环境故障不扣返修次�
     assert.equal(f.workTurns, 1, '重启后未到下次恢复时间不得重试');
     assert.equal(f.service.task('team', f.issue.id)?.recovery?.attempts, 1);
 
+    const failedReview = { ...task, resolution: { text: '重试', images: [], names: [] },
+      resolutionReceipt: { status: 'failed', failure: '原会话仍在运行', queuedAt: firstAt } };
+    f.db.sqlite.prepare('UPDATE automation_patrol_tasks SET data=? WHERE issue_id=?')
+      .run(JSON.stringify(failedReview), f.issue.id);
+
     f.advance(1_000);
     await f.tick();
     task = f.service.task('team', f.issue.id)!;
     assert.equal(f.workTurns, 2);
+    assert.equal(task.resolution, undefined, '退避到期后不得重放失败的复核');
+    assert.equal(task.resolutionReceipt?.failure, '原会话仍在运行');
     assert.equal(task.recovery?.attempts, 2);
     assert.equal(task.recovery?.first.at, firstAt, '原始失败必须保留');
     assert.notEqual(task.recovery?.last.at, firstAt, '最近一次失败必须更新');

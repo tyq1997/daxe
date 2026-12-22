@@ -209,7 +209,7 @@ export async function forward(config, path, body, fetchImpl = fetch) {
     // A mobile worker can return to the LAN while the cloud is disconnected.
     if (lan.length && !triedLan) {
       for (const origin of lan) {
-        try { return await send(origin, true, 1800); } catch {}
+        try { return await send(origin, true, 1800); } catch { /* Try the next LAN address. */ }
       }
     }
     throw error;
@@ -723,8 +723,24 @@ async function ensureRemoteGitCredential(config, remoteUrl) {
   }
 }
 
-async function prepareRemoteWorktree(remoteGit) {
-  const root = join(homedir(), '.dsh', 'daxe-patrol');
+// Retry only transport failures, without changing global Git settings or TLS trust.
+export async function transferGit(args, options, git = runGit, wait = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // A lost push acknowledgement may already have updated the remote.
+      const retryArgs = args[0] === 'push' ? args.filter(arg => arg !== '--force') : args;
+      return await git(attempt ? ['-c', 'http.version=HTTP/1.1', ...retryArgs] : args, options);
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      if (attempt >= 2 || /certificate|authentication|403|401|permission denied/i.test(message) ||
+          !/TLS connect error|unexpected eof|early EOF|connection (?:was )?reset|recv failure|SSL_ERROR_SYSCALL|remote end hung up|curl (?:18|28|35|52|55|56|92)\b|timed out|could not resolve host/i.test(message)) throw error;
+      await wait(1000 * 3 ** attempt);
+    }
+  }
+}
+
+export async function prepareRemoteWorktree(remoteGit, { root = join(homedir(), '.dsh', 'daxe-patrol') } = {}) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(remoteGit.base)) throw Error('远端 Git 基线必须是完整提交 ID');
   const repoKey = createHash('sha256').update(remoteGit.remoteUrl).digest('hex').slice(0, 12);
   const repoDir = join(root, 'repos', repoKey);
   const branchSlug = remoteGit.branch.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 80);
@@ -733,20 +749,21 @@ async function prepareRemoteWorktree(remoteGit) {
   mkdirSync(join(root, 'worktrees'), { recursive: true });
   await withRepoLock(repoKey, async () => {
     if (!existsSync(join(repoDir, '.git'))) {
-      await runGit(['clone', '--no-tags', remoteGit.remoteUrl, repoDir], { timeoutMs: 600000 });
+      await transferGit(['clone', '--no-tags', '--', remoteGit.remoteUrl, repoDir], { timeoutMs: 600000 });
     } else {
-      await runGit(['remote', 'set-url', 'origin', remoteGit.remoteUrl], { cwd: repoDir }).catch(() => {});
-      await runGit(['fetch', '--no-tags', 'origin'], { cwd: repoDir, timeoutMs: 300000 });
+      await runGit(['remote', 'set-url', 'origin', remoteGit.remoteUrl], { cwd: repoDir });
     }
-    const hasBase = await runGit(['cat-file', '-e', `${remoteGit.base}^{commit}`], { cwd: repoDir }).then(() => true, () => false);
-    if (!hasBase) {
-      await runGit(['fetch', '--no-tags', 'origin', remoteGit.base], { cwd: repoDir, timeoutMs: 300000 }).catch(() => {});
+    const hasBase = () => runGit(['cat-file', '-e', remoteGit.base + '^{commit}'], { cwd: repoDir }).then(() => true, () => false);
+    if (!await hasBase()) {
+      await transferGit(['fetch', '--no-tags', 'origin'], { cwd: repoDir, timeoutMs: 300000 });
+      if (!await hasBase()) {
+        await transferGit(['fetch', '--no-tags', 'origin', remoteGit.base], { cwd: repoDir, timeoutMs: 300000 });
+        if (!await hasBase()) throw Error('远端 Git 仓库缺少指定基线 ' + remoteGit.base);
+      }
     }
     if (!existsSync(worktreeDir)) {
       await runGit(['worktree', 'prune'], { cwd: repoDir }).catch(() => {});
-      const ref = (await runGit(['cat-file', '-e', `${remoteGit.base}^{commit}`], { cwd: repoDir }).then(() => true, () => false))
-        ? remoteGit.base : 'origin/dev';
-      await runGit(['worktree', 'add', '-B', remoteGit.branch, worktreeDir, ref], { cwd: repoDir, timeoutMs: 120000 });
+      await runGit(['worktree', 'add', '-B', remoteGit.branch, worktreeDir, remoteGit.base], { cwd: repoDir, timeoutMs: 120000 });
     } else {
       await runGit(['checkout', '-B', remoteGit.branch], { cwd: worktreeDir }).catch(() => {});
     }
@@ -758,7 +775,7 @@ async function pushRemoteWorktree(worktreeDir, remoteGit) {
   if (!worktreeDir || !remoteGit?.branch) return;
   const head = await runGit(['rev-parse', 'HEAD'], { cwd: worktreeDir }).catch(() => '');
   if (!head || head === remoteGit.base) return;
-  await runGit(['push', '-u', 'origin', `HEAD:refs/heads/${remoteGit.branch}`, '--force'], { cwd: worktreeDir, timeoutMs: 180000 });
+  await transferGit(['push', '-u', 'origin', `HEAD:refs/heads/${remoteGit.branch}`, '--force'], { cwd: worktreeDir, timeoutMs: 180000 });
 }
 
 function extractDshProgress(events, requestId, steered = new Set()) {
@@ -905,8 +922,25 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
         const waitTimeout = AbortSignal.timeout(remaining + 15000);
         try {
           signal?.throwIfAborted();
-          result = await controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining },
+          // Some native wait implementations ignore the abort signal or return
+          // a normal idle result on abort. Always reach the RPC ownership check.
+          const waiting = controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining },
             signal ? AbortSignal.any([signal, waitTimeout]) : waitTimeout);
+          if (!signal) result = await waiting;
+          else {
+            let onStop;
+            const stopped = new Promise((_, reject) => {
+              onStop = () => reject(signal.reason);
+              signal.addEventListener('abort', onStop, { once: true });
+              if (signal.aborted) onStop();
+            });
+            try {
+              result = await Promise.race([waiting, stopped]);
+              signal.throwIfAborted();
+            } finally {
+              signal.removeEventListener('abort', onStop);
+            }
+          }
         } catch (error) {
           if (!signal?.aborted) throw error;
           // DSH cancels a session, so verify the latest live RPC before touching it.

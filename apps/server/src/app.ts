@@ -2035,6 +2035,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       : null;
   if (env['DAEX_ENABLE_LOCAL_MCP'] === '1') {
     registerLocalMcpRoutes(app, {
+      runs: () => getRunService(),
       patrol: () => getPatrol(),
       delegation: getMcpDelegation,
       onConnect: seedMcpDelegationMemory,
@@ -2394,7 +2395,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         memoryConnections.assertAllowed({ id: agent.id, teamId }, { write: true });
       } else if (write) throw appError('FORBIDDEN', '当前会话没有可写入的团队记忆连接');
 
-      const delegationTools = teamId ? ['list_agents', 'list_agent_models', 'list_agent_sessions', 'read_agent_session', 'dispatch_issue_to_agent'] : [];
+      const delegationTools = teamId ? [
+        'list_agents', 'list_agent_models', 'list_agent_sessions', 'read_agent_session', 'dispatch_issue_to_agent',
+        'get_dispatch_status', 'list_runs', 'get_run', 'list_run_events', 'cancel_run',
+        'list_patrol_tasks', 'get_patrol_status', 'list_patrol_blockers', 'list_patrol_logs',
+        'get_patrol_health', 'get_patrol_queue', 'scan_patrol', 'rename_patrol', 'set_patrol_archived',
+        'create_patrol_task', 'update_patrol_capacity', 'set_patrol_enabled', 'resolve_patrol_blocker',
+        'run_patrol_blocker_action', 'cancel_patrol_execution', 'stop_failed_patrol_review',
+      ] : [];
       if (supportsNativeMemory && !teamMemory && !delegationTools.length) return;
       const tools = supportsNativeMemory
         ? [...delegationTools, ...(teamMemory ? ['search_team_memory', ...(write ? ['save_team_memory'] : [])] : [])]

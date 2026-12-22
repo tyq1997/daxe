@@ -1484,6 +1484,7 @@ export async function waitForRemoteChatOutbox(
   agentId: string,
   outboxId: string,
   options: {
+    stopSessionOnAbort?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
     pollMs?: number;
@@ -1507,6 +1508,7 @@ export async function waitForRemoteChatOutbox(
   );
   while (true) {
     if (options.signal?.aborted) {
+      if (options.stopSessionOnAbort) stopRemoteChat(db, agentId, options.stopSessionOnAbort, outboxId);
       db.sqlite.prepare(
         `UPDATE remote_chat_outbox SET status = 'failed', error = '已取消', updated_at = ?
          WHERE id = ? AND agent_id = ? AND status = 'pending'`,
@@ -1546,6 +1548,7 @@ export async function waitForRemoteChatOutbox(
       throw new Error(row.error?.trim() || '远程智能体执行失败');
     }
     if (Date.now() >= deadline) {
+      if (options.stopSessionOnAbort) stopRemoteChat(db, agentId, options.stopSessionOnAbort, outboxId);
       throw new Error('等待远程智能体回复超时');
     }
     await new Promise<void>((resolve) => {
@@ -1815,6 +1818,7 @@ export class RemoteWorkerChat {
     }
     // 轮巡/同步调用方显式要求等待回执时，阻塞等待远端桥接执行完成并回传正文。
     const { reply, streamedText } = await waitForRemoteChatOutbox(this.db, this.agent.id, outboxId, {
+      stopSessionOnAbort: input.stopRemoteOnAbort ? sessionId : undefined,
       signal: input.signal,
       timeoutMs: input.timeoutMs,
       onAccepted: input.onAccepted,

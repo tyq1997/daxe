@@ -14,13 +14,26 @@ import { Settings, type Runner } from './contracts.ts';
 import { executionChoices } from './executor-selection.ts';
 import type { PatrolExecution } from './execution.ts';
 import {
-  LineHealthRegistry, decideWorkBuddyQuotaFallback, decideWorkBuddyRoute,
+  LineHealthRegistry, classifyProfileFailure, decideWorkBuddyQuotaFallback, decideWorkBuddyRoute,
   extractQuotaResetAt, lineId, maskAccountRef, maskedLineLabel, parseModelRoute,
   summarizeQuotaStatus, type LineKey,
 } from './line-health.ts';
 import { registerPatrolRoutes } from './routes.ts';
 import { PatrolService } from './service.ts';
 import { fixtureMetrics } from './capacity-fixture.test-support.ts';
+import { classifyBlockerCategory } from './blocker-attribution.ts';
+
+test('Git TLS 中断只重试仓库操作，不影响共用模型的其他任务', () => {
+  const registry = new LineHealthRegistry({ now: () => new Date() });
+  for (const reason of ['TLS connect error: unexpected eof while reading', 'Recv failure: Connection was reset']) {
+    const error = new Error("fatal: unable to access 'https://example.org/demo.git/': " + reason);
+    assert.equal(registry.recordFailure(key(), error), undefined);
+    assert.equal(classifyProfileFailure(error).fault, null);
+    assert.equal(classifyProfileFailure(error).classified.code, 'network-transient');
+    assert.equal(classifyBlockerCategory({ reason: error.message }), 'git_repository');
+  }
+  assert.equal(registry.recordFailure(key(), Error('fetch failed: ECONNRESET'))?.code, 'network-transient');
+});
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

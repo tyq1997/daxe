@@ -239,7 +239,7 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
       const archived = new Set(service.configuredPatrols(true).filter(item => item.teamId === teamId).map(item => item.id));
       return { id: null, settings: null, name: '', nextAt: null, projects: service.projects(teamId),
         milestones: service.milestones(teamId), tasks: service.tasks(teamId).filter(task => !task.patrolId || !archived.has(task.patrolId)).map(task =>
-          taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId))),
+          taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId), service.remotePending(task))),
         ...service.logPage(teamId) };
     }
     const config = service.config(patrolId);
@@ -253,7 +253,7 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
       version: control.version, state: control.state, waitingForComputer: control.waitingForComputer, lease: control.lease,
       commands: control.commands, latestCommand: control.latestCommand,
       projects: service.projects(patrolId), milestones: service.milestones(patrolId),
-      tasks: localTasks.length ? localTasks.map((task) => taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId)))
+      tasks: localTasks.length ? localTasks.map((task) => taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId), service.remotePending(task)))
         : remote?.tasks ?? [],
       signals: service.signals(patrolId), health: service.lineHealth(patrolId), quota: service.quotaStatus(patrolId),
       finalVerification: config && deps.desktop(request) ? service.finalVerification(config, localTasks) : undefined,
@@ -399,7 +399,7 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
     const remote = localTasks.length || !patrol ? null : service.remoteReport(patrolId);
     const patrolItems = localTasks.length
       ? localTasks.filter((task) => task.phase !== 'done')
-        .map((task) => taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId)))
+        .map((task) => taskSummary(task, service.isProcessing(task.issueId), service.isVerifying(task.issueId), service.remotePending(task)))
       : (remote?.tasks ?? []).filter((task) => task.phase !== 'done');
     const config = patrol ? service.config(patrolId) : null;
     const scopeIds = config ? new Set(service.scopeIssues(patrolId, config.settings).map(({ issueId }) => issueId)) : null;

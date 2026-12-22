@@ -40,6 +40,7 @@ export interface LocalMcpOptions {
   dispatcher?: () => DispatcherService;
   delegation?: () => McpDelegation;
   patrol?: BusinessToolDeps['patrol'];
+  runs?: BusinessToolDeps['runs'];
   onConnect?: (identity: McpIdentity) => void;
   memory?: () => MemoryBackend;
   /** TAN-11026：官方 MCP 的团队记忆工具按 Agent 绑定状态放行，并取独立来源身份。 */
@@ -369,6 +370,7 @@ export function registerLocalMcpRoutes(app: FastifyInstance, options: LocalMcpOp
         db: options.db,
         delegation: options.delegation,
         patrol: options.patrol,
+        runs: options.runs,
         identity: () => actor,
         guard: (name, args, run, recheck) => guarded(name, run, recheck)(args),
       });

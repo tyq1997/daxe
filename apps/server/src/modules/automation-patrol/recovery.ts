@@ -113,6 +113,14 @@ function textOf(error: unknown): string {
   try { return String(error); } catch { return ''; }
 }
 
+/** A remote worktree failure precedes inference and must not cool down a shared model. */
+export function isGitTransportFailure(error: unknown): boolean {
+  const text = textOf(error);
+  if (/certificate|authentication failed|\b(?:403|401)\b|permission denied/i.test(text)) return false;
+  return /fatal:\s*unable to access|Git 操作失败（(?:clone|fetch|push|ls-remote)）|git (?:clone|fetch|push|ls-remote)\b|RPC failed.*curl/i.test(text)
+    && /TLS connect error|unexpected eof|early EOF|connection (?:was )?reset|recv failure|SSL_ERROR_SYSCALL|remote end hung up|curl (?:18|28|35|52|55|56|92)\b|timed out|could not resolve host|unexpected disconnect|超时/i.test(text);
+}
+
 function numericWait(value: unknown, unit: 's' | 'ms'): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
     return unit === 's' ? Math.round(value * 1000) : Math.round(value);
@@ -227,6 +235,9 @@ export function classifyFailure(error: unknown, now: Date = new Date()): Failure
   const text = textOf(error);
   let retryAfterMs = retryAfterMsFrom(error, now);
   const structured = failureCodeOf(error);
+  if (!structured && isGitTransportFailure(error)) {
+    return { code: 'network-transient', mode: 'auto', suggestion: '执行设备与 Git 远端连接中断，请检查仓库网络后重试原阶段。' };
+  }
   if (!structured && /(?:dsh desktop host|deepseek harness).{0,100}(?:3758096392|0xe0000008|heap out of memory)\b/i.test(text)) {
     return { code: 'session-interrupted', mode: 'auto',
       suggestion: 'DSH 宿主内存分配失败。检查远程负载及宿主堆使用率，重连后核对原会话和工作树。' };

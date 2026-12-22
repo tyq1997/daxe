@@ -9,7 +9,8 @@ export function patrolPhaseLabel(phase: string): string {
   return PATROL_PHASE_LABEL[phase] ?? phase;
 }
 
-export function patrolTaskStatusLabel(task: Pick<PatrolTask, 'phase' | 'automaticRecovery' | 'mergeRepairing' | 'mergeRepairPending' | 'capacityWait'>): string {
+export function patrolTaskStatusLabel(task: Pick<PatrolTask, 'phase' | 'automaticRecovery' | 'mergeRepairing' | 'mergeRepairPending' | 'capacityWait' | 'remotePending'>): string {
+  if (task.phase === 'working' && task.remotePending) return '待远端领取';
   if (task.capacityWait) return '等待并发名额';
   if (task.phase === 'blocked' && task.automaticRecovery) return '自动恢复中';
   if (task.mergeRepairing) return '返修中';

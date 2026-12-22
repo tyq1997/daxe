@@ -1,5 +1,6 @@
 import type { Blocker, FailureCode } from './contracts.ts';
 import { blockedOutputReason } from './blocked-output.ts';
+import { isGitTransportFailure } from './recovery.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
 
 /**
@@ -150,6 +151,7 @@ function normalizedReason(reason: string) {
 
 export function classifyBlockerCategory(input: { reason: string; code?: FailureCode | string }): BlockerCategory {
   const text = normalizedReason(input.reason);
+  if (isGitTransportFailure(text)) return 'git_repository';
   if (input.code === 'repository-invalid' || input.code === 'repository-protected' ||
       /(?:找到|识别到)多个仓库地址|(?:'origin'|origin) does not appear to be a git repository|no such remote.{0,6}origin|^Git 操作失败（(?:clone|fetch|fsck|remote)）/i.test(text)) return 'git_repository';
   for (const rule of CATEGORY_RULES) {
@@ -210,6 +212,8 @@ function summaryFor(category: BlockerCategory, reason: string) {
     case 'baseline_failure':
       return `代码已通过本事项验证，但合并前仓库基线验证失败${/lint/i.test(text) ? '（既有 lint 错误）' : ''}，需要先修复基线再合入。`;
     case 'git_repository':
+      if (isGitTransportFailure(text))
+        return '执行设备与 Git 仓库的连接中断。请检查该设备到仓库的网络并重试原阶段。';
       if (/(?:找到|识别到)多个仓库地址/.test(text))
         return '项目资料包含多个候选仓库。请在轮巡配置选择明确的目标仓库，再提交恢复说明。';
       if (/origin.*(?:does not appear|缺失)|no such remote|not a git repository/i.test(text))

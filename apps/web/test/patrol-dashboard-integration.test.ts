@@ -553,6 +553,26 @@ test('TAN-11168：空数据与失联兜底，刷新失败保留最后可用数�
   }
 });
 
+test('云端实际领取前等待，领取后才显示执行中', async (t) => {
+  const { window } = setupDom(t);
+  const container = window.document.querySelector<HTMLElement>('#root')!;
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(container);
+  const issue = { issueId: 'i', identifier: 'AND-1', title: '测试', state: 'in_progress', projectId: 'p', projectName: '项目' };
+  try {
+    for (const remotePending of [true, false]) {
+      const patrol = { id: 'patrol', teamId: 'team', enabled: true,
+        settings: { projects: ['p'], repositories: [], dispatch: { agentId: 'dsh' }, executor: { agentId: 'dsh' }, issueRoutes: [] },
+        tasks: [{ ...issue, phase: 'working', agentId: 'dsh', repairs: 0, remotePending }] };
+      await act(async () => {
+        root.render(createElement(PatrolDashboard, { name: '轮巡', patrol, issues: [issue], agents: {},
+          modelLabel: (id?: string) => id ?? '', loadTimeline: async () => [] } as never));
+      });
+      assert.ok(container.querySelector('.pd-pill-wrap')?.textContent?.includes(remotePending ? '待远端领取' : '执行中'));
+    }
+  } finally { await act(async () => root.unmount()); }
+});
+
 test('TAN-11168：悬停显示时间轴，点击常驻、再点或点外部收起', async (t) => {
   const { window } = setupDom(t);
   const container = window.document.querySelector<HTMLElement>('#root')!;

@@ -18,7 +18,6 @@ import type { PatrolReport, PatrolReportInput } from './report.ts';
 import { PatrolReportStore } from './report-store.ts';
 import { automaticRecovery, taskSummary } from './task-view.ts';
 import { hasBlockedOutput } from './blocked-output.ts';
-import { createNotification } from '../notifications/store.ts';
 import { mergeRepairAttempts } from './merge-repair.ts';
 import { findDuplicateTask } from './duplicate-implementation.ts';
 import type { MemoryRecord } from '../agent-memory/backend.ts';
@@ -467,13 +466,15 @@ export class PatrolService {
     const completed = this.statusKey(config.teamId, 'completed');
     const terminal = new Set(createTeamStateRules(this.deps.db).terminalKeys(config.teamId));
     const activeIssues = issues.filter(({ state }) => state === completed || (state !== 'canceled' && !terminal.has(state)));
-    const byId = new Map((remote?.tasks ?? tasks).map(task => [task.issueId, task] as const));
+    const summaries = remote?.tasks ?? tasks.map(task => ({ ...task, remotePending: this.remotePending(task) }));
+    const byId = new Map(summaries.map(task => [task.issueId, task] as const));
     const counts = { activeCount: 0, blockedCount: 0, doneCount: 0, mergeCount: 0, waitCount: 0 };
     for (const issue of activeIssues) {
       const task = byId.get(issue.issueId);
       const phase = task?.phase;
       if (phase === 'done' || (!phase && issue.state === completed)) counts.doneCount++;
       else if (phase === 'blocked') counts.blockedCount++;
+      else if (task?.remotePending && phase === 'working') counts.waitCount++;
       else if (task && 'capacityWait' in task && task.capacityWait) counts.waitCount++;
       else if (this.isProcessing(issue.issueId) || (task && 'active' in task && task.active)
         || phase === 'working' || phase === 'reviewing' || phase === 'merged') counts.activeCount++;
@@ -508,7 +509,7 @@ export class PatrolService {
     const config = this.config(teamId);
     if (!config) throw appError('NOT_FOUND', '轮巡配置不存在');
     const tasks = this.tasks(teamId).slice(0, 2000)
-      .map((task) => taskSummary(task, this.isProcessing(task.issueId), this.isVerifying(task.issueId)));
+      .map((task) => taskSummary(task, this.isProcessing(task.issueId), this.isVerifying(task.issueId), this.remotePending(task)));
     const logs = this.logs(teamId, logLimit)
       .filter((log) => log.id > afterLogId)
       .reverse()
@@ -1434,6 +1435,11 @@ export class PatrolService {
   }
 
   isProcessing(issueId: string) { return this.active.has(issueId); }
+
+  remotePending(task: Task) {
+    if (task.phase !== 'working' || !task.session || !task.session.id.startsWith('session-remote-')) return false;
+    return remoteTurn(this.deps.db, task.session.agentId, task.session.id, this.now().getTime())?.status === 'pending';
+  }
   isVerifying(issueId: string) { return this.verifyingIssues.has(issueId); }
 
   runningIssues(teamId: string) {
@@ -2841,6 +2847,11 @@ export class PatrolService {
         } else this.recoverBlocked(teamId, issue, task, rules.terminalKeys(teamId));
       }
       if (!task || task.phase === 'done' || (task.phase === 'blocked' && (!task.resolution || task.resolutionReceipt?.failure))) continue;
+      // Older builds resumed work but left the failed advisory request queued.
+      // Retain its receipt and session for diagnostics, never resubmit it on a slot wakeup.
+      if (!task.blocker && task.resolution && task.resolutionReceipt?.failure) {
+        this.update(teamId, task, { resolution: undefined });
+      }
       if (rules.terminalKeys(teamId).includes(issue.state) &&
         (issue.state !== this.statusKey(teamId, 'completed') || !task.head && !task.session)) continue;
       // 事件到达后到真正派发之间可能又发生暂停、范围调整、依赖变化或别的执行入口占位；
@@ -3603,7 +3614,7 @@ export class PatrolService {
     }
     const resume = task.blocker.resume;
     this.update(teamId, task, { phase: resume, blocker: undefined, activity: undefined,
-      autoResolve: attempt, recovery: { ...recovery, nextRetryAt: undefined } });
+      resolution: undefined, autoResolve: attempt, recovery: { ...recovery, nextRetryAt: undefined } });
     this.record(teamId, '按退避自动恢复',
       `[${recovery.code}/${recovery.mode}] 第 ${attempt}/${maxRecoveryAttempts} 次失败后重试，恢复阶段 ${resume}。`, task);
   }

@@ -1,4 +1,5 @@
 import { fetchWithSession } from '../../lib/session-fetch.ts';
+import { currentTeam } from '../../lib/api.ts';
 /** Run 编排前端 API：启动/查询/事件/取消/重试/列表/SSE（同源，带 x-daex-token）。 */
 
 export type RunState = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled';
@@ -51,6 +52,7 @@ export class RunApiError extends Error {
 }
 
 export interface RunApiOptions {
+  teamId?: () => string | null;
   baseUrl?: string;
   token?: () => string | null;
   fetchImpl?: typeof fetch;
@@ -65,10 +67,15 @@ export interface RunStreamHandlers {
 export function createRunApi(options: RunApiOptions = {}) {
   const base = (options.baseUrl ?? '').replace(/\/$/, '');
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const teamHeaders = (): Record<string, string> => {
+    const team = (options.teamId ?? currentTeam)();
+    return team ? { 'x-daex-team': team } : {};
+  };
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers: Record<string, string> = {
       accept: 'application/json',
+      ...teamHeaders(),
       ...(init.headers as Record<string, string> | undefined),
     };
     const token = options.token?.();
@@ -107,7 +114,7 @@ export function createRunApi(options: RunApiOptions = {}) {
       const token = options.token?.();
       return streamRun(
         `${base}/api/runs/${encodeURIComponent(runId)}/stream?after=${after}`,
-        token ? { 'x-daex-token': token } : {},
+        { ...teamHeaders(), ...(token ? { 'x-daex-token': token } : {}) },
         (url, init) => fetchWithSession(String(url), init, { baseUrl: base, fetchImpl }),
         handlers,
       );

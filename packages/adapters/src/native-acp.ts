@@ -98,6 +98,9 @@ const memoryServer = 'daxe_memory';
 const searchTool = 'search_team_memory';
 const saveTool = 'save_team_memory';
 const delegationTools = [
+  'list_runs', 'get_run', 'list_run_events', 'cancel_run', 'get_patrol_health', 'get_patrol_queue',
+  'scan_patrol', 'rename_patrol', 'set_patrol_archived', 'run_patrol_blocker_action',
+  'cancel_patrol_execution', 'stop_failed_patrol_review',
   'list_agents', 'list_agent_models', 'list_agent_sessions', 'read_agent_session',
   'get_dispatch_status', 'get_patrol_status', 'list_patrol_tasks', 'list_patrol_blockers', 'list_patrol_logs',
   'resolve_patrol_blocker', 'create_patrol_task', 'update_patrol_capacity', 'set_patrol_enabled', 'dispatch_issue_to_agent',

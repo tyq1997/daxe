@@ -289,7 +289,14 @@ test('DSH 远端停止只取消本次 RPC，不能终止他人的后续回合', 
       sessionController: {
         state: async () => ({ cursor: 1 }),
         prompt: async () => ({ accepted: true }),
-        wait: async (_, signal) => { abort.abort(); signal.throwIfAborted(); },
+        wait: async (_, signal) => {
+          if (ours) {
+            queueMicrotask(() => abort.abort());
+            return new Promise(() => {}); // Native wait that ignores cancellation.
+          }
+          abort.abort();
+          signal.throwIfAborted();
+        },
         cancel: ({ sessionId }) => { cancelled.push(sessionId); },
       },
       sessionQuery: { observeSession: async () => ({

@@ -122,7 +122,7 @@ export function toast(message: string, kind: 'error' | 'info' = 'error'): void {
  * 页面 origin 读不到；这里再读一次 preload 暴露的 window.__daexDesktop.token 兜底。
  */
 /** 当前团队：登录态统一 ACL 需要 x-daex-team；认证/团队自身/视图路由由各自规则处理。 */
-function currentTeam(): string | null {
+export function currentTeam(): string | null {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage.getItem('daex.currentTeamId');
   } catch {

@@ -729,6 +729,9 @@ export const ANTIGRAVITY_UNSUPPORTED: readonly string[] = [
 
 /** Daxe 侧对 Antigravity 开放的 MCP 工具白名单（enabledTools 用它收敛工具面）。 */
 export const ANTIGRAVITY_MCP_TOOL_ALLOWLIST: readonly string[] = [
+  'list_runs', 'get_run', 'list_run_events', 'cancel_run', 'get_patrol_health', 'get_patrol_queue',
+  'scan_patrol', 'rename_patrol', 'set_patrol_archived', 'run_patrol_blocker_action',
+  'cancel_patrol_execution', 'stop_failed_patrol_review',
   'get_workspace_info',
   'get_daxe_mcp_guide',
   'search_common_memory',
