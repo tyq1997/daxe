@@ -25,20 +25,14 @@ interface AcpInitialize {
 }
 
 export function extractAcpContentText(content: unknown): string {
-  if (!content) return '';
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((item) => {
-        if (!item || typeof item !== 'object') return '';
-        const block = item as { type?: unknown; text?: unknown };
-        return (!block.type || block.type === 'text') && typeof block.text === 'string' ? block.text : '';
-      })
-      .join('');
-  }
-  if (typeof content === 'object') {
-    const block = content as { type?: unknown; text?: unknown };
-    if ((!block.type || block.type === 'text') && typeof block.text === 'string') return block.text;
+  if (Array.isArray(content)) return content.map(extractAcpContentText).join('');
+  if (!content || typeof content !== 'object') return '';
+  const block = content as { type?: unknown; text?: unknown; uri?: unknown; name?: unknown };
+  if ((!block.type || block.type === 'text') && typeof block.text === 'string') return block.text;
+  if (block.type === 'resource_link' && typeof block.uri === 'string' && !/[<>\r\n]/.test(block.uri)) {
+    const label = typeof block.name === 'string' ? block.name.replace(/[[\]\r\n]/g, '') : 'File';
+    return '\n\n[' + label + '](<' + block.uri + '>)\n\n';
   }
   return '';
 }

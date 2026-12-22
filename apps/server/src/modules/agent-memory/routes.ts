@@ -48,6 +48,7 @@ import {
   syncRemoteChatSessions,
 } from '../chat/remote-chat.ts';
 import { markAgentRemotePlatform } from '../agents/service.ts';
+import { acceptRemoteSteer, canReadRemoteSteerFile, pollRemoteSteers } from '../chat/remote-steering.ts';
 import { localMemoryKinds, type discoverLocalMemory } from './local-sources.ts';
 import { LibraryToolFields, resolveLibraryToolScope } from './library-scope.ts';
 
@@ -882,6 +883,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       bridgeVersion: z.literal(2).optional(),
       busy: z.boolean().optional(),
       acceptsImages: z.boolean().optional(),
+      steerReady: z.array(z.object({ id: Id, token: z.string().uuid() })).max(100).optional(),
       maxMessages: z.number().int().min(1).max(100).optional(),
       resources: RemoteLoad.optional(),
       activeSessionIds: z.array(z.string().trim().min(1).max(160)).max(200).optional(),
@@ -918,11 +920,13 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       stagger: legacyDsh,
     });
     Object.assign(directiveFields, remoteStopDirectives(db, agent.id));
+    if (poll.steerReady) Object.assign(directiveFields, { steers: pollRemoteSteers(db, agent.id, poll.steerReady) });
     if (!claimedList.length) return { ok: true, message: null, messages: [], ...directiveFields };
     const attachments = new ChatAttachments(db.path, agent.id);
     const messages: Array<Record<string, unknown>> = [];
     for (const claimed of claimedList) {
-      const { imageIds, ...message } = claimed;
+      const { imageIds, nonInteractive, ...rawMessage } = claimed;
+      const message = { ...rawMessage, ...(poll.steerReady && !nonInteractive ? { liveSteer: true } : {}) };
       if (!imageIds.length) {
         messages.push(message);
         continue;
@@ -961,6 +965,21 @@ const RemoteHeartbeatSchema = z.object({
   stage: z.string().trim().max(64).optional(),
   detail: z.string().trim().max(400).optional(),
 }).passthrough();
+
+  app.post(`${workerRoot}/chat/steer-reply`, async request => {
+    const agent = worker(request);
+    const input = parseInput(z.object({ id: z.string().uuid(), token: z.string().uuid(),
+      outcome: z.enum(['accepted','rejected','unknown']) }).strict(), request.body);
+    return acceptRemoteSteer(deps.db(), agent.id, input.id, input.token, input.outcome);
+  });
+
+  app.post(`${workerRoot}/chat/steer-file`, async request => {
+    const agent = worker(request);
+    const input = parseInput(z.object({ id: z.string().uuid(), token: z.string().uuid(),
+      fileId: z.string().uuid(), offset: z.number().int().min(0).max(50 * 1024 * 1024) }).strict(), request.body);
+    if (!canReadRemoteSteerFile(deps.db(), agent.id, input.id, input.token, input.fileId)) throw appError('FORBIDDEN', '远程插话附件未授权或已失效');
+    return new ChatAttachments(deps.db().path, agent.id).readPart(input.fileId, input.offset);
+  });
 
   app.post(`${workerRoot}/chat/heartbeat`, async (request) => {
     const agent = worker(request);

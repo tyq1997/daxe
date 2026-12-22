@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, open, readFile, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
@@ -7,6 +7,8 @@ import type { NativeChatImage } from '@daex/adapters';
 import { appError } from '../../http/errors.ts';
 import { classifyKind, extractText } from '../kb/extract.ts';
 
+const outputSecret = randomBytes(32);
+export const outputRevision = createHash('sha256').update(outputSecret).digest('hex');
 const MAX_BYTES = 50 * 1024 * 1024;
 const IMAGE_TYPES = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.webp', 'image/webp'], ['.gif', 'image/gif']]);
 const VIDEO_TYPES = new Map([
@@ -55,7 +57,7 @@ export class ChatAttachments {
     }
   }
 
-  async prepare(prompt: string, uploads: Upload[], localVideoAccess = true, allowLocalReferences = false) {
+  async prepare(prompt: string, uploads: Upload[], localVideoAccess = true, allowLocalReferences = false, remoteFileTransfer = false) {
     const files = await Promise.all(uploads.map(async upload => {
       const { name } = upload;
       const ext = extname(name).toLowerCase();
@@ -81,7 +83,7 @@ export class ChatAttachments {
         throw appError('VALIDATION_ERROR', '图片扩展名与实际格式不一致');
       }
       const video = VIDEO_TYPES.get(ext);
-      if (!image && !video && classifyKind(name) === 'unsupported') throw appError('VALIDATION_ERROR', `暂不支持读取 ${name}`);
+      if (!image && !video && classifyKind(name) === 'unsupported' && !localVideoAccess && !remoteFileTransfer) throw appError('VALIDATION_ERROR', `暂不支持读取 ${name}`);
       return { name, bytes, localPath: undefined, type: image ?? video ?? 'application/octet-stream' };
     }));
     let text = prompt || '请读取我附上的文件或图片。';
@@ -104,18 +106,23 @@ export class ChatAttachments {
       } else if (file.bytes && file.type.startsWith('image/')) {
         imagePaths.push(path);
         images.push({ id, name: file.name, mimeType: file.type, data: file.bytes.toString('base64') });
+        if (localVideoAccess) content = '本机图片文件路径（JSON）：' + JSON.stringify(path);
       } else if (file.type.startsWith('video/')) {
         content = localVideoAccess
           ? '视频文件已保存于本机：' + path + '\n可使用本机文件读取或视频处理工具分析该文件。'
-          : '视频附件已保存到 Daxe 主机。当前远程智能体尚不支持视频文件传输，请告知用户此限制。';
+          : remoteFileTransfer ? '视频原文件将随本轮插话传输至远端。' : '视频附件已保存到 Daxe 主机。当前远程智能体尚不支持视频文件传输，请告知用户此限制。';
       } else if (file.bytes) {
-        const parsed = await extractText(path);
-        if (!parsed.text.trim() || (parsed.kind === 'text' && file.bytes.includes(0))) {
-          throw appError('VALIDATION_ERROR', `${file.name} 没有可读取的文本`);
+        const parsed = await extractText(path).catch(() => undefined);
+        const readable = parsed?.text.trim() && !(parsed.kind === 'text' && file.bytes.includes(0));
+        if (!readable && !localVideoAccess && !remoteFileTransfer) throw appError('VALIDATION_ERROR', file.name + ' 无法由远程智能体读取');
+        if (localVideoAccess) content = '本机附件文件路径（JSON 字符串）：' + JSON.stringify(path) + '\n';
+        if (readable && parsed) {
+          const excerpt = parsed.text.slice(0, remaining);
+          remaining -= excerpt.length;
+          content += excerpt;
+          if (excerpt.length < parsed.text.length) content += '\n[文件内容达到本轮读取上限，已截断]';
         }
-        content = parsed.text.slice(0, remaining);
-        remaining -= content.length;
-        if (content.length < parsed.text.length) content += '\n[文件内容达到本轮读取上限，已截断]';
+
       }
       const meta = { id, name: file.name, type: file.type, ...(file.localPath ? { localPath: file.localPath } : {}) };
       await writeFile(join(dir, 'meta.json'), JSON.stringify(meta), { flag: 'wx' });
@@ -180,6 +187,88 @@ export class ChatAttachments {
     }
     return { content, ...(attachments.length ? { attachments } : {}),
       ...(missingImages ? { missingImages } : {}) };
+  }
+
+  /** Assistant output links and structured native artifact events are local desktop capabilities.
+   * Sign canonical paths so the download endpoint cannot be used to invent arbitrary file references.
+   */
+  async outputs(content: string, paths: string[] = []) {
+    const candidates = new Set(paths);
+    // Ignore fenced example code, preserve the original Markdown link in the answer.
+    const prose = content.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '');
+    for (const match of prose.matchAll(/!?\[[^\]\n]*\]\((<[^>\n]+>|[^)\n]+)\)/g)) {
+      const raw = match[1]!.replace(/^<|>$/g, '');
+      if (/#L\d+(?:-L?\d+)?$/i.test(raw)) continue;
+      candidates.add(raw);
+    }
+    for (const match of prose.matchAll(/`([^`\n]+)`/g)) {
+      const path = match[1]!;
+      const ext = extname(path).toLowerCase();
+      if (IMAGE_TYPES.has(ext) || VIDEO_TYPES.has(ext) || /^(?:\.pdf|\.docx?|\.xlsx?|\.pptx?|\.zip|\.7z|\.csv|\.txt|\.md|\.json)$/.test(ext)) candidates.add(path);
+    }
+    const items: Array<{ name: string; type: string; url: string; output: boolean; size: number; outputPath: string }> = [];
+    const seen = new Set<string>();
+    for (let raw of [...candidates].slice(0, 40)) {
+      raw = raw.replace(/^file:\/\/(?:localhost(?=\/))?/i, '').replace(/^sandbox:/i, '');
+      try { raw = decodeURIComponent(raw); } catch { /* literal percent */ }
+      if (process.platform === 'win32') raw = raw.replace(/^\/(?=[A-Za-z]:\/)/, '');
+      if (!isAbsolute(raw) || /^[\\/]{2}/.test(raw) || raw.includes('\0')) continue;
+      try {
+        const path = await realpath(raw);
+        if (/^[\\/]{2}/.test(path) || seen.has(path)) continue;
+        const info = await stat(path);
+        if (!info.isFile()) continue;
+        const ext = extname(path).toLowerCase();
+        if (!ext) continue;
+        const type = IMAGE_TYPES.get(ext) ?? VIDEO_TYPES.get(ext) ?? 'application/octet-stream';
+        if (type.startsWith('image/')) {
+          const handle = await open(path, 'r');
+          try {
+            const header = Buffer.alloc(12);
+            await handle.read(header, 0, header.length, 0);
+            if (TYPE_BY_MAGIC(header) !== type) continue;
+          } finally { await handle.close(); }
+        }
+        seen.add(path);
+        const signature = this.signOutput(path);
+        items.push({ name: basename(path), type, size: info.size, output: true, outputPath: path,
+          url: `${this.base}/output-file?path=${encodeURIComponent(path)}&signature=${signature}` });
+      } catch { /* Missing or inaccessible output: keep the original message/link. */ }
+    }
+    return items;
+  }
+
+  private signOutput(path: string) {
+    return createHmac('sha256', outputSecret).update(this.root).update('\0').update(path).digest('hex');
+  }
+
+  async outputFile(path: string, signature: string) {
+    if (!/^[a-f0-9]{64}$/.test(signature) ||
+        !timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(this.signOutput(path), 'hex'))) {
+      throw appError('NOT_FOUND', '文件链接已失效，请刷新会话');
+    }
+    try {
+      const resolved = await realpath(path);
+      if (resolved !== path) throw new Error('文件路径已改变');
+      const info = await stat(path);
+      if (!info.isFile()) throw new Error('文件不存在');
+      const ext = extname(path).toLowerCase();
+      const type = IMAGE_TYPES.get(ext) ?? VIDEO_TYPES.get(ext) ?? 'application/octet-stream';
+      return { path, size: info.size, name: basename(path), type };
+    } catch { throw appError('NOT_FOUND', '无法打开智能体生成的文件'); }
+  }
+
+  async readPart(id: string, offset: number) {
+    const { meta, path } = await this.entry(id);
+    if (meta.localPath) throw appError('FORBIDDEN', '本机文件引用无法远程读取');
+    const handle = await open(path, 'r');
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || offset > info.size) throw appError('VALIDATION_ERROR', '无效附件偏移');
+      const data = Buffer.alloc(Math.min(1024 * 1024, info.size - offset));
+      const { bytesRead } = await handle.read(data, 0, data.length, offset);
+      return { data: data.subarray(0, bytesRead).toString('base64'), size: info.size, offset, eof: offset + bytesRead === info.size };
+    } finally { await handle.close(); }
   }
 
   async read(id: string) {

@@ -7,6 +7,7 @@ import type { NativeChatSummary, NativeChatTurn } from '@daex/adapters';
 const Descriptor = z.object({
   version: z.literal(1),
   imagePrompts: z.boolean().optional(),
+  steerPrompts: z.boolean().optional(),
   port: z.number().int().min(1024).max(65535),
   token: z.string().regex(/^[0-9a-f]{64}$/),
 });
@@ -20,7 +21,7 @@ export class DshDesktopBridge {
     this.home = home;
   }
 
-  private async request(descriptor: z.infer<typeof Descriptor>, endpoint: 'state' | 'prompt',
+  private async request(descriptor: z.infer<typeof Descriptor>, endpoint: 'state' | 'prompt' | 'steer',
     session: NativeChatSummary, body: object, signal: AbortSignal) {
     return fetch('http://127.0.0.1:' + descriptor.port + '/' + endpoint, {
       method: 'POST', redirect: 'error', signal, headers: {
@@ -41,6 +42,18 @@ export class DshDesktopBridge {
     } catch {
       return null;
     }
+  }
+
+  async steer(session: NativeChatSummary, text: string, media?: Pick<NativeChatTurn, 'images'>): Promise<boolean> {
+    const bridge = await this.find(session);
+    if (!bridge?.state.running || !bridge.descriptor.steerPrompts) return false;
+    const images = media?.images?.map(({ name, mimeType, data }) => ({ name, mediaType: mimeType, data }));
+    const response = await this.request(bridge.descriptor, 'steer', session,
+      { text, images, requestId: randomUUID() }, AbortSignal.timeout(30_000));
+    if (response.status === 404 || response.status === 409 || response.status === 400) return false;
+    const receipt = Accepted.parse(await response.json());
+    if (!response.ok || receipt.sessionId !== session.id) throw new Error('Missing DSH steer receipt');
+    return true;
   }
 
   async send(descriptor: z.infer<typeof Descriptor>, session: NativeChatSummary, turn: NativeChatTurn) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { ChatAttachments } from './attachments.ts';
 import { RemoteWorkerChat, chatBridgeReady } from './remote-chat.ts';
-import { registerTurnDecisions, runTurn, readSession, resourceSampler } from './dsh-remote-bridge.mjs';
+import { createRemoteSteerInbox, registerTurnDecisions, runTurn, readSession, resourceSampler } from './dsh-remote-bridge.mjs';
 
 test('DSH 负载采样覆盖 32GB 主机堆压、CPU、恢复滞回和弹性增量', () => {
   const sample = resourceSampler();
@@ -197,6 +197,81 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
   assert.equal(modelMsg.model, 'deepseek-reasoner');
   assert.equal(modelMsg.effort, 'high');
   await worker('chat/reply', { id: modelMsg.id, sessionId: modelMsg.sessionId, reply: '模型已切换回复' });
+
+  // Keep an original native turn open while the device has no free slots.
+  // The normal outbox must remain unchanged and the user must receive a real
+  // native acknowledgement before the original reply finishes.
+  await send('working');
+  const liveMessage = (await worker('chat/poll', { bridgeVersion: 2, steerReady: [] })).message;
+  assert.equal(liveMessage.liveSteer, true);
+  const inbox = createRemoteSteerInbox();
+  let finishNative;
+  const nativeWait = new Promise(resolve => { finishNative = resolve; });
+  const observed = [];
+  const nativePrompts = [];
+  const video = Buffer.alloc(1024 * 1024 + 13, 45);
+  const document = Buffer.from('PK\x03\x04test document');
+  const liveCtx = {
+    sessionController: {
+      async state() { return { running: true, cursor: 0 }; },
+      async prompt({ mode, requestId, content, sessionId }) {
+        assert.equal(sessionId, nativeId);
+        nativePrompts.push({ mode, content });
+        if (mode === 'steer') {
+          assert.equal(content[1].data, png);
+          const paths = [...content[0].text.matchAll(/远端原文件路径（JSON）：([^\n]+)/g)].map(match => JSON.parse(match[1]));
+          assert.deepEqual(readFileSync(paths[1]), video);
+          assert.deepEqual(readFileSync(paths[2]), document);
+        }
+        observed.push({ type: 'user/message', data: { source: { kind: 'user', rpcId: requestId }, content } });
+        return { accepted: true };
+      },
+      async wait() { return nativeWait; },
+    },
+    sessionQuery: { async observeSession() { return { events: observed, [Symbol.dispose]() {} }; } },
+  };
+  const running = runTurn(liveCtx, liveMessage, undefined, undefined, undefined, undefined,
+    steer => inbox.register(liveMessage.id, steer));
+  while (!inbox.ready().length) await new Promise(resolve => setTimeout(resolve, 5));
+  const busyPoll = () => worker('chat/poll', { bridgeVersion: 2, busy: true, steerReady: inbox.ready(), activeSessionIds: [session.id] });
+  await busyPoll();
+  const snapshot = await provider.read(session.id);
+  assert.equal(snapshot.remoteSteerToken, inbox.ready()[0].token);
+  const steer = post('/api/chat/native/' + agent.id + '/sessions/' + session.id + '/steer', {
+    turnId: liveMessage.id, remoteToken: snapshot.remoteSteerToken, text: 'live steer',
+    attachments: [{ name: 'live.png', base64: png }, { name: 'live.mp4', base64: video.toString('base64') },
+      { name: 'live.xlsx', base64: document.toString('base64') }],
+  });
+  let commands;
+  for (let i = 0; i < 200; i++) {
+    const result = await busyPoll();
+    assert.equal(result.message, null);
+    if (result.steers.length) { commands = result.steers; break; }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(commands?.length, 1);
+  const command = commands[0];
+  const denied = await app.inject({ method: 'POST', url: '/api/agent-worker/chat/steer-file', headers,
+    payload: { id: command.id, token: command.token, fileId: '11111111-1111-4111-8111-111111111111', offset: 0 } });
+  assert.equal(denied.statusCode, 403);
+  inbox.receive(commands, worker);
+  inbox.receive(commands, worker);
+  const receipt = await steer;
+  assert.equal(receipt.accepted, true);
+  assert.equal(receipt.items.length, 3);
+  assert.deepEqual(nativePrompts.map(row => row.mode), ['queue', 'steer']);
+  assert.equal((await provider.read(session.id)).busy, true);
+  assert.equal((await provider.read(session.id)).hasQueuedMessages, false);
+  assert.equal((await provider.read(session.id)).messages.filter(row => row.content.startsWith('live steer')).length, 1);
+  observed.push({ type: 'assistant/message', seq: 123, data: { message: { content: [{ type: 'text', text: 'steered reply' }] } } });
+  finishNative({ reason: 'idle' });
+  const liveReply = await running;
+  await inbox.close(liveMessage.id);
+  await worker('chat/reply', { id: liveMessage.id, sessionId: session.id, ...liveReply });
+  assert.equal((await provider.read(session.id)).remoteSteerToken, undefined);
+  assert.deepEqual(await post('/api/chat/native/' + agent.id + '/sessions/' + session.id + '/steer', {
+    turnId: liveMessage.id, remoteToken: snapshot.remoteSteerToken, text: 'late',
+  }), { accepted: false });
 
   db.sqlite.exec("UPDATE remote_chat_presence SET last_poll='2000-01-01'");
   assert.equal(chatBridgeReady(db, agent.id), false);

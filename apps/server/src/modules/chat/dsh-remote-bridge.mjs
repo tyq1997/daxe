@@ -8,6 +8,122 @@ import { join } from 'node:path';
 import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto';
 import { createServer } from 'node:http';
 
+// BEGIN REMOTE STEER SHARED
+/** Shared by the standalone remote bridge bundles. See scripts/sync-bridge-steering.mjs. */
+export function createRemoteSteerInbox() {
+  const turns = new Map();
+  const deliveries = new Map();
+  return {
+    ready() { return [...turns].map(([id, turn]) => ({ id, token: turn.token })); },
+    register(id, steer) {
+      const turn = { token: randomUUID(), steer, files: [], active: true };
+      turns.set(id, turn);
+    },
+    async close(id) {
+      const turn = turns.get(id);
+      if (!turn) return;
+      turn.active = false;
+      turns.delete(id);
+      const fs = await import('node:fs/promises');
+      await Promise.allSettled(turn.files.map(dir => fs.rm(dir, { recursive: true, force: true })));
+    },
+    receive(commands, send, warn = () => {}) {
+      const now = Date.now();
+      for (const [id, entry] of deliveries) if (entry.outcome && now - entry.at > 10 * 60_000) deliveries.delete(id);
+      for (const command of Array.isArray(commands) ? commands : []) {
+        if (!command?.id || !command.parentId || !command.token || typeof command.text !== 'string') continue;
+        if (deliveries.has(command.id)) continue;
+        const entry = { at: now, id: command.id, token: command.token, outcome: null, sending: false, sent: false };
+        deliveries.set(command.id, entry);
+        void (async () => {
+          const turn = turns.get(command.parentId);
+          if (!turn || turn.token !== command.token) { entry.outcome = 'rejected'; return; }
+          let prepared;
+          try {
+            prepared = await stageRemoteSteer(command, send, turn);
+          } catch (error) {
+            warn(error);
+            entry.outcome = 'rejected';
+            return;
+          }
+          if (!turn.active) { entry.outcome = 'rejected'; return; }
+          try {
+            entry.outcome = await turn.steer(prepared) ? 'accepted' : 'rejected';
+          } catch (error) {
+            warn(error);
+            entry.outcome = 'unknown';
+          }
+        })().finally(() => flush(entry)).catch(warn);
+      }
+      for (const entry of deliveries.values()) void flush(entry);
+      async function flush(entry) {
+        if (!entry.outcome || entry.sending || entry.sent) return;
+        entry.sending = true;
+        try {
+          const result = await send('chat/steer-reply', { id: entry.id, token: entry.token, outcome: entry.outcome });
+          entry.sent = result?.ok === true;
+        } catch (error) { warn(error); }
+        finally { entry.sending = false; }
+      }
+    },
+  };
+}
+
+async function stageRemoteSteer(command, send, turn) {
+  const fs = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join, basename } = await import('node:path');
+  const files = Array.isArray(command.files) ? command.files : [];
+  const prepared = { id: command.id, text: command.text, images: [], imagePaths: [] };
+  if (!files.length) return prepared;
+  const dir = await fs.mkdtemp(join(tmpdir(), 'daxe-remote-steer-'));
+  turn.files.push(dir);
+  try {
+    for (const [index, file] of files.entries()) {
+      if (!turn.active) throw Error('Original turn ended during attachment transfer');
+      if (typeof file.name !== 'string' || !file.name || basename(file.name) !== file.name ||
+          /[\\/:*?"<>|]/.test(file.name)) throw Error('Invalid remote attachment name');
+      const path = join(dir, index + '-' + file.name);
+      const handle = await fs.open(path, 'wx', 0o600);
+      try {
+        let offset = 0, size;
+        while (true) {
+          if (!turn.active) throw Error('Original turn ended during attachment transfer');
+          const part = await send('chat/steer-file', { id: command.id, token: command.token, fileId: file.id, offset });
+          if (!part || part.offset !== offset || typeof part.data !== 'string' ||
+              !Number.isSafeInteger(part.size) || part.size <= 0 || part.size > 50 * 1024 * 1024 ||
+              (size !== undefined && size !== part.size)) throw Error('Invalid remote attachment chunk');
+          size = part.size;
+          const bytes = Buffer.from(part.data, 'base64');
+          if (!bytes.length || bytes.toString('base64') !== part.data || offset + bytes.length > size) throw Error('Invalid remote attachment bytes');
+          await handle.writeFile(bytes);
+          offset += bytes.length;
+          if (part.eof) {
+            if (offset !== size) throw Error('Incomplete remote attachment');
+            break;
+          }
+          if (offset >= size) throw Error('Invalid remote attachment end');
+        }
+      } finally { await handle.close(); }
+      if (file.type.startsWith('image/')) {
+        prepared.imagePaths.push(path);
+        prepared.images.push({ type: 'image', name: file.name, mediaType: file.type, mimeType: file.type,
+          data: (await fs.readFile(path)).toString('base64') });
+      }
+      const closing = '[/Daxe 附件 ' + file.id + ']';
+      const pathNote = '\n远端原文件路径（JSON）：' + JSON.stringify(path) + '\n';
+      prepared.text = prepared.text.includes(closing)
+        ? prepared.text.replace(closing, pathNote + closing) : prepared.text + pathNote;
+    }
+    if (!turn.active) throw Error('Original turn ended during attachment transfer');
+    return prepared;
+  } catch (error) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+// END REMOTE STEER SHARED
+
 export const name = 'daxe-remote-bridge';
 export const inject = ['sessionController', 'sessionQuery'];
 const timeout = () => AbortSignal.timeout(15000);
@@ -197,7 +313,7 @@ export function registerTurnDecisions(ctx) {
           if (event.type === 'turn/end') return false;
           if (event.type === 'user/message' && ['user', 'retry'].includes(event.data?.source?.kind)) {
             const rpcId = event.data.source.rpcId;
-            return rpcId ? rpcId === requestId : true;
+            return rpcId ? (requestId instanceof Set ? requestId.has(rpcId) : rpcId === requestId) : true;
           }
         }
         return true;
@@ -645,14 +761,14 @@ async function pushRemoteWorktree(worktreeDir, remoteGit) {
   await runGit(['push', '-u', 'origin', `HEAD:refs/heads/${remoteGit.branch}`, '--force'], { cwd: worktreeDir, timeoutMs: 180000 });
 }
 
-function extractDshProgress(events, requestId) {
+function extractDshProgress(events, requestId, steered = new Set()) {
   let matched = false;
   let text = '';
   const toolEvents = [];
   for (const event of events ?? []) {
     if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
-      if (matched) break;
-      matched = event.data.source.rpcId === requestId;
+      if (matched && !steered.has(event.data.source.rpcId)) break;
+      matched = matched || event.data.source.rpcId === requestId;
       continue;
     }
     if (!matched) continue;
@@ -687,7 +803,7 @@ function extractDshProgress(events, requestId) {
   };
 }
 
-export async function runTurn(ctx, message, bind, decisions, onProgress, signal) {
+export async function runTurn(ctx, message, bind, decisions, onProgress, signal, onSteerReady) {
   signal?.throwIfAborted();
   const controller = ctx.sessionController;
   let sessionId = message.nativeId || message.sessionId;
@@ -727,9 +843,11 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal)
   }
   const state = await controller.state({ sessionId }, timeout());
   const requestId = message.id || randomUUID();
+  const steered = new Set();
+  const ownedRequests = new Set([requestId]);
   // Register before sending. The answerers also check the persisted RPC ID, so an
   // active desktop turn in the same session cannot inherit this dispatch policy.
-  decisions?.set(sessionId, requestId);
+  decisions?.set(sessionId, ownedRequests);
   try {
     signal?.throwIfAborted();
     const accepted = await controller.prompt({ sessionId, requestId, mode: 'queue',
@@ -737,12 +855,36 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal)
       ...(effortSelection ? { effort: effortSelection } : {}),
       content: [{ type: 'text', text: message.prompt }, ...(message.images ?? [])] }, timeout());
     if (!accepted?.accepted) throw Error('DSH 未接收消息');
+    onSteerReady?.(async prepared => {
+      signal?.throwIfAborted();
+      const current = await controller.state({ sessionId }, timeout());
+      if (current?.running === false || current?.status === 'idle') return false;
+      const ownsTurn = await observe(ctx, sessionId, events => {
+        for (let i = events.length - 1; i >= 0; --i) {
+          const event = events[i];
+          if (event.type === 'turn/end') return false;
+          if (event.type === 'user/message') return event.data?.source?.rpcId === requestId || steered.has(event.data?.source?.rpcId);
+        }
+        return false;
+      });
+      if (!ownsTurn) return false;
+      const id = 'rout-steer-' + prepared.id;
+      ownedRequests.add(id);
+      steered.add(id);
+      const receipt = await controller.prompt({ sessionId, requestId: id, mode: 'steer',
+        content: [{ type: 'text', text: prepared.text }, ...prepared.images.map(({ name, mediaType, data }) => ({ type: 'image', name, mediaType, data }))] }, timeout());
+      if (receipt?.accepted === true) return true;
+      ownedRequests.delete(id);
+      steered.delete(id);
+      return false;
+    });
+
     let progressBusy = false;
     let lastProgressSig = '';
     const progressTimer = onProgress ? setInterval(() => {
       if (progressBusy) return;
       progressBusy = true;
-      void observe(ctx, sessionId, events => extractDshProgress(events, requestId))
+      void observe(ctx, sessionId, events => extractDshProgress(events, requestId, steered))
         .then(snapshot => {
           if (!snapshot || (!snapshot.text && !snapshot.events?.length && !snapshot.summary)) return;
           const sig = `${snapshot.text?.length ?? 0}:${snapshot.summary ?? ''}:${snapshot.events?.length ?? 0}`;
@@ -772,7 +914,7 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal)
             for (let i = events.length - 1; i >= 0; --i) {
               const event = events[i];
               if (event.type === 'turn/end') return false;
-              if (event.type === 'user/message') return event.data?.source?.rpcId === requestId;
+              if (event.type === 'user/message') return event.data?.source?.rpcId === requestId || steered.has(event.data?.source?.rpcId);
             }
             return false;
           });
@@ -799,7 +941,7 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal)
     }
     if (result.reason !== 'idle') throw Error('远程会话尚未返回结果，请在 DSH 查看');
   } finally {
-    if (decisions?.get(sessionId) === requestId) decisions.delete(sessionId);
+    if (decisions?.get(sessionId) === ownedRequests) decisions.delete(sessionId);
   }
   // Match the exact submitted request, including redelivery after an interrupted HTTP reply.
   return observe(ctx, sessionId, events => {
@@ -807,8 +949,8 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal)
     let answer;
     for (const event of events) {
       if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
-        if (matched) break;
-        matched = event.data.source.rpcId === requestId;
+        if (matched && !steered.has(event.data.source.rpcId)) break;
+        matched = matched || event.data.source.rpcId === requestId;
       }
       if (matched && event.type === 'assistant/message') answer = dialogue(event) || answer;
     }
@@ -875,6 +1017,7 @@ export function launchBridge({ ctx, decisions }, updates) {
   let identity, lastError, proxy, reportedModelsKey = '', lastModels = 0;
   const activeSessions = new Map();
   const chatControllers = new Map();
+  const steerInbox = createRemoteSteerInbox();
   const pendingReplies = new Map();
   const synced = new Map();
   const relayed = new Set();
@@ -989,7 +1132,9 @@ export function launchBridge({ ctx, decisions }, updates) {
       const result = await runTurn(ctx, preparedMessage, task ? undefined : async nativeId => {
         const bound = await post(config, 'chat/bind', { id: message.id, nativeId });
         if (!bound.ok) throw Error('无法绑定远程原会话');
-      }, config.autoDecisions === false ? undefined : decisions, reportProgress, chatController?.signal);
+      }, config.autoDecisions === false ? undefined : decisions, reportProgress, chatController?.signal,
+        !task && message.liveSteer ? steer => steerInbox.register(message.id, steer) : undefined);
+      if (!task) await steerInbox.close(message.id);
       if (remoteWorktreeDir && message.remoteGit) {
         reportProgress({ stage: 'pushing', summary: '推送远端交付分支', events: [{ kind: 'stage', label: '推送远端交付分支', detail: message.remoteGit.branch }] });
         await pushRemoteWorktree(remoteWorktreeDir, message.remoteGit);
@@ -1007,7 +1152,7 @@ export function launchBridge({ ctx, decisions }, updates) {
     } finally {
       clearInterval(renew);
       activeSessions.delete(sessionKey);
-      if (chatController) chatControllers.delete(message.id);
+      if (chatController) { chatControllers.delete(message.id); await steerInbox.close(message.id); }
     }
   }
   async function tick() {
@@ -1063,6 +1208,7 @@ export function launchBridge({ ctx, decisions }, updates) {
       const resources = sample(activeSessions.size, configuredMax);
       const slots = resources.slots;
       const poll = await post(config, 'chat/poll', {
+        steerReady: steerInbox.ready(),
         resources,
         bridgeVersion: 2,
         busy: updates?.trial || slots === 0,
@@ -1072,6 +1218,7 @@ export function launchBridge({ ctx, decisions }, updates) {
         ...pollExtras,
       });
       if (stopped) return;
+      steerInbox.receive(poll?.steers, (path, body) => post(config, path, body), warn);
       if (Array.isArray(poll?.cancelMessageIds)) {
         for (const id of poll.cancelMessageIds) chatControllers.get(id)?.abort(new Error('已手动停止'));
       }

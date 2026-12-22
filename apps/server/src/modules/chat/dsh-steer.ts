@@ -14,11 +14,14 @@ function plugin(endpoint: string, nonce: string, sessionId: string) {
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 export const name = 'daxe-steer';
+export const inject = ['agents', 'llm'];
 export function apply(ctx) {
-  ctx.on('agent/created', ({ agent }) => {
-    if (agent.session.id !== ${JSON.stringify(sessionId)} || typeof agent.steer !== 'function') return;
-    const socket = createConnection(${JSON.stringify(endpoint)});
+  let connection;
+  const connect = agent => {
+    if (connection || !agent || agent.session.id !== ${JSON.stringify(sessionId)} || typeof agent.steer !== 'function') return;
+    const socket = connection = createConnection(${JSON.stringify(endpoint)});
     socket.on('error', () => socket.destroy());
+    socket.once('close', () => { if (connection === socket) connection = undefined; });
     socket.unref();
     socket.once('connect', () => socket.write(${JSON.stringify(nonce + '\n')}));
     const lines = createInterface({ input: socket });
@@ -33,15 +36,23 @@ export function apply(ctx) {
         const content = [{ type: 'text', text: request.text }];
         if (request.images.length) {
           const store = ctx.get('attachments');
-          const model = agent.session.requestHeader?.()?.config;
+          const model = agent.model?.current?.() ?? agent.session.requestHeader?.()?.config;
           if (!store || !model?.provider || !model.model) return;
           const info = await ctx.get('llm')?.resolveModelInfo(model.provider, model.model, AbortSignal.timeout(5000));
-          if (!info?.inputModalities?.includes('image')) return;
-          const refs = await store.saveImages(request.images.map(image => ({
-            data: Buffer.from(image.data, 'base64'), name: image.name, mediaType: image.mimeType,
-          })));
-          if (refs.length !== request.images.length) return;
-          for (const attachment of refs) content.push({ type: 'image', attachment });
+          if (!info || (info.inputModalities && !info.inputModalities.includes('image'))) return;
+          if (typeof store.admitPromptContent === 'function') {
+            const admitted = await store.admitPromptContent(request.images.map(image => ({
+              type: 'image', data: image.data, name: image.name, mediaType: image.mimeType,
+            })));
+            if (admitted.length !== request.images.length) return;
+            content.push(...admitted);
+          } else {
+            const refs = await store.saveImages(request.images.map(image => ({
+              data: Buffer.from(image.data, 'base64'), name: image.name, mediaType: image.mimeType,
+            })));
+            if (refs.length !== request.images.length) return;
+            for (const attachment of refs) content.push({ type: 'image', attachment });
+          }
         }
         if (socket.destroyed || agent.status !== 'running') return;
         agent.steer({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content });
@@ -49,7 +60,16 @@ export function apply(ctx) {
       } catch { /* Unavailable route: keep the upload queued for ordinary ACP admission. */ }
       finally { if (!socket.destroyed) socket.write(JSON.stringify({ id, accepted }) + '\\n'); }
     });
-  });
+  };
+  // Recent DSH dispatches agent/created against a scope carrier. A root patch
+  // may not receive that scoped event, so also attach through the agent registry.
+  ctx.on('agent/created', ({ agent }) => connect(agent));
+  const agents = ctx.get('agents');
+  if (agents) {
+    const timer = setInterval(() => connect(agents.get(${JSON.stringify(sessionId)})), 100);
+    timer.unref();
+    ctx.effect(() => () => { clearInterval(timer); connection?.destroy(); });
+  }
 }`;
 }
 

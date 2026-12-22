@@ -8,7 +8,7 @@ import { platformForBridgePacket, readAgentRemotePlatform, readRemoteBridgeSourc
 import { base, channelOf, exchange } from './relay-hub.ts';
 
 const methods = ['heartbeat', 'claim', 'report', 'chat/sync', 'chat/poll', 'chat/bind', 'chat/reply',
-  'chat/heartbeat', 'git/credential', 'memory/search', 'memory/remember', 'auth/status', 'auth/poll', 'mcp', 'bridge/update'] as const;
+  'chat/heartbeat', 'chat/steer-reply', 'chat/steer-file', 'git/credential', 'memory/search', 'memory/remember', 'auth/status', 'auth/poll', 'mcp', 'bridge/update'] as const;
 const request = z.object({
   id: z.string().uuid(), agentId: z.string().min(1).max(160), at: z.number().int(),
   path: z.enum(methods), body: z.record(z.string(), z.unknown()),

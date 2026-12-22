@@ -123,6 +123,9 @@ async function handleRequest(req) {
         current[req.params.configId] = req.params.value;
         result = { configOptions: options() };
         break;
+      case 'session/steer':
+        result = { steered: req.params.sessionId === activeId && req.params.clientUserMessageId === 'live-steer' };
+        break;
       case 'session/prompt': {
         const prompt = (req.params.prompt || []).filter(part => part.type === 'text').map(part => part.text).join('\\n');
         send({ method: 'session/update', params: { sessionId: activeId, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'mock tool', kind: 'execute', status: 'in_progress' } } });
@@ -175,6 +178,28 @@ function writeMockAcp(dir) {
   writeFileSync(entry, MOCK_ACP_SOURCE);
   return entry;
 }
+
+test('WorkBuddy sends a native image block over ACP before its original prompt returns', { timeout: 10000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'daxe-wb-steer-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const log = join(dir, 'acp.log');
+  const cli = { node: process.execPath, entry: writeMockAcp(dir), cwd: dir,
+    env: { ...process.env, MOCK_ACP_LOG: log, MOCK_ACP_DELAY_MS: '1600' } };
+  const { promise: ready, resolve } = Promise.withResolvers();
+  let done = false;
+  const running = bridge.runAcpTurn(cli, { prompt: 'original', timeoutMs: 5000 }, { onSteerReady: resolve })
+    .finally(() => { done = true; });
+  const steer = await ready;
+  const image = { mimeType: 'image/png', data: 'dGVzdA==' };
+  assert.equal(await steer({ id: 'live-steer', text: 'remote document path', images: [image] }), true);
+  assert.equal(done, false);
+  assert.equal((await running).reply, 'hello world');
+  const entries = readLog(log);
+  const original = entries.find(entry => entry.method === 'session/prompt');
+  const injected = entries.find(entry => entry.method === 'session/steer');
+  assert.equal(injected.params.sessionId, original.params.sessionId);
+  assert.deepEqual(injected.params.contentBlocks, [{ type: 'text', text: 'remote document path' }, { type: 'image', ...image }]);
+});
 
 async function createRelayStub(t, { key, agentId, channel }) {
   const state = {

@@ -43,11 +43,11 @@ export function apply(ctx, config = {}) {
     const supplied = Buffer.from(request.headers.authorization ?? '');
     if (request.headers.origin || request.headers['sec-fetch-site'] || supplied.length !== authorization.length ||
         !timingSafeEqual(supplied, authorization)) return send(response, 403, { code: 'forbidden' });
-    if (!ready || request.method !== 'POST' || !['/state', '/prompt'].includes(request.url)) {
+    if (!ready || request.method !== 'POST' || !['/state', '/prompt', '/steer'].includes(request.url)) {
       return send(response, 404, { code: 'unavailable' });
     }
     let body;
-    try { body = await readBody(request, request.url === '/prompt' ? 29 * 1024 * 1024 : 256 * 1024); } catch { return send(response, 400, { code: 'invalid-body' }); }
+    try { body = await readBody(request, request.url !== '/state' ? 29 * 1024 * 1024 : 256 * 1024); } catch { return send(response, 400, { code: 'invalid-body' }); }
     if (typeof body?.sessionId !== 'string' || !sessionPattern.test(body.sessionId) ||
         typeof body.cwd !== 'string' || !isAbsolute(body.cwd)) return send(response, 400, { code: 'invalid-session' });
 
@@ -72,10 +72,14 @@ export function apply(ctx, config = {}) {
       part.data.length > maxImageData || typeof part.name !== 'string' || part.name.length > 180)) {
       return send(response, 400, { code: 'invalid-image' });
     }
+    if (request.url === '/steer') {
+      const state = await ctx.sessionController.state({ sessionId: body.sessionId }, signal);
+      if (state.running !== true) return send(response, 409, { code: 'not-running' });
+    }
     const result = await ctx.sessionController.prompt({
       sessionId: body.sessionId, requestId: body.requestId,
       content: [{ type: 'text', text: body.text }, ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, name }))],
-      mode: 'queue',
+      mode: request.url === '/steer' ? 'steer' : 'queue',
     }, signal);
     return result.accepted === true
       ? send(response, 200, { sessionId: body.sessionId, accepted: true })
@@ -92,7 +96,7 @@ export function apply(ctx, config = {}) {
     if (!address || typeof address === 'string') return;
     const pending = config.descriptorPath + '.' + process.pid + '.tmp';
     try {
-      writeFileSync(pending, JSON.stringify({ version: 1, imagePrompts: true, port: address.port, token }), { mode: 0o600 });
+      writeFileSync(pending, JSON.stringify({ version: 1, imagePrompts: true, steerPrompts: true, port: address.port, token }), { mode: 0o600 });
       renameSync(pending, config.descriptorPath);
       ready = true;
     } catch { server.close(); }

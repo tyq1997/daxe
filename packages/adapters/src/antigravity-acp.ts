@@ -1,10 +1,10 @@
-import { acpActivity, TURN_IDLE_MS } from './turn-progress.ts';
+import { randomUUID } from 'node:crypto';
+import { acpActivity } from './turn-progress.ts';
 import { ANTIGRAVITY_CLI_BIN } from '@daex/core';
 import type { AntigravityAdapterOptions } from './antigravity.ts';
 import type { NativeChatTurn } from './codex-chat.ts';
 import { acpSelect } from './acp-model-options.ts';
-import { planLaunch } from './codex.ts';
-import { resolveBinPath } from './gemini.ts';
+import { buildSpawnSpec, resolveBinPath } from './gemini.ts';
 import { allowAcpToolOnce, approveNativeAcpMemory, extractAcpContentText, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp } from './native-acp.ts';
 import { createAcpTraceEmitter, type AcpSessionUpdatePayload } from './trace-steps.ts';
 
@@ -14,7 +14,9 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
   const args = ['acp'];
   if (options.sandbox) args.push('--sandbox');
   if (options.skipPermissions) args.push('--dangerously-skip-permissions');
-  const plan = planLaunch(options.binary ?? ANTIGRAVITY_CLI_BIN, args, options.resolveCommand ?? resolveBinPath);
+  const command = options.binary ?? ANTIGRAVITY_CLI_BIN;
+  const binary = (options.resolveCommand ?? resolveBinPath)(command) ?? command;
+  const plan = buildSpawnSpec(binary, args);
   const env = { ...process.env, ...options.env };
   const idleMs = turn.timeoutMs;
   const activity = acpActivity(idleMs);
@@ -23,7 +25,10 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
   let sessionId = turn.sessionId;
   let prompting = false;
   let denied = false;
+  const pendingSteers = new Set<Promise<boolean>>();
+  let steerEcho: { text: string; received: string; accept: () => void } | undefined;
   return withNativeAcp({ name: 'Antigravity', command: plan.command, args: plan.args, cwd: options.cwd, env,
+    windowsVerbatimArguments: plan.command !== binary,
     onProcess: options.onProcess },
     (channel) => ({
       onServerRequest: message => {
@@ -47,6 +52,10 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         traceEmitter.observe(update);
         // 工具调用是真正的“在干活”证据；正文由 onDelta 续期，心跳不续期。
         const chunkText = extractAcpContentText(update?.content);
+        if (update?.sessionUpdate === 'user_message_chunk' && steerEcho && chunkText) {
+          steerEcho.received += chunkText;
+          if (steerEcho.received.includes(steerEcho.text)) steerEcho.accept();
+        }
         if (update?.sessionUpdate === 'agent_message_chunk' && chunkText) {
           turn.onProgress?.({ kind: 'text' });
           turn.onDelta(chunkText);
@@ -110,6 +119,29 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
       });
       turn.signal.throwIfAborted();
       prompting = true;
+      turn.onSteerReady?.(randomUUID(), async (text, media) => {
+        if (!prompting || turn.signal.aborted || !sessionId || steerEcho) return false;
+        // agy ACP explicitly supports steering by sending the next session/prompt
+        // on the same connection while the first prompt is active.
+        let echoAccept!: () => void;
+        const echoed = new Promise<boolean>(resolve => { echoAccept = () => resolve(true); });
+        steerEcho = { text, received: '', accept: echoAccept };
+        const receipt = channel.request('session/prompt', {
+          sessionId, prompt: nativeAcpPrompt(text, media?.images),
+        }, 0).then(({ result }) => {
+          const response = result as { sessionId?: string; stopReason?: string };
+          if (response?.sessionId && response.sessionId !== sessionId) throw new Error('Antigravity steer session mismatch');
+          if (response?.stopReason !== 'end_turn') throw new Error('Antigravity steer completion was not confirmed');
+          return true;
+        });
+        pendingSteers.add(receipt);
+        void receipt.finally(() => pendingSteers.delete(receipt)).catch(() => undefined);
+        try { return await Promise.race([echoed, receipt]); }
+        catch (error) {
+          if (error instanceof Error && /already in flight|no active|not steerable|method not found/i.test(error.message)) return false;
+          throw error;
+        } finally { steerEcho = undefined; }
+      });
       turn.onAccepted?.();
       if (idleMs && idleMs > 0) {
         const minutes = Math.max(1, Math.round(idleMs / 60_000));
@@ -124,6 +156,7 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         const reply = (await channel.request('session/prompt', {
           sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
         }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string } | undefined;
+        await Promise.allSettled([...pendingSteers]);
         traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== sessionId) throw new Error('Antigravity 返回了其他会话的结果');
         if (denied) throw new Error('Antigravity 需要在原客户端确认此授权，请确认后重试。');
@@ -131,6 +164,7 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
           throw new Error('Antigravity ACP 本轮未完成');
         }
       } finally {
+        prompting = false;
         clearInterval(watchdog);
         watchdog = undefined;
       }

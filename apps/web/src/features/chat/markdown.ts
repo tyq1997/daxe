@@ -280,10 +280,13 @@ function splitRow(line: string): string[] {
 }
 
 function safeHref(raw: string): string | null {
-  const href = raw.trim();
+  const trimmed = raw.trim();
+  const href = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
   if (!href) return null;
   if (href.startsWith('#/')) return href;
-  if (/^(?:https?|mailto):/i.test(href)) return href;
+  if (/^(?:https?|mailto):/i.test(href)) {
+    try { new URL(href); return href; } catch { return null; }
+  }
   return localFileHref(href);
 }
 
@@ -292,7 +295,7 @@ export function renderInline(text: string, depth = 0): ReactNode[] {
   if (!text || depth > 4) return text ? [text] : [];
   const nodes: ReactNode[] = [];
   // 使用线性无回溯的括号匹配，避免未闭合的 [text](... 触发指数级 ReDoS 卡死渲染进程。
-  const pattern = /(`[^`]+`|\[[^\]\n]+\]\((?:<[^<>\n]+>|(?:[^()\s]|\([^()\n]*\))*|(?:file:\/\/|\/(?!\/)|[a-zA-Z]:[\\/])(?:[^()\n]|\([^()\n]*\))*)\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
+  const pattern = /(`[^`]+`|!?\[[^\]\n]*\]\((?:<[^<>\n]+>|(?:[^()\s]|\([^()\n]*\))*|(?:file:\/\/|\/(?!\/)|[a-zA-Z]:[\\/])(?:[^()\n]|\([^()\n]*\))*)\)|https?:\/\/[^\s<>)\]，。；：！？（）【】《》“”‘’\u4e00-\u9fff]+|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
   let lastIndex = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -302,11 +305,19 @@ export function renderInline(text: string, depth = 0): ReactNode[] {
     const token = match[0];
     if (token.startsWith('`')) {
       nodes.push(createElement('code', { key: `c-${key++}`, className: 'md-inline-code' }, token.slice(1, -1)));
-    } else if (token.startsWith('[')) {
-      const m = /^\[([^\]]+)\]\((.+)\)$/.exec(token);
+    } else if (token.startsWith('[') || token.startsWith('![')) {
+      const media = token.startsWith('![');
+      const m = /^!?\[([^\]]*)\]\((.+)\)$/.exec(token);
       const label = m?.[1] ?? token;
       const href = m?.[2] ? safeHref(m[2]) : null;
-      if (href) {
+      if (media && href && /^https:\/\//i.test(href)) {
+        const pathname = new URL(href).pathname;
+        const props = { key: `media-${key++}`, src: href,
+          style: { maxWidth: '100%', maxHeight: 400, borderRadius: 6 }, referrerPolicy: 'no-referrer' as const };
+        nodes.push(/\.(?:mp4|webm|ogv|mov)$/i.test(pathname)
+          ? createElement('video', { ...props, controls: true, preload: 'none', 'aria-label': label })
+          : createElement('img', { ...props, alt: label, loading: 'lazy' }));
+      } else if (href) {
         const isHash = href.startsWith('#/');
         const isFile = /^file:/i.test(href);
         nodes.push(

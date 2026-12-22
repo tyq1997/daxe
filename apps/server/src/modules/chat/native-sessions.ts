@@ -67,6 +67,7 @@ export interface ChatProvider {
   listRevision?(): string;
   read(id: string, cursor?: string, latestLimit?: number): Promise<NativeChatSnapshot>;
   send(input: NativeChatTurn): Promise<void>;
+  steerExternal?(id: string, text: string, media?: Pick<NativeChatTurn, 'images' | 'imagePaths'>): Promise<boolean>;
 }
 
 export function safeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -194,9 +195,21 @@ class DshChat implements ChatProvider {
     return { session, settings };
   }
 
+  async steerExternal(id: string, text: string, media?: Pick<NativeChatTurn, 'images' | 'imagePaths'>) {
+    const { session } = await this.readPersisted(id);
+    return this.desktop.steer(session, text, media);
+  }
+
   async send(input: NativeChatTurn): Promise<void> {
     if (!this.binary) throw appError('CONFLICT', '本机 DSH CLI 不可用或未授权');
-    const previous = input.sessionId ? await this.readPersisted(input.sessionId) : null;
+    let previous = input.sessionId ? await this.readPersisted(input.sessionId) : null;
+    if (!previous && this.settingsScope && input.onSteerReady) {
+      const { session } = await this.createSession();
+      input.signal.throwIfAborted();
+      input.onSession(session);
+      input = { ...input, sessionId: session.id };
+      previous = await this.readPersisted(session.id);
+    }
     const cwd = previous?.session.cwd ?? this.cwd;
     if (!this.acceptCwd(cwd)) throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     if (previous) {

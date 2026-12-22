@@ -43,6 +43,9 @@ export interface ChatAttachment {
   type: string;
   url: string;
   localPath?: string;
+  output?: boolean;
+  outputPath?: string;
+  size?: number;
 }
 
 export interface ChatSession {

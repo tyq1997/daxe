@@ -81,3 +81,27 @@ test('本机大视频仅保存引用，不复制或删除原文件，未授权�
   assert.equal((await stat(path)).size, size);
   await assert.rejects(files.prepare('远程', [upload], false, true), /仅本机/);
 });
+
+test('assistant output references resolve generated images, video and downloadable files without copying', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'daxe-outputs-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = ['portrait.png', 'landscape.png', 'clip.mp4', 'report.pdf'].map(name => join(dir, name));
+  await writeFile(paths[0]!, Buffer.from('89504e470d0a1a0a', 'hex'));
+  await writeFile(paths[1]!, Buffer.from('89504e470d0a1a0a', 'hex'));
+  await writeFile(paths[2]!, 'video bytes');
+  await writeFile(paths[3]!, 'document bytes');
+  const files = new ChatAttachments(join(dir, 'data.db'), 'test-agent');
+  const other = new ChatAttachments(join(dir, 'data.db'), 'other-agent');
+  const items = await files.outputs('[video](<' + paths[2] + '>) [report](<' + paths[3] + '>)', paths.slice(0, 2));
+  assert.deepEqual(items.map(item => item.type), ['image/png', 'image/png', 'video/mp4', 'application/octet-stream']);
+  for (const item of items) {
+    const query = new URL(item.url, 'http://localhost').searchParams;
+    const path = query.get('path')!, signature = query.get('signature')!;
+    assert.equal((await files.outputFile(path, signature)).name, item.name);
+    await assert.rejects(other.outputFile(path, signature));
+    await assert.rejects(files.outputFile(path, '0'.repeat(64)));
+  }
+  const document = await files.prepare('', [{ name: 'archive.zip', base64: Buffer.from('binary test').toString('base64') }]);
+  assert.match(document.text, /payload\.zip/);
+  assert.equal(document.attached[0]?.name, 'archive.zip');
+});

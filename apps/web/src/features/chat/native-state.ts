@@ -92,7 +92,7 @@ export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
     if (index < 0) {
       remaining.push(turn);
       messages.push(turn.user);
-      if (turn.answer.content || turn.answer.trace?.length || turn.answer.error) messages.push(turn.answer);
+      if (turn.answer.content || turn.answer.trace?.length || turn.answer.attachments?.length || turn.answer.error) messages.push(turn.answer);
       from = messages.length;
       continue;
     }
@@ -101,6 +101,15 @@ export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
     while (end < messages.length && messages[end]!.role !== 'user') end++;
     const text = turn.answer.content.trim();
     const replies = messages.slice(from, end);
+    const pendingOutputs = (turn.answer.attachments ?? []).filter(item =>
+      !replies.some(reply => reply.attachments?.some(attachment => attachment.url === item.url)));
+    if (pendingOutputs.length) {
+      const last = replies.at(-1);
+      remaining.push(turn);
+      if (last) messages[end - 1] = { ...last, attachments: [...(last.attachments ?? []), ...pendingOutputs] };
+      else messages.splice(end, 0, turn.answer);
+      continue;
+    }
     if (!text || replies.some(m => m.content.trim() === text) ||
         replies.map(m => m.content).join('').trim() === text) continue;
     if (replies.some(m => m.content && !text.startsWith(m.content)) && turn.answer.status === 'done') continue;
@@ -125,6 +134,7 @@ export interface NativeActiveTurnRecord {
 export interface QueuedTurn {
   steering?: boolean;
   priority?: boolean;
+  triedSteer?: boolean;
   id: string;
   text: string;
   files: File[];

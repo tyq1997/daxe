@@ -1,3 +1,4 @@
+import type { NativeChatTurn } from '../src/codex-chat.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -283,4 +284,54 @@ test('TAN-11214：不同 Antigravity Profile 的 HOME/GEMINI 环境隔离，不�
   assert.equal(process.env.USERPROFILE, before.USERPROFILE);
   assert.equal(process.env.GEMINI_HOME, before.GEMINI_HOME);
   assert.equal(process.env.ANTIGRAVITY_CONFIG_DIR, before.ANTIGRAVITY_CONFIG_DIR);
+});
+
+test('Antigravity ACP steers running prompt with document text and image on the original connection', async t => {
+  const { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { antigravityAcpTurn } = await import('../src/antigravity-acp.ts');
+  const cwd = mkdtempSync(join(tmpdir(), 'daxe-agy-steer-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = join(cwd, 'agent.cjs');
+  const binary = join(cwd, process.platform === 'win32' ? 'agy.cmd' : 'agy');
+  writeFileSync(script, `
+const fs=require('node:fs');
+const send=message=>console.log(JSON.stringify({jsonrpc:'2.0',...message}));
+let first;
+const update=(kind,content)=>send({method:'session/update',params:{sessionId:'same-session',update:{sessionUpdate:kind,content}}});
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const m=JSON.parse(line);
+  if(m.method==='initialize')return send({id:m.id,result:{agentCapabilities:{loadSession:true,sessionCapabilities:{resume:{}}}}});
+  if(m.method==='session/resume')return send({id:m.id,result:{sessionId:'same-session'}});
+  if(m.method==='session/prompt') {
+    if (!first) { first=m.id; update('agent_message_chunk',{type:'text',text:'Working'}); return; }
+    fs.writeFileSync('steer.json',JSON.stringify(m.params));
+    update('user_message_chunk',m.params.prompt[0]);
+    send({id:m.id,result:{stopReason:'end_turn'}});
+    send({id:first,result:{stopReason:'end_turn'}});
+  }
+});
+`);
+  writeFileSync(binary, process.platform === 'win32'
+    ? '@echo off\r\n"' + process.execPath + '" agent.cjs %*\r\n'
+    : '#!/bin/sh\nexec "' + process.execPath + '" "' + script + '" "$@"\n');
+  if (process.platform !== 'win32') chmodSync(binary, 0o700);
+  let steer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1] | undefined;
+  let receipt: Promise<boolean> | undefined;
+  const result = await antigravityAcpTurn({ cwd, binary }, {
+    sessionId: 'same-session', prompt: 'starting', signal: AbortSignal.timeout(10_000),
+    onSession() {}, onSteerReady: (_, handler) => { steer = handler; },
+    onDelta() { receipt ??= steer!('document /tmp/report.pdf', {
+      images: [{ id: 'img', name: 'img.png', mimeType: 'image/png', data: 'YWJjZA==' }],
+    }); },
+  });
+  assert.equal(result, 'same-session');
+  assert.equal(await receipt, true);
+  const payload = JSON.parse(readFileSync(join(cwd, 'steer.json'), 'utf8'));
+  assert.equal(payload.sessionId, 'same-session');
+  assert.deepEqual(payload.prompt, [
+    { type: 'text', text: 'document /tmp/report.pdf' },
+    { type: 'image', mimeType: 'image/png', data: 'YWJjZA==' },
+  ]);
 });

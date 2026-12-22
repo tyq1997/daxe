@@ -1063,9 +1063,16 @@ for (const adapterType of ['dsh', 'codex']) {
         ] });
         picker.dispatchEvent(new window.Event('change', { bubbles: true }));
         await wait();
-        container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
-        await wait();
-        container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+        if (name.endsWith('.png')) {
+          const direct = Array.from(container.querySelectorAll<HTMLButtonElement>('.chat-page__send'))
+            .find(button => button.textContent === '插话发送');
+          assert.ok(direct);
+          direct.click();
+        } else {
+          container.querySelector<HTMLButtonElement>('.chat-page__send:not(.is-stop)')!.click();
+          await wait();
+          container.querySelector<HTMLButtonElement>('.chat-queue-item__btn.is-interject')!.click();
+        }
         await wait();
         assert.equal(steers.at(-1)?.turnId, 'media-turn');
         assert.equal(steers.at(-1)?.attachments[0].name, name);
@@ -1191,6 +1198,40 @@ test('桌面本机大视频仅提交原路径，原生图片剪贴板可在浏�
   } finally {
     globalThis.fetch = originalFetch;
     delete bridgeWindow.daexDesktop;
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('assistant output cards display saved image, video and document in the chat', async () => {
+  const session = { id: 'output-thread', title: 'Output', cwd: '/', updatedAt: '2026-01-01' };
+  const base = '/api/chat/native/agent-2/output-file?';
+  const items = [
+    { name: 'cover.png', type: 'image/png', output: true, url: base + 'cover' },
+    { name: 'clip.mp4', type: 'video/mp4', output: true, url: base + 'video' },
+    { name: 'report.pdf', type: 'application/octet-stream', output: true, url: base + 'report' },
+  ];
+  const view = await renderPage('#/chat?agent=agent-2&session=output-thread', [], true,
+    undefined, () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true }),
+    url => {
+      if (url.includes('/output-file?cover')) return new Response(new Uint8Array([137,80,78,71]), { headers: { 'content-type': 'image/png' } });
+      if (url.includes('/output-file?video')) return new Response('video bytes', { headers: { 'content-type': 'video/mp4' } });
+      if (url.includes('/sessions/output-thread')) return Response.json({ session, busy: false, messages: [
+        { id: 'reply', role: 'assistant', content: 'Done', status: 'done', createdAt: session.updatedAt, attachments: items },
+      ] });
+    });
+  const { container, root, window, outDir } = view;
+  try {
+    await waitForElement(container, '.chat-message--assistant img[alt="cover.png"]');
+    const reply = container.querySelector('.chat-message--assistant')!;
+    assert.match(reply.textContent ?? '', /cover\.png/);
+    assert.match(reply.textContent ?? '', /report\.pdf/);
+    const play = [...reply.querySelectorAll('button')].find(button => button.textContent === '播放视频');
+    assert.ok(play);
+    play.click();
+    await waitForElement(container, '.chat-message--assistant video[controls]');
+  } finally {
     root.unmount();
     window.close();
     rmSync(outDir, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import type { NativeChatTurn } from '../src/codex-chat.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     case 'session/new': result={sessionId:id,configOptions:options()};break;
     case 'session/load': update('history'); result={configOptions:options(),...(process.env.WRONG_ID ? {sessionId:'wrong'} : {})};break;
     case 'session/set_config_option': current[p.configId]=p.value;result={configOptions:options()};break;
-    case 'session/prompt': update('哈'); update('哈'); result={stopReason:'end_turn'};break;
+    case 'session/steer':
+      fs.writeFileSync('steer.json',JSON.stringify(p));
+      send({id:request.id,result:{steered:true}});
+      send({id:global.promptId,result:{stopReason:'end_turn'}});
+      return;
+    case 'session/prompt':
+      if(process.env.STEERING) { global.promptId = request.id; update('running'); return; }
+      update('哈'); update('哈'); result={stopReason:'end_turn'};break;
     default: throw Error('unexpected method');
   }
   send({id:request.id,result});
@@ -82,4 +90,25 @@ test('WorkBuddy ACP rejects mismatched sessions and unsupported options before s
   await assert.rejects(workBuddyAcpSession({ ...cli, sessionId:id, effort:'unknown', turn }), /未提供/);
   assert.ok(!cli.methods().includes('session/prompt'));
   assert.ok(!cli.methods().includes('session/new'));
+});
+
+test('WorkBuddy steering uses the same ACP connection and preserves image blocks and document text', async t => {
+  const cli = fixture(t);
+  let delivery: Promise<boolean> | undefined;
+  let steer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1] | undefined;
+  await workBuddyAcpSession({ ...cli, env: { STEERING: '1' }, sessionId: id, turn: {
+    prompt: 'first', signal: new AbortController().signal, onSession() {},
+    onSteerReady: (_, handler) => { steer = handler; },
+    onDelta: () => { delivery ??= steer!('Read document /tmp/example.pdf', {
+      images: [{ id: 'a', name: 'picture.png', mimeType: 'image/png', data: 'YWJjZA==' }],
+    }); },
+  } });
+  assert.equal(await delivery, true);
+  const payload = JSON.parse(readFileSync(join(cli.cwd, 'steer.json'), 'utf8'));
+  assert.equal(payload.sessionId, id);
+  assert.deepEqual(payload.contentBlocks, [
+    { type: 'text', text: 'Read document /tmp/example.pdf' },
+    { type: 'image', mimeType: 'image/png', data: 'YWJjZA==' },
+  ]);
+  assert.equal(cli.methods().filter(method => method === 'session/prompt').length, 1);
 });

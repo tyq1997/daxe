@@ -18,6 +18,191 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+// BEGIN REMOTE STEER SHARED
+/** Shared by the standalone remote bridge bundles. See scripts/sync-bridge-steering.mjs. */
+export function createRemoteSteerInbox() {
+  const turns = new Map();
+  const deliveries = new Map();
+  return {
+    ready() { return [...turns].map(([id, turn]) => ({ id, token: turn.token })); },
+    register(id, steer) {
+      const turn = { token: randomUUID(), steer, files: [], active: true };
+      turns.set(id, turn);
+    },
+    async close(id) {
+      const turn = turns.get(id);
+      if (!turn) return;
+      turn.active = false;
+      turns.delete(id);
+      const fs = await import('node:fs/promises');
+      await Promise.allSettled(turn.files.map(dir => fs.rm(dir, { recursive: true, force: true })));
+    },
+    receive(commands, send, warn = () => {}) {
+      const now = Date.now();
+      for (const [id, entry] of deliveries) if (entry.outcome && now - entry.at > 10 * 60_000) deliveries.delete(id);
+      for (const command of Array.isArray(commands) ? commands : []) {
+        if (!command?.id || !command.parentId || !command.token || typeof command.text !== 'string') continue;
+        if (deliveries.has(command.id)) continue;
+        const entry = { at: now, id: command.id, token: command.token, outcome: null, sending: false, sent: false };
+        deliveries.set(command.id, entry);
+        void (async () => {
+          const turn = turns.get(command.parentId);
+          if (!turn || turn.token !== command.token) { entry.outcome = 'rejected'; return; }
+          let prepared;
+          try {
+            prepared = await stageRemoteSteer(command, send, turn);
+          } catch (error) {
+            warn(error);
+            entry.outcome = 'rejected';
+            return;
+          }
+          if (!turn.active) { entry.outcome = 'rejected'; return; }
+          try {
+            entry.outcome = await turn.steer(prepared) ? 'accepted' : 'rejected';
+          } catch (error) {
+            warn(error);
+            entry.outcome = 'unknown';
+          }
+        })().finally(() => flush(entry)).catch(warn);
+      }
+      for (const entry of deliveries.values()) void flush(entry);
+      async function flush(entry) {
+        if (!entry.outcome || entry.sending || entry.sent) return;
+        entry.sending = true;
+        try {
+          const result = await send('chat/steer-reply', { id: entry.id, token: entry.token, outcome: entry.outcome });
+          entry.sent = result?.ok === true;
+        } catch (error) { warn(error); }
+        finally { entry.sending = false; }
+      }
+    },
+  };
+}
+
+async function stageRemoteSteer(command, send, turn) {
+  const fs = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join, basename } = await import('node:path');
+  const files = Array.isArray(command.files) ? command.files : [];
+  const prepared = { id: command.id, text: command.text, images: [], imagePaths: [] };
+  if (!files.length) return prepared;
+  const dir = await fs.mkdtemp(join(tmpdir(), 'daxe-remote-steer-'));
+  turn.files.push(dir);
+  try {
+    for (const [index, file] of files.entries()) {
+      if (!turn.active) throw Error('Original turn ended during attachment transfer');
+      if (typeof file.name !== 'string' || !file.name || basename(file.name) !== file.name ||
+          /[\\/:*?"<>|]/.test(file.name)) throw Error('Invalid remote attachment name');
+      const path = join(dir, index + '-' + file.name);
+      const handle = await fs.open(path, 'wx', 0o600);
+      try {
+        let offset = 0, size;
+        while (true) {
+          if (!turn.active) throw Error('Original turn ended during attachment transfer');
+          const part = await send('chat/steer-file', { id: command.id, token: command.token, fileId: file.id, offset });
+          if (!part || part.offset !== offset || typeof part.data !== 'string' ||
+              !Number.isSafeInteger(part.size) || part.size <= 0 || part.size > 50 * 1024 * 1024 ||
+              (size !== undefined && size !== part.size)) throw Error('Invalid remote attachment chunk');
+          size = part.size;
+          const bytes = Buffer.from(part.data, 'base64');
+          if (!bytes.length || bytes.toString('base64') !== part.data || offset + bytes.length > size) throw Error('Invalid remote attachment bytes');
+          await handle.writeFile(bytes);
+          offset += bytes.length;
+          if (part.eof) {
+            if (offset !== size) throw Error('Incomplete remote attachment');
+            break;
+          }
+          if (offset >= size) throw Error('Invalid remote attachment end');
+        }
+      } finally { await handle.close(); }
+      if (file.type.startsWith('image/')) {
+        prepared.imagePaths.push(path);
+        prepared.images.push({ type: 'image', name: file.name, mediaType: file.type, mimeType: file.type,
+          data: (await fs.readFile(path)).toString('base64') });
+      }
+      const closing = '[/Daxe 附件 ' + file.id + ']';
+      const pathNote = '\n远端原文件路径（JSON）：' + JSON.stringify(path) + '\n';
+      prepared.text = prepared.text.includes(closing)
+        ? prepared.text.replace(closing, pathNote + closing) : prepared.text + pathNote;
+    }
+    if (!turn.active) throw Error('Original turn ended during attachment transfer');
+    return prepared;
+  } catch (error) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+// Line-delimited JSON-RPC channel for native CLI conversations. Keeping the
+// actual channel open is essential: sending another CLI invocation would
+// create a different writer or wait for the current request to finish.
+function createLiveRpc(child, { jsonrpc = false, signal, onNotification, onRequest } = {}) {
+  let nextId = 0, buffer = '', closed = false;
+  const pending = new Map();
+  let end;
+  const ended = new Promise(resolve => { end = resolve; });
+  const send = message => {
+    if (closed) throw Error('Native session channel closed');
+    child.stdin.write(JSON.stringify({ ...(jsonrpc ? { jsonrpc: '2.0' } : {}), ...message }) + '\n');
+  };
+  const close = (error = Error('Native session channel closed')) => {
+    if (closed) return;
+    closed = true;
+    for (const row of pending.values()) { clearTimeout(row.timer); row.reject(error); }
+    pending.clear();
+    end(error);
+    signal?.removeEventListener('abort', abort);
+  };
+  const abort = () => close(signal.reason instanceof Error ? signal.reason : Error('Native session cancelled'));
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      if (message.method && message.id !== undefined) {
+        Promise.resolve().then(() => onRequest?.(message) ?? {}).then(result => send({ id: message.id, result }),
+          () => send({ id: message.id, error: { code: -32603, message: 'Unsupported request' } })).catch(() => {});
+      } else if (message.method) {
+        try { onNotification?.(message); } catch (error) { close(error); }
+      } else if (pending.has(message.id)) {
+        const row = pending.get(message.id);
+        pending.delete(message.id);
+        clearTimeout(row.timer);
+        if (message.error) row.reject(Error(message.error.message || 'Native request failed'));
+        else row.resolve(message.result);
+      }
+    }
+  });
+  child.stderr?.resume();
+  child.stdin.on('error', close);
+  child.once('error', close);
+  child.once('close', () => close());
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  return {
+    request(method, params, timeoutMs = 30_000) {
+      return new Promise((resolve, reject) => {
+        if (closed) { reject(Error('Native session channel closed')); return; }
+        const id = ++nextId;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(Error('Native request timed out: ' + method));
+        }, timeoutMs);
+        timer.unref?.();
+        pending.set(id, { timer, resolve, reject });
+        try { send({ id, method, params }); } catch (error) { close(error); }
+      });
+    },
+    notify(method, params = {}) { send({ method, params }); },
+    ended,
+    close,
+  };
+}
+// END REMOTE STEER SHARED
+
 export const name = 'daxe-antigravity-remote-bridge';
 export const BRIDGE_VERSION = 2;
 /** chat/heartbeat / task lease cadence while an agy turn is in flight. */
@@ -838,6 +1023,110 @@ export function killProcessTree(child, platform = process.platform) {
   }
 }
 
+/** ACP supports steering a running agy session by sending another prompt on its live channel. */
+export async function runAgyLiveTurn(options) {
+  const permission = permissionToAgyArgs(options.permission);
+  const args = [...(options.binaryArgs ?? []), 'acp'];
+  if (options.sandbox) args.push('--sandbox');
+  if (permission.skipPermissions) args.push('--dangerously-skip-permissions');
+  const signal = AbortSignal.any([options.signal ?? new AbortController().signal,
+    AbortSignal.timeout(positiveInt(options.timeoutMs, DEFAULT_TURN_TIMEOUT_MS))]);
+  const child = (options.spawnImpl ?? spawn)(options.binary, args, {
+    cwd: options.cwd, env: commandEnv(options.env), stdio: ['pipe','pipe','pipe'],
+    windowsHide: true, detached: process.platform !== 'win32', shell: shellFor(options.binary),
+  });
+  let sessionId = options.conversationId, running = false, echo;
+  const pending = new Set();
+  let reply = '';
+  const channel = createLiveRpc(child, { jsonrpc: true, signal,
+    onNotification(message) {
+      const params = message.params ?? {};
+      if (message.method !== 'session/update' || params.sessionId !== sessionId || !running) return;
+      const update = params.update ?? {};
+      const text = update.content?.type === 'text' ? update.content.text : '';
+      if (update.sessionUpdate === 'agent_message_chunk' && typeof text === 'string') {
+        reply += text;
+        options.onEvent?.({ text });
+      } else if (update.sessionUpdate === 'user_message_chunk' && echo && typeof text === 'string') {
+        echo.received += text;
+        if (echo.received.includes(echo.text)) echo.accept();
+      } else if (String(update.sessionUpdate).startsWith('tool_call')) {
+        options.onActivity?.({ kind: 'tool', detail: update.title || '调用工具' });
+      }
+    },
+    onRequest(message) {
+      const choice = message.params?.options?.find(option => option.kind === 'allow_once');
+      return { outcome: permission.skipPermissions && choice ? { outcome: 'selected', optionId: choice.optionId } : { outcome: 'cancelled' } };
+    },
+  });
+  try {
+    let init;
+    try {
+      init = await channel.request('initialize', { protocolVersion: 1, clientCapabilities: {},
+        clientInfo: { name: 'Daxe', version: '1' } }, options.initTimeoutMs ?? 15_000);
+    } catch (error) { throw Object.assign(error, { liveUnavailable: true }); }
+    const method = sessionId ? (init?.agentCapabilities?.sessionCapabilities?.resume !== undefined ? 'session/resume' : 'session/load') : 'session/new';
+    const opened = await channel.request(method, { cwd: options.cwd, mcpServers: [],
+      ...(sessionId ? { sessionId } : {}) });
+    if (sessionId && opened?.sessionId && opened.sessionId !== sessionId) throw Error('Antigravity original session mismatch');
+    sessionId ??= opened?.sessionId;
+    if (!sessionId) throw Error('Antigravity did not identify the session');
+    let config = opened?.configOptions ?? [];
+    let model = options.model, effort = options.effort;
+    const choiceFor = category => config.find(option => option.category === category || option.id === category);
+    const choices = option => (option?.options ?? []).flatMap(choice => choice.options ?? [choice]);
+    if (model && !choices(choiceFor('model')).some(choice => choice.value === model)) {
+      const match = /^(.*)-(xhigh|high|medium|low)$/i.exec(model);
+      if (match && choices(choiceFor('model')).some(choice => choice.value === match[1])) {
+        model = match[1]; effort ??= match[2].toLowerCase();
+      }
+    }
+    for (const [category, value] of [['model', model], ['thought_level', effort], ['mode', permission.mode]]) {
+      const choice = choiceFor(category);
+      if (!value || !choice || choice.currentValue === value) continue;
+      if (!choices(choice).some(option => option.value === value)) {
+        if (category === 'mode' && value === 'auto') continue;
+        throw Error('Antigravity model, effort or mode is not available: ' + value);
+      }
+      const changed = await channel.request('session/set_config_option', { sessionId, configId: choice.id, value });
+      config = changed?.configOptions ?? config;
+    }
+    await options.onSession?.(sessionId);
+    const parts = (text, images = []) => [{ type: 'text', text }, ...images.map(image => ({
+      type: 'image', mimeType: image.mimeType ?? image.mediaType, data: image.data,
+    }))];
+    running = true;
+    const first = channel.request('session/prompt', { sessionId, prompt: parts(options.prompt, options.images) }, options.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS);
+    options.onSteerReady?.(async prepared => {
+      if (!running || signal.aborted || echo) return false;
+      let accept;
+      const echoed = new Promise(resolve => { accept = () => resolve(true); });
+      echo = { text: prepared.text, received: '', accept };
+      const receipt = channel.request('session/prompt', { sessionId, prompt: parts(prepared.text, prepared.images) },
+        options.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS).then(result => {
+        if (result?.sessionId && result.sessionId !== sessionId) throw Error('Antigravity steer session mismatch');
+        if (result?.stopReason !== 'end_turn') throw Error('Antigravity steer acknowledgement unknown');
+        return true;
+      });
+      pending.add(receipt);
+      void receipt.finally(() => pending.delete(receipt)).catch(() => {});
+      try { return await Promise.race([echoed, receipt]); }
+      catch (error) { if (/already in flight|no active|not steerable/i.test(error.message)) return false; throw error; }
+      finally { echo = undefined; }
+    });
+    const result = await first;
+    await Promise.allSettled([...pending]);
+    if (result?.sessionId && result.sessionId !== sessionId) throw Error('Antigravity turn session mismatch');
+    if (result?.stopReason !== 'end_turn') throw Error('Antigravity turn did not complete');
+    return { ok: true, reply: reply.trim(), conversationId: sessionId };
+  } finally {
+    running = false;
+    channel.close();
+    child.stdin.end();
+    killProcessTree(child, options.platform);
+  }
+}
+
 /**
  * Run one headless agy turn. The prompt goes to stdin only. The LAST result
  * event's status is authoritative: exit code 0 with ERROR/CANCELED is failure.
@@ -1489,6 +1778,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
   const conversations = new Map();
   const turnControllers = new Set();
   const chatControllers = new Map();
+  const steerInbox = createRemoteSteerInbox();
 
   function warn(error) {
     if (stopped) return;
@@ -1748,10 +2038,10 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         lastProgressSentAt = now;
         void sendAgyHeartbeat(progress);
       };
-      const turn = await runAgyTurn({
+      const turnOptions = {
         binary: state.binary ?? cfg.binary,
         binaryArgs: cfg.binaryArgs,
-        prompt,
+        prompt, images: task ? [] : message.images,
         cwd,
         env: cfg.env,
         conversationId,
@@ -1768,6 +2058,13 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         platform: process.platform,
         homeDir: home,
         spawnImpl: options.spawnImpl,
+        onSession: task ? undefined : async nativeId => {
+          if (!message.nativeId) {
+            const bound = await request(cfg, 'chat/bind', { id: message.id, nativeId });
+            if (bound?.ok === false) throw Error('Antigravity session binding failed');
+          }
+        },
+        onSteerReady: task ? undefined : steer => steerInbox.register(message.id, steer),
         onActivity: (act) => {
           if (!act?.detail) return;
           const label = String(act.detail).slice(0, 200);
@@ -1796,7 +2093,12 @@ export function createAntigravityBridge(rawConfig, options = {}) {
             ...(agyEvents.length ? { events: agyEvents.slice(-8) } : {}),
           });
         },
-      });
+      };
+      const turn = !task && message.liveSteer ? await runAgyLiveTurn(turnOptions).catch(error => {
+        if (!error.liveUnavailable) throw error;
+        return runAgyTurn(turnOptions);
+      }) : await runAgyTurn(turnOptions);
+      if (!task) await steerInbox.close(message.id);
       if (turn.conversationId) {
         if (conversationId && turn.conversationId !== conversationId)
           throw Error('Antigravity 返回了不同的 conversation_id');
@@ -1853,7 +2155,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
       }
       clearInterval(renew);
       if (controller) turnControllers.delete(controller);
-      if (!task) chatControllers.delete(message.id);
+      if (!task) { chatControllers.delete(message.id); await steerInbox.close(message.id); }
       activeSessions.delete(sessionKey);
     }
   }
@@ -1892,6 +2194,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
       const resources = sampleResources(activeSessions.size, configuredMax);
       const { slots } = resources;
       const poll = await request(config, 'chat/poll', {
+        steerReady: steerInbox.ready(),
         resources,
         bridgeVersion: BRIDGE_VERSION,
         busy: options.updates?.trial || slots === 0,
@@ -1901,6 +2204,7 @@ export function createAntigravityBridge(rawConfig, options = {}) {
         ...pollExtras,
       });
       if (stopped) return;
+      steerInbox.receive(poll?.steers, (path, body) => request(config, path, body), warn);
       if (Array.isArray(poll?.cancelMessageIds)) {
         for (const id of poll.cancelMessageIds) chatControllers.get(id)?.abort(new Error('已手动停止'));
       }

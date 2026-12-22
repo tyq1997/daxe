@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { remoteSteerToken } from './remote-steering.ts';
 import type { NativeChatMessage, NativeChatSettings, NativeChatSnapshot, NativeChatSummary, NativeChatTurn } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
 import { runInBatches } from '../../lib/background-queue.ts';
@@ -71,6 +72,9 @@ export function ensureRemoteChatTables(db: DbHandle): void {
   }
   if (!optionCols.some((col) => col.name === 'auto')) {
     db.sqlite.exec('ALTER TABLE remote_chat_outbox_options ADD COLUMN auto INTEGER');
+  }
+  if (!optionCols.some((col) => col.name === 'non_interactive')) {
+    db.sqlite.exec('ALTER TABLE remote_chat_outbox_options ADD COLUMN non_interactive INTEGER');
   }
   db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_models (
     agent_id TEXT PRIMARY KEY,
@@ -1214,6 +1218,7 @@ export interface PolledRemoteChatMessage {
   prompt: string;
   createdAt: string;
   imageIds: string[];
+  nonInteractive?: true;
   model?: string;
   effort?: string;
   permission?: string;
@@ -1403,6 +1408,7 @@ export function pollRemoteChatOutboxBatch(
       (SELECT effort FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS effort,
       (SELECT permission FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS permission,
       (SELECT auto FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS auto,
+      (SELECT non_interactive FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS nonInteractive,
       (SELECT remote_git FROM remote_chat_outbox_options WHERE outbox_id=remote_chat_outbox.id) AS remoteGit
     FROM remote_chat_outbox
     WHERE agent_id = ? AND cancel_requested=0 AND (status = 'pending' OR (status = 'running' AND updated_at < ?))
@@ -1419,6 +1425,7 @@ export function pollRemoteChatOutboxBatch(
     effort: string | null;
     permission: string | null;
     auto: number | null;
+    nonInteractive: number | null;
     remoteGit: string | null;
   }>;
   if (!rows.length) return [];
@@ -1437,7 +1444,7 @@ export function pollRemoteChatOutboxBatch(
         db.sqlite.exec('CREATE TABLE IF NOT EXISTS remote_bridge_ramp(agent_id TEXT PRIMARY KEY, last_start INTEGER)');
         db.sqlite.prepare('INSERT OR REPLACE INTO remote_bridge_ramp VALUES (?,?)').run(agentId, Date.now());
       }
-      const { images, model, effort, permission, auto, remoteGit, ...message } = row;
+      const { images, model, effort, permission, auto, remoteGit, nonInteractive, ...message } = row;
       let parsedGit: RemoteGitContext | undefined;
       if (remoteGit) {
         try {
@@ -1449,6 +1456,7 @@ export function pollRemoteChatOutboxBatch(
       }
       claimed.push({
         ...message,
+        ...(nonInteractive ? { nonInteractive: true } : {}),
         imageIds: images ? JSON.parse(images) as string[] : [],
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -1698,7 +1706,7 @@ export class RemoteWorkerChat {
     }));
   }
 
-  async read(id: string, cursor?: string): Promise<NativeChatSnapshot & { remoteTurnId?: string; stopping?: boolean }> {
+  async read(id: string, cursor?: string): Promise<NativeChatSnapshot & { remoteTurnId?: string; remoteSteerToken?: string; stopping?: boolean }> {
     const row = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt
        FROM remote_chat_sessions
@@ -1764,7 +1772,7 @@ export class RemoteWorkerChat {
       ...(historyCursor ? { historyCursor } : {}),
       busy: pending.n > 0,
       hasQueuedMessages: pending.queued > 0,
-      ...(activeStream ? { remoteTurnId: activeStream.id, stopping: Boolean(activeStream.stopping) } : {}),
+      ...(activeStream ? { remoteTurnId: activeStream.id, remoteSteerToken: remoteSteerToken(this.db, this.agent.id, activeStream.id), stopping: Boolean(activeStream.stopping) } : {}),
     };
   }
 
@@ -1793,11 +1801,11 @@ export class RemoteWorkerChat {
         this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_images (outbox_id, images) VALUES (?, ?)')
           .run(outboxId, JSON.stringify(input.images.map(image => image.id)));
       }
-      if (input.model?.trim() || input.effort?.trim() || input.remoteGit || input.permission || input.auto) {
-        this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_options (outbox_id, model, effort, remote_git, permission, auto) VALUES (?, ?, ?, ?, ?, ?)')
+      if (input.model?.trim() || input.effort?.trim() || input.remoteGit || input.permission || input.auto || input.waitForReply) {
+        this.db.sqlite.prepare('INSERT INTO remote_chat_outbox_options (outbox_id, model, effort, remote_git, permission, auto, non_interactive) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(outboxId, input.model?.trim() || null, input.effort?.trim() || null,
             input.remoteGit ? JSON.stringify(input.remoteGit) : null,
-            input.permission?.trim() || null, input.auto ? 1 : null);
+            input.permission?.trim() || null, input.auto ? 1 : null, input.waitForReply ? 1 : null);
       }
     })();
     input.onSession({ id: sessionId, title, cwd: '', updatedAt: now });

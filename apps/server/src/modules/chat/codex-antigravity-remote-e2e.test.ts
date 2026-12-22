@@ -87,7 +87,7 @@ async function main() {
       return;
     }
     const resumeAt = args.indexOf('resume');
-    const threadId = resumeAt >= 0 ? args[resumeAt + 1] : '11111111-1111-4111-8111-111111111111';
+    const threadId = resumeAt >= 0 ? args.at(-2) : '11111111-1111-4111-8111-111111111111';
     const emit = value => console.log(JSON.stringify(value));
     emit({ type: 'thread.started', thread_id: threadId });
     emit({ type: 'turn.started' });
@@ -476,7 +476,8 @@ test('TAN-11239 远程 Codex 全链路：签发→下载校验→设备码登录
   assert.match(finalText, /^completed: SECOND resume codex e2e/);
   execs = readInvocations(logPath).filter((item) => item.args[0] === 'exec');
   assert.equal(execs.length, 2);
-  assert.deepEqual(execs[1]!.args.slice(0, 3), ['exec', 'resume', '11111111-1111-4111-8111-111111111111']);
+  assert.deepEqual(execs[1]!.args.slice(0, 2), ['exec', 'resume']);
+  assert.equal(execs[1]!.args.at(-2), '11111111-1111-4111-8111-111111111111');
   assert.equal(execs[1]!.stdin, 'SECOND resume codex e2e');
 
   // 错误摘要与响应不得回显中继 key/mcpKey 或 auth.json 中的凭据。

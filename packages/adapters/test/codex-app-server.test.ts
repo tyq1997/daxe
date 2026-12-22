@@ -1078,3 +1078,17 @@ test('会话存储：损坏/不可读可诊断拒绝，并发写入不丢绑定�
     (error: unknown) => error instanceof CodexAppServerIdentityError,
   );
 });
+
+test('Codex completed image generations survive when the final answer contains only text', async () => {
+  const { codexSnapshot } = await import('../src/codex-chat.ts');
+  const result = codexSnapshot({ id: 'thread', cwd: '/', updatedAt: 1 }, [{ id: 'turn', items: [
+    { type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'generate two images' }] },
+    { type: 'agentMessage', id: 'progress', text: 'Generating' },
+    { type: 'imageGeneration', id: 'img1', status: 'completed', savedPath: '/generated_images/thread/a.png' },
+    { type: 'imageGeneration', id: 'img2', status: 'completed', savedPath: '/generated_images/thread/b.png' },
+    { type: 'imageGeneration', id: 'failed', status: 'failed', savedPath: '/bad.png' },
+    { type: 'agentMessage', id: 'final', text: 'Done' },
+  ] }]);
+  assert.deepEqual(result.messages.at(-1)?.outputPaths, ['/generated_images/thread/a.png', '/generated_images/thread/b.png']);
+  assert.equal(result.messages.at(-1)?.content, 'Done');
+});

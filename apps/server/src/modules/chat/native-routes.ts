@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { CodexWriterBusyError, DshWriterBusyError, mergeTraceStep, type NativeChatSettings, type NativeChatTurn, type NativeChatSnapshot, type NativeChatTraceStep } from '@daex/adapters';
@@ -17,7 +17,8 @@ import { launchWorkBuddyDesktopTask } from './workbuddy-desktop-launch.ts';
 import { detectWorkBuddyDesktop } from '../agents/workbuddy-detection.ts';
 import { chatAccounts, chatAccountScope, requireChatAccount, codexProfileForThread, codexHistoryForTurn, historyAgent, profileThreads, rememberCodexProfile } from './chat-accounts.ts';
 import type { SecretVault } from '../secrets/vault.ts';
-import { ChatAttachments, Upload } from './attachments.ts';
+import { ChatAttachments, outputRevision, Upload } from './attachments.ts';
+import { remoteSteerToken, sendRemoteSteer } from './remote-steering.ts';
 import { parseJson } from '../agents/view.ts';
 import { RemoteWorkerChat, stopRemoteChat } from './remote-chat.ts';
 import { SwrCache } from './model-catalog-cache.ts';
@@ -759,22 +760,28 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         latestActivityMs > 0 &&
         Date.now() - latestActivityMs < 3 * 60_000;
       const busy = snapshot.busy || isServerActive || externalPending;
-      // 按实际消息和运行状态校验，避免同秒更新或客户端未刷新列表时间戳时漏消息。
+      // Revisions include a server-specific value because generated file URLs are signed for this server lifetime.
       const revision = !query.data.cursor
-        ? createHash('sha256').update(JSON.stringify([snapshot, mergedSnapshotMessages, snapshotInterrupted, interruptedReason, busy, isServerActive])).digest('hex')
+        ? createHash('sha256').update(JSON.stringify([snapshot, mergedSnapshotMessages, snapshotInterrupted, interruptedReason,
+          busy, isServerActive, outputRevision])).digest('hex')
         : undefined;
       if (revision && revision === query.data.revision) return reply.code(204).send();
+      const home = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
+      const localOutput = agent.scope !== 'remote' && !agent.deviceId && agent.adapterType !== 'external';
+      const messages = await Promise.all(mergedSnapshotMessages.map(async ({ imagePaths, outputPaths, ...row }) => {
+        if (row.role === 'user') row.content = stripInjectedProjectMemory(row.content);
+        const rendered = imagePaths?.length || row.content.includes('[Daxe 附件 ')
+          ? await attachments.render(row.content, imagePaths ?? [], home) : { content: row.content };
+        const outputs = row.role === 'assistant' && localOutput
+          ? await attachments.outputs(row.content, outputPaths) : [];
+        const items = [...('attachments' in rendered ? rendered.attachments ?? [] : []), ...outputs];
+        return { ...row, ...rendered, ...(items.length ? { attachments: items } : {}) };
+      }));
       if (!query.data.cursor && snapshot.session.id === id) {
         try { recordHistoryReply(originalAgent, snapshot); }
         catch { request.log.warn('无法记录历史会话的验证时间'); }
       }
       deps.archiveMemory?.(request, agent, snapshot);
-      const home = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
-      const messages = await Promise.all(mergedSnapshotMessages.map(async ({ imagePaths, ...row }) => {
-        if (row.role === 'user') row.content = stripInjectedProjectMemory(row.content);
-        if (!imagePaths?.length && !row.content.includes('[Daxe 附件 ')) return row;
-        return { ...row, ...await attachments.render(row.content, imagePaths ?? [], home) };
-      }));
       return {
         ...snapshot,
         messages,
@@ -796,6 +803,17 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff').type(file.type).send(file.bytes);
   });
 
+  app.get(`${prefix}/output-file`, async (request, reply) => {
+    const { agent, attachments } = source(request);
+    if (agent.scope === 'remote' || agent.deviceId || agent.adapterType === 'external') throw appError('NOT_FOUND', '文件不可用');
+    const query = z.object({ path: z.string().min(1).max(32768), signature: z.string().length(64) }).safeParse(request.query);
+    if (!query.success) throw appError('NOT_FOUND', '文件不可用');
+    const file = await attachments.outputFile(query.data.path, query.data.signature);
+    return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff')
+      .header('content-length', file.size).header('content-disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(file.name))
+      .type(file.type).send(createReadStream(file.path));
+  });
+
   app.get(`${prefix}/codex-image`, async (request, reply) => {
     const { agent, attachments } = source(request);
     const parsed = z.object({ path: z.string().min(1).max(2048) }).safeParse(request.query);
@@ -808,12 +826,22 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   app.post(`${prefix}/sessions/:id/steer`, { bodyLimit: 120 * 1024 * 1024 }, async request => {
     const { agent, id, attachments } = source(request);
     const parsed = z.object({
-      turnId: Id, text: z.string().trim().max(40_000), attachments: z.array(Upload).max(20).default([]),
-    }).strict().refine(value => value.text || value.attachments.length).safeParse(request.body);
+      turnId: Id.optional(), remoteToken: z.string().uuid().optional(), external: z.literal(true).optional(), text: z.string().trim().max(40_000), attachments: z.array(Upload).max(20).default([]),
+    }).strict().refine(value => (value.turnId || value.external) && (value.text || value.attachments.length)).safeParse(request.body);
     if (!parsed.success) throw appError('VALIDATION_ERROR', '无效的插话内容或附件');
-    const { turnId, text, attachments: uploads } = parsed.data;
-    const target = steering.get(turnId);
-    if (!agent.enabled || !target || target.agentId !== agent.id || target.sessionId !== id) return { accepted: false };
+    const { turnId, remoteToken, external, text, attachments: uploads } = parsed.data;
+    if (remoteToken && turnId && id && agent.adapterType === 'external') {
+      if (!agent.enabled || remoteSteerToken(deps.db(), agent.id, turnId) !== remoteToken) return { accepted: false };
+      const prepared = await attachments.prepare(text, uploads, false, false, true);
+      const messageId = await sendRemoteSteer(deps.db(), agent.id, id, turnId, remoteToken, prepared.text, prepared.attached);
+      if (!messageId) await attachments.discard(prepared.attached);
+      return messageId ? { accepted: true, messageId, items: prepared.attached } : { accepted: false };
+    }
+    const target = turnId ? steering.get(turnId) : undefined;
+    const externalProvider = external && !turnId && id && !active.has(`${agent.adapterType}:${id}`)
+      ? nativeChatProvider(deps.db(), historyAgent(deps, agent, id), deps.env) : undefined;
+    if (!agent.enabled || (!externalProvider?.steerExternal &&
+        (!target || target.agentId !== agent.id || target.sessionId !== id))) return { accepted: false };
     const localReferences = uploads.some(file => 'localPath' in file);
     if (localReferences) {
       requireDesktop(request);
@@ -821,8 +849,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     }
     const prepared = uploads.length ? await attachments.prepare(text, uploads, true, localReferences) : undefined;
     try {
-      const accepted = steering.get(turnId) === target &&
-        await target.steer(prepared?.text ?? text, prepared);
+      const accepted = externalProvider?.steerExternal && id
+        ? await externalProvider.steerExternal(id, prepared?.text ?? text, prepared)
+        : Boolean(target && turnId && steering.get(turnId) === target && await target.steer(prepared?.text ?? text, prepared));
       if (!accepted && prepared) await attachments.discard(prepared.attached);
       return { accepted, ...(accepted && prepared ? { items: prepared.attached } : {}) };
     } catch {
@@ -911,6 +940,17 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     let completedSessionId = fork ? undefined : sessionId;
     const turnStartedAt = new Date().toISOString();
     let streamedText = '';
+    const outputWrites: Promise<void>[] = [];
+    const sentOutputs = new Set<string>();
+    const emitOutputs = async (content: string, paths?: string[]) => {
+      if (agent.scope === 'remote' || agent.deviceId || agent.adapterType === 'external') return;
+      const items = (await attachments.outputs(content, paths)).filter(item => {
+        if (sentOutputs.has(item.url)) return false;
+        sentOutputs.add(item.url);
+        return true;
+      });
+      if (items.length) write({ type: 'outputAttachments', items });
+    };
     let streamedTrace: NativeChatTraceStep[] = [];
     let checkpointSessionId = fork ? undefined : sessionId;
     try {
@@ -982,6 +1022,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           else rememberCodexProfile(deps.db(), agentForTurn, session);
           write({ type: 'session', session, ...(history && session.id !== sessionId ? { continued: true } : {}) });
         },
+        onOutput: (paths) => { outputWrites.push(emitOutputs('', paths)); },
         onDelta: (text) => {
           if (text.trim()) receivedReply = true;
           const isFirst = streamedText.length === 0;
@@ -1000,6 +1041,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         },
         onQueued: () => write({ type: 'queued' }),
       });
+      await Promise.all(outputWrites);
+      await emitOutputs(streamedText);
       clearInflightTurn(agent.id, checkpointSessionId);
       if (receivedReply && !controller.signal.aborted && !agent.deviceId && agent.scope === 'local') {
         try {
@@ -1121,7 +1164,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     }
     if (!stat.isDirectory() && !stat.isFile()) throw appError('VALIDATION_ERROR', '请选择普通文件');
     if (body.data.openInSystem) {
-      if (!stat.isDirectory() && !/\.(?:txt|md|csv|json|log|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|zip|7z|tar|gz|mp[34]|wav)$/i.test(resolved)) {
+      if (!stat.isDirectory() && !/\.(?:txt|md|csv|json|log|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|zip|7z|tar|gz|mp[34]|m4v|mov|webm|mkv|avi|wmv|flv|mpg|mpeg|3gp|mts|m2ts|ogv|wav)$/i.test(resolved)) {
         throw appError('VALIDATION_ERROR', '此类型请在文件夹中查看');
       }
       if (process.platform === 'win32') {

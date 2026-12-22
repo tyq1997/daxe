@@ -43,6 +43,7 @@ export interface NativeChatMessage {
   error?: string;
   createdAt: string;
   imagePaths?: string[];
+  outputPaths?: string[];
   trace?: NativeChatTraceStep[];
 }
 
@@ -77,6 +78,7 @@ export interface NativeChatTurn {
   memory?: { url: string; token: string; tools?: string[]; writable: boolean; teamMemory: boolean; automaticWrite?: boolean };
   onSession(session: NativeChatSummary): void;
   onDelta(text: string): void;
+  onOutput?(paths: string[]): void;
   onFinalText?(text: string): void;
   /** Trusted server-side binding for a single explicitly selected local thread. */
   codexHistory?: { home: string; fallbackOnly: boolean; onResumed(): void };
@@ -202,6 +204,11 @@ export function readCodexUserMessage(parts: unknown[]): { content: string; image
   return { content: text === rawText ? text : text.trimEnd(), imagePaths: [...new Set(imagePaths)] };
 }
 
+function completedImagePath(item: Record<string, unknown>): string {
+  return item['type'] === 'imageGeneration' && item['status'] === 'completed'
+    ? string(item['savedPath']) : '';
+}
+
 function codexReasoningText(item: Record<string, unknown>): string {
   const summaryParts = Array.isArray(item['summary'])
     ? item['summary'].map((part) => (typeof part === 'string' ? part : string(record(part)['text']))).filter(Boolean)
@@ -274,7 +281,7 @@ function codexItemTraceStep(item: Record<string, unknown>, fallbackStatus: 'runn
   return null;
 }
 
-function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown>[], historyCursor?: string): NativeChatSnapshot {
+export function codexSnapshot(thread: Record<string, unknown>, turns: Record<string, unknown>[], historyCursor?: string): NativeChatSnapshot {
   const session = summary(thread);
   const messages: NativeChatMessage[] = [];
   for (const turn of turns.slice(-100)) {
@@ -282,9 +289,12 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
     const turnInProgress = ['inProgress', 'in_progress'].includes(string(turn['status']));
     const pendingTrace: NativeChatTraceStep[] = [];
     let attachedToAssistant = false;
+    const outputs: string[] = [];
     for (const item of items) {
       const role = item['type'] === 'userMessage' ? 'user' : item['type'] === 'agentMessage' ? 'assistant' : null;
       if (!role) {
+        const path = completedImagePath(item);
+        if (path) outputs.push(path);
         const traceStep = codexItemTraceStep(item, turnInProgress ? 'running' : 'done');
         if (traceStep) pendingTrace.push(traceStep);
         continue;
@@ -292,7 +302,7 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
       const { content, imagePaths } = role === 'user' && Array.isArray(item['content'])
         ? readCodexUserMessage(item['content'])
         : { content: string(item['text']), imagePaths: [] };
-      if (content || imagePaths.length > 0) {
+      if (content || imagePaths.length > 0 || (role === 'assistant' && outputs.length)) {
         const trace = role === 'assistant' && pendingTrace.length > 0 ? pendingTrace.splice(0, pendingTrace.length) : undefined;
         if (role === 'assistant') attachedToAssistant = true;
         messages.push({
@@ -301,7 +311,17 @@ function snapshot(thread: Record<string, unknown>, turns: Record<string, unknown
           createdAt: turn['startedAt'] ? date(turn['startedAt']) : session.updatedAt,
           ...(imagePaths.length > 0 ? { imagePaths } : {}),
           ...(trace ? { trace } : {}),
+          ...(role === 'assistant' && outputs.length ? { outputPaths: outputs.splice(0) } : {}),
         });
+      }
+    }
+    if (outputs.length) {
+      const last = messages.at(-1);
+      if (attachedToAssistant && last?.role === 'assistant') {
+        last.outputPaths = [...new Set([...(last.outputPaths ?? []), ...outputs])];
+      } else {
+        messages.push({ id: string(turn['id']) + '-outputs', role: 'assistant', content: '',
+          status: 'done', createdAt: session.updatedAt, outputPaths: outputs });
       }
     }
     if (pendingTrace.length > 0) {
@@ -336,7 +356,7 @@ function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unkn
   // A reader can omit intermediate turns as well as the latest one. Align a
   // bounded window by turn ID so recovery never crosses the API page boundary.
   const recent = turns.slice(-8);
-  const sizes = recent.map(turn => snapshot({}, [turn]).messages.length);
+  const sizes = recent.map(turn => codexSnapshot({}, [turn]).messages.length);
   let offset = current.messages.length - sizes.reduce((a, b) => a + b, 0);
   let index = 0;
   let anchored = false;
@@ -370,7 +390,7 @@ function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unkn
       const start = offset;
       offset += count;
       const original = current.messages.slice(start, offset);
-      const known = original.filter(m => m.content || m.imagePaths?.length);
+      const known = original.filter(m => m.content || m.imagePaths?.length || m.outputPaths?.length);
       let pos = 0;
       let extended = false;
       for (const message of visible) {
@@ -387,7 +407,7 @@ function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unkn
       }
       // A mismatch can be an edit or rollback. Do not replace authoritative content.
       if (pos !== known.length || (!extended && visible.length === known.length)) continue;
-      const traces = original.filter(m => !m.content && !m.imagePaths?.length && m.trace?.length);
+      const traces = original.filter(m => !m.content && !m.imagePaths?.length && !m.outputPaths?.length && m.trace?.length);
       current.messages.splice(start, count, ...visible, ...traces);
       offset = start + visible.length + traces.length;
     } else {
@@ -697,7 +717,7 @@ export class CodexChat {
       thread = await this.threadMetadata(channel, threadId, true);
       turns = Array.isArray(thread['turns']) ? thread['turns'].map(record) : [];
     }
-    const current = snapshot(thread, turns, nextCursor);
+    const current = codexSnapshot(thread, turns, nextCursor);
     if (checkTail && !cursor) {
       const home = this.options.env['CODEX_HOME'] || join(homedir(), '.codex');
       const tails = await latestCodexTurns(string(thread['path']), join(home, 'sessions'), threadId, string(turns.at(-8)?.['id'] ?? turns[0]?.['id']));
@@ -1040,6 +1060,8 @@ export class CodexChat {
           }
           if (method === 'item/completed' && params['turnId'] === turnId) {
             const item = record(params['item']);
+            const output = completedImagePath(item);
+            if (output) input.onOutput?.([output]);
             if (item['type'] === 'agentMessage' && typeof item['text'] === 'string') {
               const id = string(item['id']) || lastMessageId || 'agent-message';
               if (!streamedMessages.has(id)) emitMessage(id, item['text']);

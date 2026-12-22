@@ -60,3 +60,10 @@ test('真实渲染器：表格对齐与滚动容器、可点击链接、有序�
   assert.ok(html.includes('<del>旧方案</del>'), '支持删除线');
   assert.ok(html.includes('<ol class="md-list md-list--ordered">'), '有序列表渲染为 ol');
 });
+
+test('explicit Markdown media renders safe remote image and video with controls', () => {
+  const html = render('![Image](https://example.com/image.png)\n![Video](https://example.com/clip.mp4)');
+  assert.match(html, /<img[^>]+src="https:\/\/example.com\/image.png"/);
+  assert.match(html, /<video[^>]+src="https:\/\/example.com\/clip.mp4"/);
+  assert.doesNotMatch(render('![bad](javascript:alert(1))'), /<img|<video/);
+});

@@ -188,7 +188,8 @@ export function securityHeaders(options: { apiOrigin?: string; reportOnly?: bool
     // importmap 必须是内联脚本；用固定 hash 放行（改动 apps/web/index.html 的 importmap 后需更新）。
     "script-src 'self' https://esm.sh 'sha256-4T/G4jjZoUVFgT74NPL5quvkpP53avPWt9U8E3maYv8='",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https:",
     `connect-src ${connect}`,
     "font-src 'self' data:",
     "object-src 'none'",

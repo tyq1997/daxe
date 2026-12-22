@@ -1,4 +1,5 @@
-import { acpActivity, TURN_IDLE_MS } from './turn-progress.ts';
+import { randomUUID } from 'node:crypto';
+import { acpActivity } from './turn-progress.ts';
 import { acpModelSettings, acpSelect } from './acp-model-options.ts';
 import { allowAcpToolOnce, approveNativeAcpMemory, extractAcpContentText, nativeAcpPrompt, nativeAcpMemoryServers, withNativeAcp, workBuddyMemoryAllowedTools } from './native-acp.ts';
 import type { NativeChatTurn } from './codex-chat.ts';
@@ -128,6 +129,22 @@ export async function workBuddyAcpSession(options: Options) {
     if (turn) {
       prompting = true;
       signal?.throwIfAborted();
+      const turnId = randomUUID();
+      turn.onSteerReady?.(turnId, async (text, media) => {
+        if (!prompting || signal?.aborted || !target) return false;
+        try {
+          const { result } = await channel.request('session/steer', {
+            sessionId: target, contentBlocks: nativeAcpPrompt(text, media?.images),
+            clientUserMessageId: randomUUID(),
+          }, 30_000);
+          const receipt = result as { steered?: boolean };
+          if (typeof receipt?.steered !== 'boolean') throw new Error('WorkBuddy steer receipt missing');
+          return receipt.steered;
+        } catch (error) {
+          if (error instanceof Error && /method not found|unknown method|no active session|not steerable/i.test(error.message)) return false;
+          throw error;
+        }
+      });
       // 接收回执应在 prompt 发出后立即产生；放到本轮结束会把“无响应”误判成正常等待。
       turn.onAccepted?.();
       if (idleMs && idleMs > 0) {
@@ -150,6 +167,7 @@ export async function workBuddyAcpSession(options: Options) {
           throw new Error('WorkBuddy 本轮未完成（' + String(reply?.stopReason ?? '缺少停止原因').slice(0, 60) + '）');
         }
       } finally {
+        prompting = false;
         clearInterval(watchdog);
         watchdog = undefined;
       }

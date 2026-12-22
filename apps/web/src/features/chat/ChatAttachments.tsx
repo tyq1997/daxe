@@ -3,7 +3,7 @@ import { agentTeamHeaders } from '../agents/team-auth.ts';
 import { readCurrentTeam } from '../teams/team-context.ts';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { defaultToken, toast } from '../../lib/api.ts';
+import { createApiClient, defaultToken, toast } from '../../lib/api.ts';
 import { copyToClipboard } from '../../lib/clipboard.ts';
 import { encodeFile } from '../../lib/encode-file.ts';
 import type { ChatAttachment } from './chatStore.ts';
@@ -56,7 +56,7 @@ export async function encodeChatFile(file: File, allowLocal: boolean) {
   return encodeFile(file);
 }
 
-export function useChatAttachments(key: string, drafts: Map<string, File[]>, allowLocalVideo = false) {
+export function useChatAttachments(key: string, drafts: Map<string, File[]>, allowLocalVideo = false, allowRemoteFiles = false) {
   const files = drafts.get(key) ?? [];
   const [, refresh] = useState(0);
   const [failure, setFailure] = useState<{ key: string; message: string }>();
@@ -80,7 +80,7 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>, all
         : file;
     });
     if (!selected.length) return false;
-    const unsupported = selected.find((file) => !DOCUMENTS.test(file.name) && !IMAGES.test(file.name) && !VIDEOS.test(file.name));
+    const unsupported = !allowLocalVideo && !allowRemoteFiles && selected.find((file) => !DOCUMENTS.test(file.name) && !IMAGES.test(file.name) && !VIDEOS.test(file.name));
     if (unsupported) {
       setError(`不支持此附件格式：${unsupported.name}`);
       return false;
@@ -102,7 +102,7 @@ export function useChatAttachments(key: string, drafts: Map<string, File[]>, all
   return {
     files, error, choose, reset, fail: setError,
     picker: <input ref={input} type="file" multiple hidden aria-label="选择图片或文件"
-      accept="image/png,image/jpeg,image/gif,image/webp,video/*,.mp4,.m4v,.mov,.webm,.mkv,.avi,.wmv,.flv,.mpg,.mpeg,.3gp,.mts,.m2ts,.ogv,.pdf,.docx,.txt,.md,.csv,.json"
+      accept={allowRemoteFiles ? undefined : "image/png,image/jpeg,image/gif,image/webp,video/*,.mp4,.m4v,.mov,.webm,.mkv,.avi,.wmv,.flv,.mpg,.mpeg,.3gp,.mts,.m2ts,.ogv,.pdf,.docx,.txt,.md,.csv,.json" + (allowLocalVideo ? ",.doc,.xlsx,.xls,.pptx,.ppt,.zip,.7z,.tar,.gz" : "")}
       onChange={(event) => {
         const selected = event.currentTarget.files;
         if (selected) choose(selected);
@@ -564,8 +564,10 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const host = useRef<HTMLDivElement>(null);
   const isImage = attachment.type.startsWith('image/');
+  const isVideo = attachment.type.startsWith('video/');
   useEffect(() => {
     if (!isImage || !host.current) return;
+    if (typeof IntersectionObserver === 'undefined') { setShowImage(true); return; }
     const watcher = new IntersectionObserver(([entry]) => {
       if (entry?.isIntersecting) { setShowImage(true); watcher.disconnect(); }
     }, { rootMargin: '200px' });
@@ -575,6 +577,8 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
 
   useEffect(() => {
     if (!showImage) return;
+    setPreview('');
+    setError('');
     const controller = new AbortController();
     let objectUrl: string | undefined;
     void attachmentRequest(attachment.url, controller.signal)
@@ -583,7 +587,7 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
         if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
         setPreview(objectUrl);
-      }).catch(() => { if (!controller.signal.aborted) setError('图片无法预览'); });
+      }).catch(() => { if (!controller.signal.aborted) setError('附件无法预览'); });
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [attachment.url, showImage]);
 
@@ -643,7 +647,7 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
     <button type="button" onClick={() => void copyToClipboard(attachment.localPath!).then(ok => toast(ok ? '已复制文件路径' : '复制失败', ok ? 'info' : 'error'))}>复制路径</button>
   </div>;
   return <div className={`chat-attachment${isImage ? ' is-image' : ''}`} ref={host}>
-    {preview && (
+    {isImage && preview && (
       <div style={{ position: 'relative', display: 'inline-block' }} onContextMenu={openMenu}>
         <img
           src={preview}
@@ -651,9 +655,9 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
           title="点击查看大图，右键可复制"
           onClick={() => setExpanded(true)}
           style={{
-            maxWidth: 112,
-            maxHeight: 84,
-            objectFit: 'cover',
+            maxWidth: attachment.output ? 'min(100%, 420px)' : 112,
+            maxHeight: attachment.output ? 360 : 84,
+            objectFit: attachment.output ? 'contain' : 'cover',
             borderRadius: 6,
             cursor: 'zoom-in',
             border: '1px solid var(--border, #e2e8f0)',
@@ -688,6 +692,12 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
     {expanded && preview && (
       <ImageLightboxModal src={preview} name={attachment.name} onClose={() => setExpanded(false)} />
     )}
+    {isVideo && preview && (
+      <video src={preview} controls preload="metadata" onError={() => setError('浏览器无法播放此格式，可使用本机播放器')} style={{ maxWidth: '100%', maxHeight: 360, borderRadius: 6 }} />
+    )}
+    {isVideo && !preview && !showImage && (
+      <button type="button" onClick={() => setShowImage(true)}>播放视频</button>
+    )}
     {!isImage && (
       <button
         type="button"
@@ -698,6 +708,12 @@ export function ChatAttachmentView({ attachment }: { attachment: ChatAttachment 
         {attachment.name}
       </button>
     )}
+    {attachment.outputPath && <button type="button" onClick={() => {
+      void createApiClient({ onError: () => {} }).post('/api/chat/file-preview', {
+        href: attachment.outputPath, ...(isVideo ? { openInSystem: true } : { revealInFolder: true }),
+      }).catch(() => toast('无法打开本机文件', 'error'));
+    }}>{isVideo ? '本机播放' : '打开文件夹'}</button>}
+    {attachment.output && isImage && <button type="button" onClick={() => void download()}>{attachment.name} · 下载</button>}
     {menuPos && (
       <AttachmentContextMenu
         x={menuPos.x}

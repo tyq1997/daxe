@@ -1,3 +1,4 @@
+import type { NativeChatTurn } from '../src/codex-chat.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -229,4 +230,38 @@ test('失败分类与坏 JSON 行', () => {
   assert.equal(classifyClaudeFailure('boom', 2).code, 'CLAUDE_EXIT');
   assert.equal(parseClaudeLine('not-json'), null);
   assert.deepEqual(parseClaudeLine('{"type":"text"}'), { type: 'text' });
+});
+
+test('Claude Code streaming chat keeps stdin open for acknowledged messages with document and image content', async () => {
+  const child = new FakeChild();
+  const events: RunEventInput[] = [];
+  const spawned: string[][] = [];
+  const adapter = new ClaudeCodeAdapter({ spawnImpl: (_command, args) => {
+    spawned.push(args);
+    return child as unknown as ChildProcess;
+  } });
+  let steer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1] | undefined;
+  const run = adapter.runChat(input('first', events), 'same-session', {
+    sessionId: 'same-session', prompt: 'first', signal: new AbortController().signal,
+    onSession: session => assert.equal(session.id, 'same-session'),
+    onDelta() {}, onSteerReady: (_, callback) => { steer = callback; },
+  });
+  child.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'same-session' }) + '\n');
+  assert.ok(steer);
+  const delivered = steer!('read the document /tmp/report.pdf', { images: [
+    { id: 'image', name: 'image.png', mimeType: 'image/png', data: 'YWJjZA==' },
+  ] });
+  const messages = child.stdinText.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].session_id, 'same-session');
+  assert.deepEqual(messages[1].message.content, [
+    { type: 'text', text: 'read the document /tmp/report.pdf' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJjZA==' } },
+  ]);
+  child.stdout.write(JSON.stringify({ type: 'user', uuid: messages[1].uuid, session_id: 'same-session', message: messages[1].message }) + '\n');
+  assert.equal(await delivered, true);
+  child.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'same-session' }) + '\n');
+  child.emit('close', 0, null);
+  assert.equal((await run).exitCode, 0);
+  assert.ok(spawned[0]?.includes('--replay-user-messages'));
 });

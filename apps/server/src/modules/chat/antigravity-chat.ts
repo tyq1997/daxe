@@ -4,7 +4,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
-  AntigravityAdapter, antigravityAcpTurn, formatToolTraceStep, mergeTraceStep, TURN_IDLE_MS, type AgentRunInput, type AntigravityAdapterOptions, type NativeChatMessage, type NativeChatSnapshot,
+  AntigravityAdapter, antigravityAcpTurn, formatToolTraceStep, mergeTraceStep, type AgentRunInput, type AntigravityAdapterOptions, type NativeChatMessage, type NativeChatSnapshot,
   type NativeChatSummary, type NativeChatTraceStep, type NativeChatTurn,
   BoundedLru, fileSignature, iterateJsonlBackwards, iterateJsonlForwards,
 } from '@daex/adapters';
@@ -167,7 +167,9 @@ function brainRowMessage(id: string, row: Record<string, unknown>, start: number
   }
   if (row['type'] === 'PLANNER_RESPONSE' && row['status'] === 'DONE' && row['source'] === 'MODEL' && typeof row['content'] === 'string') {
     const text = row['content'].trim();
-    if (!text) return null;
+    const media = Array.isArray(row['media']) ? row['media'] : [];
+    const outputPaths = media.flatMap(item => item && typeof item === 'object' && typeof item.uri === 'string' ? [item.uri] : []);
+    if (!text && !outputPaths.length) return null;
     const ownTrace = extractBrainTraceSteps(row);
     return {
       message: {
@@ -177,6 +179,7 @@ function brainRowMessage(id: string, row: Record<string, unknown>, start: number
         status: 'done',
         createdAt: typeof row['created_at'] === 'string' ? row['created_at'] : mtimeIso,
         ...(ownTrace.length ? { trace: ownTrace } : {}),
+        ...(outputPaths.length ? { outputPaths } : {}),
       },
     };
   }
@@ -576,6 +579,7 @@ export class AntigravityChat {
       : input.signal;
     const createdAt = new Date().toISOString();
     let response = '';
+    const steeredMessages: NativeChatMessage[] = [];
     let trace: NativeChatTraceStep[] = [];
     let sessionEmitted = false;
     let acceptedEmitted = false;
@@ -624,9 +628,15 @@ export class AntigravityChat {
         onAccepted: () => emitAccepted(),
         onDelta,
         onTrace,
+        onSteerReady: input.onSteerReady ? (turnId, steer) => input.onSteerReady!(turnId, async (text, media) => {
+          const accepted = await steer(text, media);
+          if (accepted) steeredMessages.push({ id: randomUUID(), role: 'user', content: text,
+            status: 'done', createdAt: new Date().toISOString() });
+          return accepted;
+        }) : undefined,
       };
       const runWithOptions = (turnOptions: typeof options, turnPrompt: string) =>
-        input.memory?.teamMemory || input.images?.length
+        input.onSteerReady || input.memory?.teamMemory || input.images?.length
           ? antigravityAcpTurn(turnOptions, { ...acpTurn, sessionId: turnOptions.conversationId, prompt: turnPrompt })
           : this.sendHeadless(turnOptions, turnPrompt, signal, {
               onDelta,
@@ -665,6 +675,7 @@ export class AntigravityChat {
       const finalizedTrace = trace.map((step) => step.status === 'running' ? { ...step, status: 'done' as const } : step);
       const messages: NativeChatMessage[] = [...(previous?.messages ?? []),
         { id: randomUUID(), role: 'user', content: input.prompt, status: 'done', createdAt },
+        ...steeredMessages,
         ...(response || finalizedTrace.length ? [{ id: randomUUID(), role: 'assistant' as const, content: response, status: 'done' as const, createdAt: updatedAt,
           ...(finalizedTrace.length ? { trace: finalizedTrace } : {}) }] : []),
       ];

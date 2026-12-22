@@ -47,6 +47,7 @@ export class ClaudeChat implements ChatProvider {
     const cwd = previous?.session.cwd ?? this.cwd;
     const adapter = new ClaudeCodeAdapter({ ...this.options, cwd });
     let response = '';
+    const additions: NativeChatMessage[] = [];
     let error = '';
     const createdAt = new Date().toISOString();
     input.signal.throwIfAborted();
@@ -58,7 +59,24 @@ export class ClaudeChat implements ChatProvider {
           input.onDelta(event.payload.text);
         } else if (event.type === 'error') error = String(event.payload.message);
       },
-    }, input.sessionId);
+    }, input.sessionId, input.onSteerReady || input.images?.length ? {
+      ...input,
+      onSession: session => {
+        if (!previous) {
+          const saved = this.db.sqlite.prepare('INSERT OR IGNORE INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?)')
+            .run(session.id, this.agentId, session.title, cwd, session.updatedAt, JSON.stringify([
+              { id: randomUUID(), role: 'user', status: 'done', content: input.prompt, createdAt },
+            ]));
+          if (!saved.changes) return;
+        }
+        input.onSession({ ...session, ...(previous ? { title: previous.session.title } : {}) });
+      },
+      onSteerReady: input.onSteerReady ? (turnId, steer) => input.onSteerReady!(turnId, async (text, media) => {
+        const accepted = await steer(text, media);
+        if (accepted) additions.push({ id: randomUUID(), role: 'user', status: 'done', content: text, createdAt: new Date().toISOString() });
+        return accepted;
+      }) : undefined,
+    } : undefined);
     input.signal.throwIfAborted();
     if (error || result.exitCode !== 0) throw new Error(error || 'Claude Code 执行失败');
     const id = result.sessionId;
@@ -67,14 +85,16 @@ export class ClaudeChat implements ChatProvider {
     const updatedAt = new Date().toISOString();
     const messages = JSON.stringify([...(previous?.messages ?? []),
       { id: randomUUID(), role: 'user', status: 'done', content: input.prompt, createdAt },
+      ...additions,
       { id: randomUUID(), role: 'assistant', status: 'done', content: response, createdAt: updatedAt },
     ]);
     if (previous) {
       this.db.sqlite.prepare('UPDATE native_agent_chat SET messages=?, updated_at=? WHERE id=? AND agent_id=?')
         .run(messages, updatedAt, id, this.agentId);
     } else {
-      this.db.sqlite.prepare('INSERT INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?)')
+      const saved = this.db.sqlite.prepare('INSERT INTO native_agent_chat(id,agent_id,title,cwd,updated_at,messages) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET messages=excluded.messages,updated_at=excluded.updated_at WHERE native_agent_chat.agent_id=excluded.agent_id')
         .run(id, this.agentId, title, cwd, updatedAt, messages);
+      if (!saved.changes) throw appError('CONFLICT', 'Claude Code 会话已被其他智能体绑定');
     }
     input.onSession({ id, title, cwd, updatedAt });
     input.onAccepted?.();

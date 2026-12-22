@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import type { NativeChatTurn } from './codex-chat.ts';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { killProcessTree } from './supervisor.ts';
@@ -38,6 +40,7 @@ export interface ClaudeStreamEvent {
   type?: string;
   subtype?: string;
   session_id?: string;
+  uuid?: string;
   is_error?: boolean;
   result?: string;
   usage?: { input_tokens?: number; output_tokens?: number };
@@ -160,10 +163,10 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   }
 
   /** Daxe stores Claude's native session id independently of the short-lived run. */
-  async runChat(input: AgentRunInput, sessionId?: string) {
+  async runChat(input: AgentRunInput, sessionId?: string, native?: NativeChatTurn) {
     if (sessionId && !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) throw new Error('无效的 Claude 会话 ID');
     try {
-      const result = await this.run(input, sessionId);
+      const result = await this.run(input, sessionId, native);
       return { ...result, sessionId: this.sessions.get(input.runId) };
     } finally {
       this.sessions.delete(input.runId);
@@ -181,11 +184,23 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     if (child) killProcessTree(child);
   }
 
-  private run(input: AgentRunInput, resumeSessionId?: string): Promise<AgentRunResult> {
+  private run(input: AgentRunInput, resumeSessionId?: string, native?: NativeChatTurn): Promise<AgentRunResult> {
     return new Promise<AgentRunResult>((resolve) => {
       let child: ChildProcess;
+      const streamingInput = Boolean(native?.onSteerReady || native?.images?.length);
+      const pending = new Map<string, { resolve: (accepted: boolean) => void; reject: (error: Error) => void }>();
+      let nativeSession = resumeSessionId;
+      let announced = false;
+      let accepting = streamingInput;
+      const userMessage = (uuid: string, text: string, images: NativeChatTurn['images'] = []) => JSON.stringify({
+        type: 'user', uuid, session_id: nativeSession ?? '', parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'text', text },
+          ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.data } }))] },
+      }) + '\n';
+      const args = this.buildArgs(input.prompt, resumeSessionId);
+      if (streamingInput) args.push('--input-format', 'stream-json', '--replay-user-messages');
       try {
-        child = this.spawnImpl(this.command, this.buildArgs(input.prompt, resumeSessionId), {
+        child = this.spawnImpl(this.command, args, {
           cwd: this.cwd,
           env: { ...process.env, ...this.env },
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -194,8 +209,9 @@ export class ClaudeCodeAdapter implements AgentAdapter {
           shell: needsShell(this.command, this.platform),
         });
         // 子进程可能提前退出（EPIPE）：吞掉 stdin 错误，由 exit 码决定结果。
-    child.stdin?.on('error', () => undefined);
-    child.stdin?.end(input.prompt);
+        child.stdin?.on('error', () => undefined);
+        if (streamingInput) child.stdin?.write(userMessage(randomUUID(), input.prompt, native?.images));
+        else child.stdin?.end(input.prompt);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.failure(input, { code: 'CLAUDE_NOT_INSTALLED', message, retryable: false });
@@ -210,6 +226,9 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       const finalize = (code: number | null, signal: string | null, forced?: ClaudeFailure) => {
         if (finalized) return;
         finalized = true;
+        accepting = false;
+        for (const receipt of pending.values()) receipt.reject(new Error('Claude Code steer receipt missing'));
+        pending.clear();
         this.children.delete(input.runId);
         input.signal.removeEventListener('abort', onAbort);
         const failure =
@@ -241,6 +260,42 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         if (!event) {
           parseFailed = true;
           return;
+        }
+        if (streamingInput && native) {
+          if (event.session_id && !announced) {
+            nativeSession = event.session_id;
+            if (resumeSessionId && nativeSession !== resumeSessionId) {
+              killProcessTree(child);
+              return;
+            }
+            announced = true;
+            native.onSession({ id: nativeSession, title: input.prompt.trim().slice(0, 80),
+              cwd: this.cwd ?? process.cwd(), updatedAt: new Date().toISOString() });
+            native.onSteerReady?.(randomUUID(), (text, media) => {
+              if (!accepting || input.signal.aborted || !child.stdin?.writable) return Promise.resolve(false);
+              const uuid = randomUUID();
+              return new Promise<boolean>((resolve, reject) => {
+                pending.set(uuid, { resolve, reject });
+                child.stdin!.write(userMessage(uuid, text, media?.images), error => {
+                  if (error && pending.delete(uuid)) reject(error);
+                });
+              });
+            });
+          }
+          if (event.type === 'user' && event.uuid) {
+            const receipt = pending.get(event.uuid);
+            if (receipt) {
+              pending.delete(event.uuid);
+              receipt.resolve(true);
+            }
+            native.onAccepted?.();
+          }
+          if (event.type === 'result') {
+            accepting = false;
+            // EOF prevents a new turn from being started after this run finishes.
+            // Claude drains messages already admitted on this input stream.
+            child.stdin?.end();
+          }
         }
         const failure = this.handleEvent(input.runId, event, input);
         if (failure) resultFailure = failure;
