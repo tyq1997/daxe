@@ -11,7 +11,8 @@ for (const platform of ['dsh', 'workbuddy', 'codex', 'antigravity']) {
   const file = new URL(platform + '-remote-bridge.mjs', root);
   const original = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
   if (!markers.test(original)) throw Error('Missing steering markers in ' + platform);
-  const block = source.slice(start, ['dsh', 'workbuddy'].includes(platform) ? rpc : undefined).trimEnd();
+  const block = source.slice(start, ['dsh', 'workbuddy'].includes(platform) ? rpc : undefined).trimEnd()
+    .replace('export function createLiveRpc', 'function createLiveRpc');
   const updated = original.replace(markers, () => '// BEGIN REMOTE STEER SHARED\n' + block + '\n// END REMOTE STEER SHARED');
   if (updated !== original) {
     if (process.argv.includes('--check')) throw Error('Stale steering protocol in ' + platform);

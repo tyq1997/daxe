@@ -116,7 +116,7 @@ async function stageRemoteSteer(command, send, turn) {
 // Line-delimited JSON-RPC channel for native CLI conversations. Keeping the
 // actual channel open is essential: sending another CLI invocation would
 // create a different writer or wait for the current request to finish.
-function createLiveRpc(child, { jsonrpc = false, signal, onNotification, onRequest } = {}) {
+export function createLiveRpc(child, { jsonrpc = false, signal, onNotification, onRequest } = {}) {
   let nextId = 0, buffer = '', closed = false;
   const pending = new Map();
   let end;
