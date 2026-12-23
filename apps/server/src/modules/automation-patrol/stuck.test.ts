@@ -9,6 +9,7 @@ import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { IssueService } from '../issues/service.ts';
 import { ensureRemoteChatTables } from '../chat/remote-chat.ts';
+import { exchangeQuestion, submitRemoteAnswer } from '../chat/remote-questions.ts';
 import { readRemoteLoad, recordRemoteLoad, RemoteLoad } from '../chat/remote-load.ts';
 import { classifyFailure } from './recovery.ts';
 import { Settings, type Task } from './contracts.ts';
@@ -397,6 +398,46 @@ test('远程负载过期不作为实时数据，重连标出上次失联前的�
     recordRemoteLoad(f.db, 'worker', { ...sample, active: 0, pressure: 'normal', heapPercent: 5,
       instance: '479f47a4-a870-4862-bfd0-a21ca4338d95' }, now + 95000);
     assert.match(readRemoteLoad(f.db, 'worker', now + 95001)?.incident ?? '', /重新启动.*6 个会话.*内存紧张/);
+  } finally { await f.close(); }
+});
+
+test('待你回答直接回传原执行回合，等待不耗尽首响，重复点击和过期回答被拒绝', { timeout: 60000 }, async () => {
+  const f = await fixture();
+  try {
+    ensureRemoteChatTables(f.db);
+    const old = at(f.now, minutes(25));
+    const sql = f.db.sqlite;
+    sql.prepare("INSERT INTO remote_chat_outbox(id,agent_id,session_id,prompt,status,created_at,updated_at) VALUES('rout-a','worker','original-session','test','running',?,?)").run(old, old);
+    sql.prepare("INSERT INTO remote_chat_outbox_options(outbox_id,non_interactive) VALUES('rout-a',1)").run();
+    insertTask(f, { attemptedAt: old, trace: { lastActivityAt: old } });
+    const q = { id: '12345678-1234-4123-8123-123456789abc', items: [
+      { question: '选择交付方式', multiSelect: false, allowCustom: true, options: [{ label: '上传' }, { label: '给出路径' }] },
+    ] };
+    const poll = () => exchangeQuestion(f.db, 'worker', 'rout-a', q, undefined);
+    assert.equal(poll().ok, true);
+    await f.tick();
+    const view = () => f.service.taskView(f.service.task('team', f.issue.id)!);
+    assert.equal(view().phase, 'blocked');
+    assert.equal(view().blocker?.reason, '待你回答');
+    assert.equal(view().remoteQuestion?.items[0]?.options[1]?.label, '给出路径');
+    assert.equal(f.turns.length, 0);
+    const answer = { id: q.id, turnId: 'rout-a', answers: [{ selected: [1] }] };
+    const submit = (input: unknown) => f.service.answerQuestion('team', f.issue.id, input);
+    assert.throws(() => submitRemoteAnswer(f.db, 'worker', 'original-session', answer));
+    assert.throws(() => submit({ ...answer, turnId: 'wrong' }));
+    assert.throws(() => submit({ ...answer, answers: [{ selected: [2] }] }));
+    assert.throws(() => submit({ ...answer, answers: [{ selected: [0, 1] }] }));
+    assert.equal(submit(answer).submitted, true);
+    assert.throws(() => submit(answer));
+    assert.equal(view().remoteQuestion?.submitted, true);
+    assert.equal(exchangeQuestion(f.db, 'other', 'rout-a', q, undefined).ok, false);
+    assert.deepEqual((poll() as { answers?: unknown }).answers, answer.answers);
+    assert.equal(exchangeQuestion(f.db, 'worker', 'rout-a', undefined, q.id).received, true);
+    assert.equal(exchangeQuestion(f.db, 'worker', 'rout-a', undefined, q.id).received, false);
+    assert.equal(view().phase, 'working');
+    assert.equal(poll().ok, false);
+    assert.throws(() => submit(answer));
+    assert.equal(f.turns.length, 0);
   } finally { await f.close(); }
 });
 

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readRemoteLoad, remoteTurn } from '../chat/remote-load.ts';
+import { patrolQuestion, questionSession, submitRemoteAnswer } from '../chat/remote-questions.ts';
 import { ACTIVE_SESSION_LEASE_SQL, PatrolCapacity, CapacityWait, type Metrics, type Request as CapacityRequest, type Workload } from './capacity.ts';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -466,7 +467,7 @@ export class PatrolService {
     const completed = this.statusKey(config.teamId, 'completed');
     const terminal = new Set(createTeamStateRules(this.deps.db).terminalKeys(config.teamId));
     const activeIssues = issues.filter(({ state }) => state === completed || (state !== 'canceled' && !terminal.has(state)));
-    const summaries = remote?.tasks ?? tasks.map(task => ({ ...task, remotePending: this.remotePending(task) }));
+    const summaries = remote?.tasks ?? tasks.map(task => ({ ...task, phase: patrolQuestion(this.deps.db, task) ? 'blocked' : task.phase, remotePending: this.remotePending(task) }));
     const byId = new Map(summaries.map(task => [task.issueId, task] as const));
     const counts = { activeCount: 0, blockedCount: 0, doneCount: 0, mergeCount: 0, waitCount: 0 };
     for (const issue of activeIssues) {
@@ -509,7 +510,7 @@ export class PatrolService {
     const config = this.config(teamId);
     if (!config) throw appError('NOT_FOUND', '轮巡配置不存在');
     const tasks = this.tasks(teamId).slice(0, 2000)
-      .map((task) => taskSummary(task, this.isProcessing(task.issueId), this.isVerifying(task.issueId), this.remotePending(task)));
+      .map((task) => this.taskView(task));
     const logs = this.logs(teamId, logLimit)
       .filter((log) => log.id > afterLogId)
       .reverse()
@@ -1435,6 +1436,23 @@ export class PatrolService {
   }
 
   isProcessing(issueId: string) { return this.active.has(issueId); }
+
+  taskView(task: Task) {
+    return taskSummary(task, this.isProcessing(task.issueId), this.isVerifying(task.issueId), this.remotePending(task),
+      patrolQuestion(this.deps.db, task));
+  }
+
+  answerQuestion(patrolId: string, issueId: string, body: unknown) {
+    const config = this.config(patrolId);
+    const task = this.task(patrolId, issueId);
+    const session = task && questionSession(task);
+    if (!config || !task || !session || !this.ownsTask(config, task) ||
+        !this.scopeIssues(config.id, config.settings).some(issue => issue.issueId === issueId))
+      throw appError('NOT_FOUND', '当前事项没有等待回答的问题');
+    const result = submitRemoteAnswer(this.deps.db, session.agentId, session.id, body, true);
+    this.record(config.id, '已提交回答', '等待原会话接收，不重新派单。', task);
+    return result;
+  }
 
   remotePending(task: Task) {
     if (task.phase !== 'working' || !task.session || !task.session.id.startsWith('session-remote-')) return false;
@@ -2457,6 +2475,7 @@ export class PatrolService {
   // establish that DSH stopped; never spawn a second turn or acknowledge it here.
   private trackRemoteOutage(teamId: string, task: Task): boolean {
     const trace = task.trace;
+    if (!trace?.cancelRequestedAt && !trace?.stopRequestedAt && patrolQuestion(this.deps.db, task)) return true;
     // A queued request has no response/progress key yet. Preserve its position
     // until the bounded queue budget expires, including after a restart.
     if (task.phase === 'working' && task.session && task.session.agentId === task.runner?.agentId &&
@@ -4229,6 +4248,11 @@ export class PatrolService {
       timer = setTimeout(() => {
         const now = this.now().getTime();
         const current = task.trace ? { ...this.traceFor(task), ...task.trace } : this.traceFor(task);
+        if (patrolQuestion(this.deps.db, task)) {
+          deadline = now + PATROL_EXTENSION_MINUTES * 60_000;
+          schedule();
+          return;
+        }
         if (patrolKeepGoing(current, now)) {
           deadline = now + PATROL_EXTENSION_MINUTES * 60_000;
           const progressAt = Date.parse(current.lastProgressAt ?? current.firstResponseAt ?? '');

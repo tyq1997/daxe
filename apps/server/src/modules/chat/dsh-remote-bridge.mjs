@@ -300,6 +300,66 @@ export async function readSession(ctx, item) {
 
 const fullAccess = 'danger-full-access';
 
+// The desktop question UI is outside controller.wait(). Keep the prompt scoped
+// to the exact native session and RPC, including when auto decisions are off.
+const inputWatchers = new WeakMap();
+export async function relayQuestion(send, turnId, questions, signal) {
+  const id = randomUUID();
+  const safe = (value, max) => typeof value === 'string' ? clean(value.trim()).slice(0, max) || undefined : undefined;
+  const items = questions.map(q => ({
+    header: safe(q.header, 500), question: safe(q.question, 4000) || safe(q.header, 500) || '请选择',
+    detail: safe(q.detail, 12000), multiSelect: !!q.multiSelect, allowCustom: q.intent?.kind !== 'approval',
+    options: (q.options ?? []).map(o => ({ label: safe(o.label, 500), description: safe(o.description, 1500) })),
+  }));
+  let opened = false;
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const response = await send({ id: turnId, question: { id, items } }).catch(error => {
+        if (/HTTP (400|401|403|404|422)\b/.test(error.message)) throw error;
+        return null;
+      });
+      if (response?.ok === false) throw Error('当前问题已失效');
+      if (response && response.questionId !== id) return undefined; // Older desktop.
+      if (response) opened = true;
+      if (response?.answers) {
+        signal?.throwIfAborted();
+        if (response.answers.length !== questions.length) throw Error('远端答案数量不匹配');
+        const answers = questions.map((q, i) => {
+          const { selected, custom } = response.answers[i];
+          if (!Array.isArray(selected) || selected.some(n => !Number.isInteger(n) || !q.options?.[n]?.label) ||
+              new Set(selected).size !== selected.length || (!selected.length && !custom) ||
+              (!q.multiSelect && selected.length + Number(!!custom) > 1) || (custom && q.intent?.kind === 'approval'))
+            throw Error('远端答案与原问题不匹配');
+          return { id: q.id, selected: selected.map(n => q.options[n].label), ...(custom ? { custom } : {}) };
+        });
+        return { answers };
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  } finally {
+    // Closing is idempotent. A lost close must not leave the next question hidden.
+    for (let attempt = 0; opened && attempt < 3; attempt++) {
+      try {
+        await send({ id: turnId, closeQuestion: id });
+        break;
+      } catch {
+        if (signal?.aborted || attempt === 2) break;
+        await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+  }
+}
+
+function inputDetail(questions) {
+  const q = Array.isArray(questions) ? questions[0] : undefined;
+  const label = [q?.header, q?.question ?? q?.prompt ?? q?.text]
+    .filter(value => typeof value === 'string' && value.trim()).join(' · ').slice(0, 190);
+  const choices = Array.isArray(q?.options) ? q.options.slice(0, 5)
+    .map(item => typeof item?.label === 'string' ? item.label : '').filter(Boolean).join(' / ').slice(0, 110) : '';
+  return clean(['云电脑 DSH 等待回答', label, choices, '请在云电脑的原会话中处理。'].filter(Boolean).join('。'));
+}
+
 export function registerTurnDecisions(ctx) {
   const active = new Map();
   async function ownsCurrentPrompt(request) {
@@ -326,6 +386,36 @@ export function registerTurnDecisions(ctx) {
     return 'allowed-once';
   }, { prepend: true });
   ctx.on('user-questions/request', async (request, next) => {
+    const sessionId = request?.agent?.session?.id || request?.sessionId;
+    const watcher = inputWatchers.get(ctx)?.get(sessionId);
+    if (watcher && !request.signal?.aborted) {
+      const owns = await observe(ctx, sessionId, events => {
+        for (let i = events.length - 1; i >= 0; --i) {
+          const event = events[i];
+          if (event.type === 'turn/end') return false;
+          if (event.type === 'user/message') return watcher.ids.has(event.data?.source?.rpcId);
+        }
+        return false;
+      }).catch(() => false);
+      if (owns && !request.signal?.aborted && inputWatchers.get(ctx)?.get(sessionId) === watcher) {
+        watcher.detail = inputDetail(request.questions);
+        if (watcher.ask && request.questions?.length) {
+          const pending = watcher.ask(request.questions, request.signal);
+          watcher.pending = pending;
+          watcher.input = pending;
+          try {
+            const answer = await pending;
+            if (answer) return answer;
+          } finally {
+            if (watcher.pending === pending) watcher.pending = undefined;
+          }
+        }
+        if (watcher.interactive || watcher.ask) {
+          watcher.notify();
+          return next();
+        }
+      }
+    }
     if (!await ownsCurrentPrompt(request) || !Array.isArray(request.questions) || !request.questions.length) return next();
     const answers = [];
     for (const question of request.questions) {
@@ -825,7 +915,7 @@ function extractDshProgress(events, requestId, steered = new Set()) {
   };
 }
 
-export async function runTurn(ctx, message, bind, decisions, onProgress, signal, onSteerReady) {
+export async function runTurn(ctx, message, bind, decisions, onProgress, signal, onSteerReady, onQuestion) {
   signal?.throwIfAborted();
   const controller = ctx.sessionController;
   let sessionId = message.nativeId || message.sessionId;
@@ -870,6 +960,12 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
   // Register before sending. The answerers also check the persisted RPC ID, so an
   // active desktop turn in the same session cannot inherit this dispatch policy.
   decisions?.set(sessionId, ownedRequests);
+  let watchers = inputWatchers.get(ctx);
+  if (!watchers) inputWatchers.set(ctx, watchers = new Map());
+  let notify;
+  const promptNeeded = new Promise(resolve => { notify = () => resolve({ reason: 'input-required' }); });
+  const watcher = { ids: ownedRequests, interactive: message.interactive, detail: '', ask: onQuestion, notify };
+  watchers.set(sessionId, watcher);
   try {
     signal?.throwIfAborted();
     const accepted = await controller.prompt({ sessionId, requestId, mode: 'queue',
@@ -931,8 +1027,8 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
           signal?.throwIfAborted();
           // Some native wait implementations ignore the abort signal or return
           // a normal idle result on abort. Always reach the RPC ownership check.
-          const waiting = controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining },
-            signal ? AbortSignal.any([signal, waitTimeout]) : waitTimeout);
+          const waiting = Promise.race([controller.wait({ sessionId, afterSeq: cursor, timeoutMs: remaining },
+            signal ? AbortSignal.any([signal, waitTimeout]) : waitTimeout), promptNeeded]);
           if (!signal) result = await waiting;
           else {
             let onStop;
@@ -946,6 +1042,23 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
               signal.throwIfAborted();
             } finally {
               signal.removeEventListener('abort', onStop);
+            }
+          }
+          // The controller can report input-required before the asynchronous
+          // user-questions hook finishes verifying the session's current RPC.
+          if (result.reason === 'input-required' && onQuestion) {
+            for (let i = 0; i < 20 && !watcher.input; i++) {
+              signal?.throwIfAborted();
+              await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            const input = watcher.input;
+            watcher.input = undefined;
+            if (input && await input) {
+              deadline = Math.max(deadline, Date.now() + 30 * 60_000);
+              const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
+              if (Number.isFinite(latest?.cursor) && latest.cursor > cursor) cursor = latest.cursor;
+              if (latest?.running === false || latest?.status === 'idle') { result = { reason: 'idle' }; break; }
+              continue;
             }
           }
         } catch (error) {
@@ -969,7 +1082,7 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
           if (Number.isFinite(latest?.cursor) && latest.cursor > cursor) cursor = latest.cursor;
           const explicitlyIdle = latest?.running === false || latest?.status === 'idle';
           if (explicitlyIdle) { result = { reason: 'idle' }; break; }
-          if (Date.now() >= deadline) break;
+          if (Date.now() >= deadline && !watcher.pending) break;
           continue;
         }
         break;
@@ -978,11 +1091,16 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
       if (progressTimer) clearInterval(progressTimer);
     }
     if (result.reason === 'input-required') {
-      const question = result.state?.pendingInput?.includes('question');
-      throw Error(question ? '远程 DSH 有需要你决定的问题，请打开对应会话处理。' : '远程 DSH 等待确认，请打开对应会话处理。');
+      const pending = result.state?.pendingInput;
+      const questions = result.state?.questions ?? pending?.questions;
+      throw Error(watcher.detail || (questions?.length || pending?.includes?.('question')
+        ? inputDetail(questions) : '云电脑 DSH 等待确认，请在云电脑的原会话中处理。'));
     }
+    const failure = result.error?.message ?? result.error ?? result.state?.error?.message ?? result.state?.error;
+    if (typeof failure === 'string' && failure.trim()) throw Error(clean(failure).slice(0, 400));
     if (result.reason !== 'idle') throw Error('远程会话尚未返回结果，请在 DSH 查看');
   } finally {
+    if (watchers.get(sessionId) === watcher) watchers.delete(sessionId);
     if (decisions?.get(sessionId) === ownedRequests) decisions.delete(sessionId);
   }
   // Match the exact submitted request, including redelivery after an interrupted HTTP reply.
@@ -1180,11 +1298,13 @@ export function launchBridge({ ctx, decisions }, updates) {
         remoteWorktreeDir = await prepareRemoteWorktree(message.remoteGit);
         preparedMessage = { ...message, cwd: remoteWorktreeDir };
       }
-      const result = await runTurn(ctx, preparedMessage, task ? undefined : async nativeId => {
+      const result = await runTurn(ctx, { ...preparedMessage, interactive: !task && !message.nonInteractive && !message.remoteGit && !message.auto }, task ? undefined : async nativeId => {
         const bound = await post(config, 'chat/bind', { id: message.id, nativeId });
         if (!bound.ok) throw Error('无法绑定远程原会话');
       }, config.autoDecisions === false ? undefined : decisions, reportProgress, chatController?.signal,
-        !task && message.liveSteer ? steer => steerInbox.register(message.id, steer) : undefined);
+        !task && message.liveSteer ? steer => steerInbox.register(message.id, steer) : undefined,
+        !task ? (questions, requestSignal) => relayQuestion(body => post(config, 'chat/heartbeat', body), message.id,
+          questions, requestSignal ? AbortSignal.any([requestSignal, chatController.signal]) : chatController.signal) : undefined);
       if (!task) await steerInbox.close(message.id);
       if (remoteWorktreeDir && message.remoteGit) {
         reportProgress({ stage: 'pushing', summary: '推送远端交付分支', events: [{ kind: 'stage', label: '推送远端交付分支', detail: message.remoteGit.branch }] });

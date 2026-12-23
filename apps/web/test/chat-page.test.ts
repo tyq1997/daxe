@@ -791,6 +791,61 @@ test('AntiGravity 使用实际登录及其额度，其他账号仅跳转到管�
   } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
 });
 
+test('中断提示可以取消且不发送消息、不清空草稿，刷新后只显示新的中断', async () => {
+  const session = { id: 'dismiss', title: '中断', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  let message = 'first';
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agent-1&session=dismiss', captured, true,
+    undefined, () => Response.json({ items: [session], mode: 'native', canSend: true }),
+    url => url.includes('/sessions/dismiss') ? Response.json({ session, busy: false, interrupted: true,
+      messages: [{ id: message, role: 'user', content: '消息', status: 'done', createdAt: session.updatedAt }] }) : undefined);
+  try {
+    const { Simulate } = await import('react-dom/test-utils');
+    const draft = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    draft.value = '保留草稿';
+    Simulate.change(draft);
+    await settleChat();
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('.chat-page__interrupted button'));
+    assert.deepEqual(buttons.map(button => button.textContent), ['取消', '继续']);
+    buttons[0]!.click();
+    await settleChat();
+    const refresh = Array.from(container.querySelectorAll('button')).find(button => button.textContent === '刷新')!;
+    refresh.click();
+    await settleChat();
+    assert.equal(container.querySelector('.chat-page__interrupted'), null);
+    assert.equal(draft.value, '保留草稿');
+    assert.equal(captured.length, 0);
+    message = 'second';
+    refresh.click();
+    await settleChat();
+    assert.ok(container.querySelector('.chat-page__interrupted'));
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
+test('远端问题在原会话内点选后直接回答，无需另发消息', async () => {
+  const session = { id: 'cloud', title: '云对话', busy: true, updatedAt: '2026-01-01' };
+  const answers: unknown[] = [];
+  const { container, root, window, outDir } = await renderPage('#/chat?agent=cloud-agent&session=cloud', [], true, undefined,
+    () => Response.json({ items: [session], canCreate: true, canSend: true, mode: 'managed' }),
+    (url, init) => {
+      if (url.endsWith('/cloud-agent/sessions/cloud/answer')) {
+        answers.push(JSON.parse(String(init?.body)));
+        return Response.json({ submitted: true });
+      }
+      if (url.includes('/sessions/cloud')) return Response.json({ session, messages: [], busy: true, remoteTurnId: 'rout-42',
+        remoteQuestion: { id: 'q1', turnId: 'rout-42', submitted: !!answers.length,
+          items: [{ question: '升级包未收到', multiSelect: false, allowCustom: true,
+            options: [{ label: '重新上传 ZIP', description: '上传后校验' }, { label: '提供路径' }] }] } });
+    }, [{ id: 'cloud-agent', name: '云端', adapterType: 'external', remotePlatform: 'dsh', scope: 'remote', enabled: true }]);
+  try {
+    assert.match(container.textContent!, /升级包未收到/);
+    assert.match(container.textContent!, /上传后校验/);
+    container.querySelector<HTMLButtonElement>('.daxe-question__choice')!.click();
+    await settleChat();
+    assert.deepEqual(answers, [{ id: 'q1', turnId: 'rout-42', answers: [{ selected: [0] }] }]);
+  } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
+});
+
 test('远端思考时未选标签显示蓝点，选中恢复数量，停止提交原回合 ID', async () => {
   const session = { id: 'cloud', title: '云对话', busy: true, updatedAt: '2026-01-01' };
   let stopped = '';
@@ -801,7 +856,8 @@ test('远端思考时未选标签显示蓝点，选中恢复数量，停止提�
         stopped = JSON.parse(String(init?.body)).turnId;
         return Response.json({ ok: true });
       }
-      if (url.includes('/sessions/cloud')) return Response.json({ session, messages: [], busy: true, remoteTurnId: 'rout-42', stopping: !!stopped });
+      if (url.includes('/sessions/cloud')) return Response.json({ session, messages: [], busy: true, remoteTurnId: 'rout-42',
+        remotePending: true, hasQueuedMessages: true, remoteNotice: '远端负载过高（CPU 100%），可领取名额为 0。', stopping: !!stopped });
     }, [{ id: 'local', name: '本地', adapterType: 'dsh', scope: 'local', enabled: true },
       { id: 'cloud-agent', name: '云端', adapterType: 'external', remotePlatform: 'dsh', scope: 'remote', enabled: true }]);
   try {
@@ -813,6 +869,8 @@ test('远端思考时未选标签显示蓝点，选中恢复数量，停止提�
     assert.equal(tab.querySelector('.chat-page__thinking-dot'), null);
     container.querySelector<HTMLButtonElement>('[data-session-id="cloud"] .chat-page__session-main')!.click();
     await settleChat();
+    assert.match(container.textContent!, /CPU 100%/);
+    assert.equal(container.querySelector('.is-stop')!.textContent, '取消排队');
     container.querySelector<HTMLButtonElement>('.is-stop')!.click();
     await settleChat();
     assert.equal(stopped, 'rout-42');
@@ -820,7 +878,7 @@ test('远端思考时未选标签显示蓝点，选中恢复数量，停止提�
   } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
 });
 
-test('文本分页后复制全文，文件链接及消息右键菜单可操作', async () => {
+test('长文本在同一滚动区内连续展示，复制全文、文件链接及消息右键菜单可操作', async () => {
   const session = { id: 'doc', title: '文件', updatedAt: '2026-01-01' };
   const body = Array.from({ length: 14 }, (_, i) => '行' + i + ' <foo>').join('\n');
   const content = '```text\n' + body + '\n```\n[升级提示词](</C:/我的 目录/升级(一).txt>)';
@@ -832,10 +890,8 @@ test('文本分页后复制全文，文件链接及消息右键菜单可操作',
   try {
     let copied = '';
     Object.defineProperty(window, 'daexDesktop', { value: { copyText: async (value: string) => { copied = value; return true; } } });
-    assert.doesNotMatch(container.querySelector('.md-code')!.textContent!, /行13/);
-    container.querySelector<HTMLButtonElement>('.md-code-pages button:last-child')!.click();
-    await settleChat();
-    assert.match(container.querySelector('.md-code')!.textContent!, /行13/);
+    assert.equal(container.querySelector('.md-code-pages'), null);
+    assert.equal(container.querySelector('.md-code')!.textContent, body);
     container.querySelector<HTMLButtonElement>('.md-copy-all')!.click();
     await settleChat();
     assert.equal(copied, body);

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { ChatAttachments } from '../chat/attachments.ts';
 import { readRemoteLoad, recordRemoteLoad, RemoteLoad } from '../chat/remote-load.ts';
+import { exchangeQuestion, QuestionRequest } from '../chat/remote-questions.ts';
 import { AppError, appError } from '../../http/errors.ts';
 import type { WorkerAccessService, WorkerCapability } from '../agent-worker/service.ts';
 import { WorkerAccessSchema } from '../agent-worker/routes.ts';
@@ -42,6 +43,7 @@ import {
   pollRemoteChatOutboxBatch,
   remoteStopDirectives,
   remoteLoginDirective,
+  redactCredentialText,
   renewRemoteChatOutbox,
   saveRemoteBridgeReport,
   saveRemoteChatModels,
@@ -961,6 +963,8 @@ const RemoteProgressSchema = z.object({
 
 const RemoteHeartbeatSchema = z.object({
   id: Id,
+  question: QuestionRequest.optional(),
+  closeQuestion: z.string().uuid().optional(),
   progress: RemoteProgressSchema.optional(),
   stage: z.string().trim().max(64).optional(),
   detail: z.string().trim().max(400).optional(),
@@ -997,7 +1001,20 @@ const RemoteHeartbeatSchema = z.object({
     deps.db().sqlite.prepare(
       `UPDATE agents SET health = 'connected', health_detail = ?, last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
     ).run(healthDetail, now, now, agent.id);
-    return renewRemoteChatOutbox(deps.db(), agent.id, input.id, progress);
+    const receipt = renewRemoteChatOutbox(deps.db(), agent.id, input.id, progress);
+    if (receipt.ok && (input.question || input.closeQuestion)) {
+      const question = input.question && { id: input.question.id, items: input.question.items.map(item => ({
+        ...item, question: redactCredentialText(item.question), header: item.header && redactCredentialText(item.header),
+        detail: item.detail && redactCredentialText(item.detail), options: item.options.map(option => ({
+          label: redactCredentialText(option.label), description: option.description && redactCredentialText(option.description),
+        })),
+      })) };
+      const result = exchangeQuestion(deps.db(), agent.id, input.id, question, input.closeQuestion);
+      if (result.received) renewRemoteChatOutbox(deps.db(), agent.id, input.id,
+        { stage: 'answer_received', summary: '原会话已接收回答' });
+      return result;
+    }
+    return receipt;
   });
 
   app.post(`${workerRoot}/git/credential`, async (request) => {

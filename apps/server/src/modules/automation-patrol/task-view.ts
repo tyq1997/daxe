@@ -1,4 +1,5 @@
 import type { Task } from './contracts.ts';
+import { questionBlocker, type RemoteQuestion } from '../chat/remote-questions.ts';
 import { canAutoUnblock } from './recovery.ts';
 import { blockerView } from './blocker-attribution.ts';
 
@@ -19,15 +20,16 @@ export function automaticRecovery(task: Task) {
  * 本地调度器、HTTP 路由和 PC 回传共用同一份投影，避免手机看到的角色、会话、
  * 阻塞与返修字段和 PC 实际状态出现两套口径。
  */
-export function taskSummary(task: Task, processing = false, verifying = processing, remotePending = false) {
+export function taskSummary(task: Task, processing = false, verifying = processing, remotePending = false, question?: RemoteQuestion) {
   const mergeRepairing = processing && task.mergeRepair?.pending === true && task.activity?.kind === 'merge_repair' &&
     Boolean(task.activity.startedAt);
   const recovery = task.recovery;
   return {
     issueId: task.issueId, identifier: task.identifier, title: task.title, projectId: task.projectId, capacityWait: task.capacityWait,
-    projectName: task.projectName, phase: task.phase, repairs: task.repairs,
+    projectName: task.projectName, phase: question ? 'blocked' as const : task.phase, repairs: task.repairs,
+    ...(question ? { remoteQuestion: question, patrolId: task.patrolId } : {}),
     remoteWait: task.remoteWait, remotePending,
-    active: !remotePending && (mergeRepairing || (processing && Boolean(task.activity?.startedAt) && (task.phase === 'working' || task.phase === 'reviewing'))),
+    active: !question && !remotePending && (mergeRepairing || (processing && Boolean(task.activity?.startedAt) && (task.phase === 'working' || task.phase === 'reviewing'))),
     mergeRepairing, mergeRepairPending: task.mergeRepair?.pending === true, mergeRepairAttempts: task.mergeRepair?.attempts,
     mergeDiagnosis: task.mergeDiagnosis ? {
       verdict: task.mergeDiagnosis.verdict, base: task.mergeDiagnosis.base,
@@ -43,7 +45,10 @@ export function taskSummary(task: Task, processing = false, verifying = processi
     startedAt: task.activity ? task.activity.startedAt : task.startedAt,
     agentId: task.activity?.runner.agentId ?? task.runner?.agentId,
     sessionId: task.phase === 'reviewing' ? task.activity?.sessionId : task.session?.id,
-    blocker: task.blocker ? blockerView(task.blocker, { patrolId: task.patrolId, issueId: task.issueId }) : null,
+    blocker: question ? { ...questionBlocker(question), category: 'awaiting-answer', categoryLabel: '待你回答',
+      summary: question.items[0]?.question, rootCauseEvidence: [], suggestedActions: [],
+      rawLogRef: { patrolId: task.patrolId, issueId: task.issueId, lineCount: 0 } }
+      : task.blocker ? blockerView(task.blocker, { patrolId: task.patrolId, issueId: task.issueId }) : null,
     recovery: recovery ? {
       code: recovery.code, mode: recovery.mode, attempts: recovery.attempts,
       nextRetryAt: recovery.nextRetryAt, exhausted: recovery.exhausted === true,
@@ -54,7 +59,7 @@ export function taskSummary(task: Task, processing = false, verifying = processi
     nextRecoveryAt: recovery?.nextRetryAt,
     queued: Boolean(task.resolution && task.resolutionReceipt?.status !== 'failed' &&
       task.resolutionReceipt?.status !== 'resolved'),
-    automaticRecovery: automaticRecovery(task),
+    automaticRecovery: !question && automaticRecovery(task),
     resolutionReceipt: task.resolutionReceipt,
     resolutionSession: task.resolutionSession ? { id: task.resolutionSession.id, agentId: task.resolutionSession.agentId } : undefined,
     trace: task.trace ? {

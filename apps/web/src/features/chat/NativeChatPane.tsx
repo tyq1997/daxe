@@ -8,6 +8,7 @@ import {
   type ReactElement,
 } from 'react';
 import { LiveElapsed } from '../../components/LiveElapsed.tsx';
+import { RemoteQuestionCard, type RemoteQuestion } from './RemoteQuestionCard.tsx';
 import { ApiError, createApiClient, defaultToken, normalizeResponseError } from '../../lib/api.ts';
 import { fetchWithSession } from '../../lib/session-fetch.ts';
 import { agentTeamHeaders } from '../agents/team-auth.ts';
@@ -102,6 +103,9 @@ interface NativeSnapshot {
   historyCursor?: string;
   hasQueuedMessages?: boolean;
   remoteTurnId?: string;
+  remoteNotice?: string;
+  remoteQuestion?: RemoteQuestion;
+  remotePending?: boolean;
   remoteSteerToken?: string;
   stopping?: boolean;
   desktopSync?: boolean;
@@ -286,6 +290,7 @@ export function NativeChatPane({
 
   const storage = `daxe.native-chat.${agentId}.`;
   const slot = nativeTurnSlot(active, pane.paneId);
+  const dismissedKey = 'daxe.dismissed-turn.' + JSON.stringify([scopeKey, slot]);
   const slotRef = useRef(slot);
   slotRef.current = slot;
 
@@ -340,7 +345,7 @@ export function NativeChatPane({
   const [otherClientBusy, setOtherClientBusy] = useState(() => initialEntry?.busy ?? false);
   const [hasQueuedMessages, setHasQueuedMessages] = useState(() => initialEntry?.queued ?? false);
   const [desktopSync, setDesktopSync] = useState(() => initialEntry?.desktopSync ?? false);
-  const [remoteTurn, setRemoteTurn] = useState<{ slot: string; id: string; stopping: boolean; steerToken?: string }>();
+  const [remoteTurn, setRemoteTurn] = useState<{ slot: string; id: string; stopping: boolean; steerToken?: string; notice?: string; pending?: boolean; question?: RemoteQuestion }>();
   const [stopRequest, setStopRequest] = useState('');
   const [stopRevision, refreshAfterStop] = useState(0);
   const [sessionError, setSessionError] = useState('');
@@ -501,7 +506,9 @@ export function NativeChatPane({
 
   const currentTurnRecord = activeTurnsMap.get(slot);
   const busy = Boolean(currentTurnRecord);
-  const externalThinking = !busy && otherClientBusy && !hasQueuedMessages;
+  const remoteNotice = remoteTurn?.slot === slot && !busy ? remoteTurn.notice : undefined;
+  const question = remoteTurn?.slot === slot && !busy ? remoteTurn.question : undefined;
+  const externalThinking = !busy && otherClientBusy && !hasQueuedMessages && !remoteNotice && !question;
   const [externalBusySince, setExternalBusySince] = useState<number | null>(null);
   useEffect(() => {
     setExternalBusySince((current) => (externalThinking ? current ?? Date.now() : null));
@@ -514,6 +521,17 @@ export function NativeChatPane({
         ? '上一轮回复已中断，可发送「继续」让智能体接着执行。'
         : '')
     : '';
+
+  const dismissInterruption = () => {
+    const current = cache.get(slot);
+    if (current) {
+      current.interrupted = false;
+      const last = current.messages.at(-1);
+      localStorage.setItem(dismissedKey, JSON.stringify([last?.id, last?.createdAt ?? current.updatedAt]));
+    }
+    interruptedMap.delete(slot);
+    defaultNativeRegistry.notifySlot(scopeKey, slot);
+  };
 
   const readPage = useCallback(
     (id: string, signal: AbortSignal, cursor?: string, revision?: string) =>
@@ -587,7 +605,10 @@ export function NativeChatPane({
             }
           } else if (!result.historyCursor) older = [];
           if (older !== paged?.olderMessages) setOlderHistory(older);
-          const activityChanged = Boolean(paged?.busy) !== result.busy ||
+          const last = nextHistory.at(-1);
+          const interrupted = Boolean(result.interrupted) && localStorage.getItem(dismissedKey) !==
+            JSON.stringify([last?.id, last?.createdAt ?? result.session.updatedAt]);
+          const activityChanged = Boolean(paged?.interrupted) !== interrupted || Boolean(paged?.busy) !== result.busy ||
             Boolean(paged?.queued) !== Boolean(result.hasQueuedMessages);
           cache.set(active, {
             messages: nextHistory,
@@ -597,13 +618,13 @@ export function NativeChatPane({
             updatedAt: listed?.updatedAt ?? result.session.updatedAt,
             busy: result.busy,
             serverActive: result.serverActive,
-            interrupted: Boolean(result.interrupted),
+            interrupted,
             queued: Boolean(result.hasQueuedMessages),
             desktopSync: result.desktopSync,
             stale: remaining.length > 0,
           });
           if (activityChanged) defaultNativeRegistry.notifyGlobal();
-          if (result.interrupted) {
+          if (interrupted) {
             interruptedMap.set(active, result.interruptedReason || '上一轮回复已中断，可发送「继续」让智能体接着执行。');
           } else {
             interruptedMap.delete(active);
@@ -617,7 +638,8 @@ export function NativeChatPane({
           if (latestSaved?.role === 'assistant' && latestSaved.status === 'done' && !result.busy && !result.interrupted) {
             setSendError((current) => (/已取消|连接.*关闭|aborted|canceled/i.test(current) ? '' : current));
           }
-          setRemoteTurn(result.remoteTurnId ? { slot: active, id: result.remoteTurnId, stopping: !!result.stopping, steerToken: result.remoteSteerToken } : undefined);
+          setRemoteTurn(result.remoteTurnId ? { slot: active, id: result.remoteTurnId, stopping: !!result.stopping,
+            notice: result.remoteNotice, pending: result.remotePending, question: result.remoteQuestion, steerToken: result.remoteSteerToken } : undefined);
           setQueueReady(true);
           setServerActive(Boolean(result.serverActive));
           setOtherClientBusy(result.busy);
@@ -651,7 +673,7 @@ export function NativeChatPane({
       controller.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [active, activeTurnsMap, busy, cache, interruptedMap, readPage, refreshSignal, stopRevision]);
+  }, [active, activeTurnsMap, busy, cache, dismissedKey, interruptedMap, readPage, refreshSignal, stopRevision]);
 
   const stopRemote = async () => {
     if (!active || remoteTurn?.slot !== active || stopRequest || remoteTurn.stopping) return;
@@ -1040,6 +1062,7 @@ export function NativeChatPane({
     let accepted = false;
     const controller = new AbortController();
     const original = startSession ? cache.get(startSession) : undefined;
+    localStorage.removeItem(dismissedKey);
     if (original) {
       original.stale = true;
       original.interrupted = false;
@@ -1552,7 +1575,7 @@ export function NativeChatPane({
         )}
       </div>
 
-      {(busy || (otherClientBusy && !hasQueuedMessages)) && (
+      {(busy || externalThinking) && (
         <div className="chat-page__thinking" role="status">
           正在思考中
           <span aria-hidden="true">
@@ -1570,9 +1593,16 @@ export function NativeChatPane({
         </div>
       )}
 
+      {question && active && <RemoteQuestionCard key={question.id} question={question} submit={async answer => {
+        await api.post(`${base}/sessions/${encodeURIComponent(active)}/answer`, answer,
+          { headers: agentTeamHeaders(teamId), retries: 0 });
+        refreshAfterStop(n => n + 1);
+      }} />}
+
       {interruptedNotice && !busy && (
         <div className="chat-page__interrupted" role="status">
           <span>{interruptedNotice}</span>
+          <button type="button" className="chat-page__new" onClick={dismissInterruption}>取消</button>
           {canSend && (
             <button
               type="button"
@@ -1599,14 +1629,15 @@ export function NativeChatPane({
             {attachments.error}
           </p>
         )}
-        {hasQueuedMessages && (
+        {remoteNotice && <p className="chat-native-error" role="alert">{remoteNotice}</p>}
+        {hasQueuedMessages && !remoteNotice && (
           <p className="chat-page__hint" role="status">
             {info?.mode === 'managed' && !canQueue
               ? '消息已保存在 Daxe，远端尚未领取。'
               : `有消息已排队，等待 ${desktopSync ? 'DSH' : agentName || '智能体'} 处理。`}
           </p>
         )}
-        {otherClientBusy && canQueue && !conflict && (
+        {otherClientBusy && canQueue && !conflict && !remoteNotice && (
           <p className="chat-page__hint" role="status">
             {desktopSync ? 'DSH' : agentName || '智能体'} 正在处理当前回合。排队消息沿用原会话的模型、档位和权限。
           </p>
@@ -1897,7 +1928,7 @@ export function NativeChatPane({
                 <button type="button" className="chat-page__send is-stop" onClick={() => void stopRemote()}
                   disabled={!!stopRequest || remoteTurn.stopping}
                   title="仅停止当前远程消息，保留后续排队消息">
-                  {stopRequest || remoteTurn.stopping ? '等待远端停止…' : '停止'}
+                  {stopRequest || remoteTurn.stopping ? '等待远端停止…' : remoteTurn.pending ? '取消排队' : '停止'}
                 </button>
               )}
               {busy ? (

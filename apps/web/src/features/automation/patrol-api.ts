@@ -46,6 +46,7 @@ export type PatrolBlockerAttribution = {
   };
 };
 export type PatrolTask = {
+  remoteQuestion?: import('../chat/RemoteQuestionCard.tsx').RemoteQuestion;
   patrolId?: string;
   remoteWait?: string;
   remotePending?: boolean;

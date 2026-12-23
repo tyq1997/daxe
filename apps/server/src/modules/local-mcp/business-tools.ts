@@ -11,6 +11,7 @@ import type { PatrolService } from '../automation-patrol/service.ts';
 import type { RunService } from '../runs/service.ts';
 import { RUN_STATES } from '../runs/schemas.ts';
 import { readRemoteLoad, remoteTurn } from '../chat/remote-load.ts';
+import { patrolQuestion, questionBlocker } from '../chat/remote-questions.ts';
 import { stopRemoteChat } from '../chat/remote-chat.ts';
 import { Settings as PatrolSettingsSchema, type Settings as PatrolSettings } from '../automation-patrol/contracts.ts';
 import { blockerView } from '../automation-patrol/blocker-attribution.ts';
@@ -762,10 +763,11 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
       const t = JSON.parse(row.data) as { phase: string; head?: string; mergedSha?: string; session?: { id: string; agentId: string };
         mergeDiagnosis?: { verdict: string; base: string; matchedTests: string[]; retryAt?: string };
         trace?: { verification?: { status: string }; lastProgressAt?: string }; blocker?: { code?: string }; repairs?: number };
-      return { issue, patrol: { phase: t.phase, agentId: t.session?.agentId, sessionId: t.session?.id, remote: remoteTurnStatus(handle, t.session),
+      const question = patrolQuestion(handle, t);
+      return { issue, patrol: { phase: question ? 'blocked' : t.phase, agentId: t.session?.agentId, sessionId: t.session?.id, remote: remoteTurnStatus(handle, t.session),
         head: t.head, mergedSha: t.mergedSha, verification: t.trace?.verification?.status, lastProgressAt: t.trace?.lastProgressAt,
         verdict: t.mergeDiagnosis?.verdict, base: t.mergeDiagnosis?.base, matchedTests: t.mergeDiagnosis?.matchedTests,
-        retryAt: t.mergeDiagnosis?.retryAt, blockerCode: t.blocker?.code, repairs: t.repairs } };
+        retryAt: t.mergeDiagnosis?.retryAt, blockerCode: question ? 'awaiting-answer' : t.blocker?.code, repairs: t.repairs } };
     });
 
   register('list_patrol_tasks', '列出团队的轮巡、版本、启停状态和下次扫描时间。可选择查看已归档轮巡。',
@@ -1176,13 +1178,16 @@ export function registerBusinessTools(server: McpServer, deps: BusinessToolDeps)
            ${targetIssueId ? 'AND issue_id = ?' : ''} ORDER BY rowid DESC`,
         ).all(...[teamId, input.patrolId, targetIssueId].filter((value) => value != null)) as Array<{ data: string }>)
           .map(({ data }) => JSON.parse(data) as { issueId: string; phase: string });
-      const scoped = visible.filter((task) => (!targetIssueId || task.issueId === targetIssueId)
-        && (input.includeAllPhases || task.phase === 'blocked'));
+      const scoped = visible.filter(task => !targetIssueId || task.issueId === targetIssueId)
+        .map(task => {
+          const question = patrolQuestion(handle, task);
+          return question ? { ...task, phase: 'blocked', blocker: questionBlocker(question), remoteQuestion: question } : task;
+        }).filter(task => input.includeAllPhases || task.phase === 'blocked');
       // TAN-11199：在原始任务数据上追加归因字段，旧字段 reason/suggestion 等保持不变。
       const items = scoped.map((task) => {
         const record = task as unknown as Record<string, unknown>;
         const blocker = record['blocker'] as Record<string, unknown> | null | undefined;
-        if (!blocker) return task;
+        if (!blocker || blocker['code'] === 'awaiting-answer') return task;
         const patrolId = record['patrolId'] ?? cfg?.id;
         return {
           ...record,

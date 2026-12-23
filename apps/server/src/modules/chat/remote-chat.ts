@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { remoteSteerToken } from './remote-steering.ts';
+import { readRemoteLoad } from './remote-load.ts';
+import { currentRemoteQuestion, ensureQuestionTable, type RemoteQuestion } from './remote-questions.ts';
 import type { NativeChatMessage, NativeChatSettings, NativeChatSnapshot, NativeChatSummary, NativeChatTurn } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
 import { runInBatches } from '../../lib/background-queue.ts';
@@ -7,6 +9,7 @@ import type { AgentRecord } from './native-sessions.ts';
 import { readAgentRemotePlatform, type RemoteBridgePlatform, type RemoteLoginPlatform } from './remote-bridges.ts';
 
 export function ensureRemoteChatTables(db: DbHandle): void {
+  ensureQuestionTable(db);
   db.sqlite.exec(`CREATE TABLE IF NOT EXISTS remote_chat_links (
     agent_id TEXT NOT NULL, session_id TEXT NOT NULL, native_id TEXT NOT NULL,
     PRIMARY KEY(agent_id, session_id), UNIQUE(agent_id, native_id)
@@ -1375,6 +1378,47 @@ export function remoteStopDirectives(db: DbHandle, agentId: string) {
   return rows.length ? { cancelMessageIds: rows.map(row => row.id) } : {};
 }
 
+// Only interactive sends use this watchdog. Patrol has its own recovery and
+// lease protocol. An unacknowledged turn must never be silently replayed.
+const interactiveTimeout = 5 * 60_000;
+const lostRemoteReply = '远端已领取，但连续 5 分钟没有回执。已结束本机等待，远端可能仍在运行，请核对原会话后再发送。';
+
+function remoteQueueReason(db: DbHandle, agentId: string) {
+  const load = readRemoteLoad(db, agentId);
+  if (load && !load.stale && load.slots === 0) {
+    if (load.pressure === 'memory') return '远端内存紧张，暂时无法领取消息';
+    if (load.pressure === 'cpu' || load.pressure === 'recovering')
+      return `远端${load.pressure === 'cpu' ? '负载过高' : '正在恢复'}${load.cpu === null ? '' : `（CPU ${load.cpu}%）` }，可领取名额为 0`;
+    return '远端暂无可用并发名额';
+  }
+  if (!chatBridgeReady(db, agentId) && (!load || load.stale)) return '未收到远端桥接的持续心跳，请检查云电脑上的桥接和网络';
+  return '远端尚未领取消息';
+}
+
+function expireInteractiveTurns(db: DbHandle, agentId: string) {
+  const cutoff = new Date(Date.now() - interactiveTimeout).toISOString();
+  const expired = db.sqlite.prepare(`
+    SELECT o.id,o.session_id AS sessionId,o.status,o.cancel_requested AS stopping
+    FROM remote_chat_outbox o LEFT JOIN remote_chat_outbox_options opts ON opts.outbox_id=o.id
+    WHERE o.agent_id=? AND o.status IN ('pending','running') AND o.updated_at<=?
+      AND coalesce(opts.non_interactive,0)=0 AND opts.remote_git IS NULL
+      AND (o.status='running' OR NOT EXISTS (
+        SELECT 1 FROM remote_chat_outbox prior WHERE prior.agent_id=o.agent_id AND prior.session_id=o.session_id
+          AND prior.rowid<o.rowid AND (prior.status='running' OR prior.updated_at>?)
+      ))`).all(agentId, cutoff, cutoff) as Array<{ id: string; sessionId: string; status: string; stopping: number }>;
+  for (const item of expired) {
+    db.sqlite.transaction(() => {
+      const pending = item.status === 'pending';
+      const result = db.sqlite.prepare(`UPDATE remote_chat_outbox SET status='running'
+        WHERE id=? AND agent_id=? AND status=? AND updated_at<=?`).run(item.id, agentId, item.status, cutoff);
+      if (!result.changes) return;
+      const error = pending ? `${remoteQueueReason(db, agentId)}。等待 5 分钟仍未领取，已取消排队。消息已保留，可在恢复后重新发送。`
+        : item.stopping ? '远端未确认停止，已结束本机等待，请在云电脑核实执行状态。' : lostRemoteReply;
+      completeRemoteChatOutbox(db, agentId, { id: item.id, sessionId: item.sessionId, error }, !pending);
+    })();
+  }
+}
+
 export function pollRemoteChatOutboxBatch(
   db: DbHandle,
   agentId: string,
@@ -1384,6 +1428,7 @@ export function pollRemoteChatOutboxBatch(
   options: { maxMessages?: number; activeSessionIds?: string[]; stagger?: boolean } = {},
 ): PolledRemoteChatMessage[] {
   ensureRemoteChatTables(db);
+  expireInteractiveTurns(db, agentId);
   const now = new Date().toISOString();
   if (bridgeV2) {
     db.sqlite.prepare(`INSERT INTO remote_chat_presence(agent_id,first_poll,last_poll) VALUES(?,?,?)
@@ -1393,7 +1438,7 @@ export function pollRemoteChatOutboxBatch(
   const limit = Math.max(0, Math.min(100, Math.floor(options.maxMessages ?? 1)));
   if (busy || limit <= 0) return [];
   const activeSessions = new Set(options.activeSessionIds ?? []);
-  // 超时 5 分钟仍未收到心跳的 running 消息允许重新领走
+  // Only non-interactive stale leases are eligible for recovery here.
   const staleCutoff = new Date(Date.now() - 5 * 60_000).toISOString();
   const leased = db.sqlite.prepare(`SELECT session_id AS sessionId FROM remote_chat_outbox
     WHERE agent_id=? AND status='running' AND updated_at>=?`).all(agentId, staleCutoff) as Array<{ sessionId: string }>;
@@ -1438,15 +1483,16 @@ export function pollRemoteChatOutboxBatch(
   if (!rows.length) return [];
   const claimed: PolledRemoteChatMessage[] = [];
   const markRunning = db.sqlite.prepare(
-    `UPDATE remote_chat_outbox SET status = 'running', updated_at = ? WHERE id = ?`,
+    `UPDATE remote_chat_outbox SET status = 'running', updated_at = ? WHERE id = ? AND cancel_requested=0
+      AND (status='pending' OR (status='running' AND updated_at < ?))`,
   );
   db.sqlite.transaction(() => {
     for (const row of rows) {
       if (claimed.length >= limit) break;
       if (activeSessions.has(row.sessionId)) continue;
       if (row.images && !acceptsImages) continue;
+      if (!markRunning.run(now, row.id, staleCutoff).changes) continue;
       activeSessions.add(row.sessionId);
-      markRunning.run(now, row.id);
       if (options.stagger) {
         db.sqlite.exec('CREATE TABLE IF NOT EXISTS remote_bridge_ramp(agent_id TEXT PRIMARY KEY, last_start INTEGER)');
         db.sqlite.prepare('INSERT OR REPLACE INTO remote_bridge_ramp VALUES (?,?)').run(agentId, Date.now());
@@ -1578,6 +1624,7 @@ export function completeRemoteChatOutbox(
   db: DbHandle,
   agentId: string,
   input: { id: string; sessionId?: string; replyId?: string; reply?: string; error?: string },
+  unconfirmed = false,
 ): { ok: boolean; sessionId?: string; title?: string; progress?: RemoteOutboxProgress | null } {
   ensureRemoteChatTables(db);
   const now = new Date().toISOString();
@@ -1586,19 +1633,20 @@ export function completeRemoteChatOutbox(
     'SELECT id, status, cancel_requested AS stopping, session_id AS sessionId, progress_json AS progressJson FROM remote_chat_outbox WHERE id = ? AND agent_id = ?',
   ).get(input.id, agentId) as { id: string; sessionId: string; status: string; stopping: number; progressJson: string | null } | undefined;
   if (!existing || (input.sessionId && input.sessionId !== existing.sessionId)) return { ok: false };
-  if (existing.status !== 'running') return { ok: ['done', 'failed'].includes(existing.status) };
+  if (existing.status !== 'running' && existing.status !== 'unconfirmed') return { ok: ['done', 'failed'].includes(existing.status) };
   const sessionId = existing.sessionId;
   const sessionRow = db.sqlite.prepare(
     'SELECT title FROM remote_chat_sessions WHERE agent_id = ? AND session_id = ?',
   ).get(agentId, sessionId) as { title: string } | undefined;
-  const status = error ? 'failed' : 'done';
+  const status = unconfirmed ? 'unconfirmed' : error ? 'failed' : 'done';
   db.sqlite.transaction(() => {
     db.sqlite.prepare(
       'UPDATE remote_chat_outbox SET status = ?, reply = ?, error = ?, updated_at = ? WHERE id = ?',
     ).run(status, input.reply ?? null, error ?? null, now, existing.id);
     db.sqlite.prepare('DELETE FROM remote_chat_outbox_images WHERE outbox_id=?').run(existing.id);
     db.sqlite.prepare('DELETE FROM remote_chat_outbox_options WHERE outbox_id=?').run(existing.id);
-    const text = error && existing.stopping
+    db.sqlite.prepare('DELETE FROM remote_chat_questions WHERE outbox_id=?').run(existing.id);
+    const text = error && (existing.stopping || unconfirmed)
       ? [parseRemoteOutboxProgress(existing.progressJson)?.text, '（' + error + '）'].filter(Boolean).join('\n\n')
       : error ? `（远程执行失败：${error}）` : (input.reply ?? '').trim();
     if (text) {
@@ -1606,7 +1654,8 @@ export function completeRemoteChatOutbox(
       // Codex may reuse item IDs across turns, so keep its outbox-scoped key.
       const dshEvent = !error && input.replyId && /^event-\d+$/.test(input.replyId) &&
         (readAgentRemotePlatform(db, agentId) ?? 'dsh') === 'dsh';
-      const replyKey = dshEvent ? messageKey(agentId, sessionId, input.replyId!) : `rmsg-${existing.id}-reply`;
+      const replyKey = unconfirmed ? `rmsg-${existing.id}-notice` :
+        dshEvent ? messageKey(agentId, sessionId, input.replyId!) : `rmsg-${existing.id}-reply`;
       db.sqlite.prepare(
         `INSERT OR IGNORE INTO remote_chat_messages (id, agent_id, session_id, role, content, created_at)
          VALUES (?, ?, ?, 'assistant', ?, ?)`,
@@ -1699,6 +1748,7 @@ export class RemoteWorkerChat {
   }
 
   async list(): Promise<NativeChatSummary[]> {
+    expireInteractiveTurns(this.db, this.agent.id);
     const rows = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt,
        EXISTS(SELECT 1 FROM remote_chat_outbox o WHERE o.agent_id=s.agent_id AND o.session_id=s.session_id AND o.status='running') AS busy
@@ -1716,7 +1766,8 @@ export class RemoteWorkerChat {
     }));
   }
 
-  async read(id: string, cursor?: string): Promise<NativeChatSnapshot & { remoteTurnId?: string; remoteSteerToken?: string; stopping?: boolean }> {
+  async read(id: string, cursor?: string): Promise<NativeChatSnapshot & { remoteTurnId?: string; remoteSteerToken?: string; stopping?: boolean; remoteNotice?: string; remotePending?: boolean; remoteQuestion?: RemoteQuestion }> {
+    if (!cursor) expireInteractiveTurns(this.db, this.agent.id);
     const row = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt
        FROM remote_chat_sessions
@@ -1759,6 +1810,21 @@ export class RemoteWorkerChat {
       createdAt: m.createdAt,
     }));
     const liveProgress = parseRemoteOutboxProgress(activeStream?.progressJson);
+    const remoteQuestion = !cursor && activeStream?.status === 'running' ? currentRemoteQuestion(this.db, this.agent.id, id) : undefined;
+    let remoteNotice: string | undefined;
+    if (activeStream) {
+      const silence = Date.now() - Date.parse(activeStream.updatedAt);
+      if (activeStream.status === 'pending') {
+        const reason = remoteQueueReason(this.db, this.agent.id);
+        if (silence >= 15_000 || reason !== '远端尚未领取消息') {
+          const elapsed = silence >= 15_000 ? `已等待 ${Math.floor(silence / 15_000) * 15} 秒，` : '';
+          remoteNotice = `${reason}。${elapsed}可取消排队。`;
+        }
+      } else if (silence > 90_000) {
+        remoteNotice = activeStream.stopping ? '尚未收到停止回执，请在云电脑核实。'
+          : '远端已领取消息，但超过 90 秒没有心跳。正在等待重连，请勿重复发送。';
+      }
+    }
     if (!cursor && activeStream && liveProgress) {
       const liveContent = formatRemoteStreamContent(liveProgress);
       if (liveContent) {
@@ -1782,6 +1848,9 @@ export class RemoteWorkerChat {
       ...(historyCursor ? { historyCursor } : {}),
       busy: pending.n > 0,
       hasQueuedMessages: pending.queued > 0,
+      ...(remoteNotice ? { remoteNotice } : {}),
+      ...(remoteQuestion ? { remoteQuestion } : {}),
+      ...(activeStream?.status === 'pending' ? { remotePending: true } : {}),
       ...(activeStream ? { remoteTurnId: activeStream.id, remoteSteerToken: remoteSteerToken(this.db, this.agent.id, activeStream.id), stopping: Boolean(activeStream.stopping) } : {}),
     };
   }

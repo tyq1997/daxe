@@ -4,6 +4,7 @@ import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
 import { AutomationPanel } from '../src/features/automation/AutomationPanel.ts';
 import { PatrolDashboard } from '../src/features/automation/PatrolDashboard.tsx';
+import { PatrolBlockers } from '../src/features/automation/PatrolBlockers.tsx';
 import { buildCapacityProps, PatrolTasks } from '../src/features/automation/PatrolTasks.tsx';
 import type { PatrolCapacityRow, PatrolQuotaStatus, PatrolSnapshot } from '../src/features/automation/patrol-api.ts';
 
@@ -22,6 +23,30 @@ function setupDom(t: TestContext) {
   }
   return { dom, window };
 }
+
+test('阻塞卡片单击单选直接回答，重复点击不会另发说明或重复提交', async t => {
+  const { window } = setupDom(t);
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(window.document.getElementById('root')!);
+  const answers: unknown[] = [];
+  const task = { issueId: 'item', identifier: 'TAN-1', title: '升级', phase: 'blocked',
+    blocker: { reason: '待你回答' }, remoteQuestion: {
+      id: 'ask-1', turnId: 'rout-1', submitted: false, createdAt: new Date().toISOString(),
+      items: [{ question: '请选择', multiSelect: false, allowCustom: true, options: [{ label: '上传 ZIP' }, { label: '提供路径' }] }],
+    } } as PatrolSnapshot['tasks'][number];
+  try {
+    await act(async () => root.render(createElement(PatrolBlockers, {
+      tasks: [task], submit: async () => assert.fail('不应提交处理说明'),
+      onAnswer: async (_, answer) => { answers.push(answer); },
+    })));
+    assert.match(window.document.body.textContent!, /待你回答/);
+    const pick = window.document.querySelectorAll<HTMLButtonElement>('.daxe-question__choice')[1]!;
+    await act(async () => { pick.click(); pick.click(); });
+    assert.deepEqual(answers, [{ id: 'ask-1', turnId: 'rout-1', answers: [{ selected: [1] }] }]);
+    assert.equal(pick.disabled, true);
+    assert.match(window.document.body.textContent!, /等待原会话接收/);
+  } finally { await act(async () => root.unmount()); }
+});
 
 function makeSnapshot(teamId: string, overrides: Partial<PatrolSnapshot> = {}): PatrolSnapshot {
   const now = Date.UTC(2026, 11, 14, 12, 0, 0);

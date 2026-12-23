@@ -21,6 +21,7 @@ import { ChatAttachments, outputRevision, Upload } from './attachments.ts';
 import { remoteSteerToken, sendRemoteSteer } from './remote-steering.ts';
 import { parseJson } from '../agents/view.ts';
 import { RemoteWorkerChat, stopRemoteChat } from './remote-chat.ts';
+import { submitRemoteAnswer } from './remote-questions.ts';
 import { SwrCache } from './model-catalog-cache.ts';
 
 const INJECTED_MEMORY_TAIL = /\n*<project-memory\b[\s\S]*?<\/project-memory>\s*$/i;
@@ -459,6 +460,14 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     } catch (error) {
       return reply.status(502).send({ error: { message: errorMessage(error) } });
     }
+  });
+
+  app.post(`${prefix}/sessions/:id/answer`, async request => {
+    const { agent, id } = source(request);
+    if (!id || agent.adapterType !== 'external' || !agent.enabled) throw appError('VALIDATION_ERROR', '无效的远程会话');
+    const result = submitRemoteAnswer(deps.db(), agent.id, id, request.body);
+    invalidateAgentCache(agent.id, id);
+    return result;
   });
 
   app.post(`${prefix}/sessions/:id/stop`, async request => {

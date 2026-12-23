@@ -76,6 +76,36 @@ test('DSH 轮巡在 90 分钟检查点按新工具进展续期，相同快照不
   assert.deepEqual(updates.map(update => update.seq), [9]);
 });
 
+test('DSH 人工会话透传原回合问题和选项，不自动选择推荐答案或等待已卡住的 wait', async () => {
+  const handlers = new Map();
+  let manual = false;
+  const ctx = {
+    on(event, handler) { handlers.set(event, handler); },
+    sessionQuery: { observeSession: async () => ({
+      events: [{ type: 'user/message', data: { source: { kind: 'user', rpcId: 'rout-help' } } }],
+      [Symbol.dispose]() {},
+    }) },
+    sessionController: {
+      state: async () => ({ cursor: 1 }),
+      prompt: async () => ({ accepted: true }),
+      wait: async () => {
+        await handlers.get('user-questions/request')({ sessionId: 'native', questions: [{
+          header: '升级包未收到', question: '请提供 ZIP', id: 'q',
+          options: [{ label: '重新上传', recommended: true }, { label: '提供绝对路径' }],
+        }] }, () => { manual = true; });
+        return new Promise(() => {});
+      },
+    },
+  };
+  const decisions = registerTurnDecisions(ctx);
+  await assert.rejects(runTurn(ctx, { id: 'rout-help', sessionId: 'native', interactive: true }, undefined, decisions),
+    /等待回答.*升级包未收到.*请提供 ZIP.*重新上传.*提供绝对路径/);
+  assert.ok(manual);
+  assert.equal(decisions.size, 0);
+  ctx.sessionController.wait = async () => ({ reason: 'error', error: { message: '模型服务不可用' } });
+  await assert.rejects(runTurn(ctx, { id: 'rout-again', sessionId: 'native' }), /模型服务不可用/);
+});
+
 test('remote DSH accepts full access and a recommended first choice only for the dispatched turn', async () => {
   const handlers = new Map();
   const events = [];
@@ -248,6 +278,57 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
   assert.equal(modelMsg.model, 'deepseek-reasoner');
   assert.equal(modelMsg.effort, 'high');
   await worker('chat/reply', { id: modelMsg.id, sessionId: modelMsg.sessionId, reply: '模型已切换回复' });
+
+  // Exercise both authenticated endpoints while the original DSH call waits.
+  await send('question');
+  const asked = (await poll()).message;
+  const handlers = new Map();
+  const original = [{ type: 'user/message', data: { source: { kind: 'user', rpcId: asked.id } } }];
+  let answered;
+  let posted = false;
+  let lostClose = false;
+  let promptsSent = 0;
+  const askCtx = {
+    on(name, callback) { handlers.set(name, callback); },
+    sessionQuery: { observeSession: async () => ({ events: original, [Symbol.dispose]() {} }) },
+    sessionController: {
+      state: async () => ({ cursor: 5, running: true }),
+      prompt: async () => { promptsSent++; return { accepted: true }; },
+      wait: async () => {
+        if (!answered) {
+          const answer = handlers.get('user-questions/request')({ sessionId: nativeId, questions: [
+            { id: 'choose', question: '请选择', options: [{ label: '直接上传' }, { label: '提供路径', description: '绝对路径' }] },
+          ] }, () => assert.fail('unexpected desktop fallback'));
+          void answer.then(value => { answered = value; });
+          return { reason: 'input-required', state: { pendingInput: ['question'] } };
+        }
+        original.push({ type: 'assistant/message', seq: 16, data: { message: { content: [{ type: 'text', text: '继续完成' }] } } });
+        return { reason: 'idle' };
+      },
+    },
+  };
+  const { relayQuestion } = await import('./dsh-remote-bridge.mjs');
+  const result = await runTurn(askCtx, asked, undefined, registerTurnDecisions(askCtx), undefined, undefined, undefined,
+    questions => relayQuestion(async body => {
+      if (body.closeQuestion && !lostClose) { lostClose = true; throw Error('connection reset'); }
+      const receipt = await worker('chat/heartbeat', body);
+      if (!posted && body.question) {
+        posted = true;
+        const snapshot = await provider.read(session.id);
+        assert.equal(snapshot.remoteQuestion.items[0].options[1].description, '绝对路径');
+        const input = { id: snapshot.remoteQuestion.id, turnId: asked.id, answers: [{ selected: [1] }] };
+        const path = '/api/chat/native/' + agent.id + '/sessions/' + session.id + '/answer';
+        assert.equal((await post(path, input)).submitted, true);
+        assert.equal((await app.inject({ method: 'POST', url: path, payload: input, headers: dashboard })).statusCode, 409);
+      }
+      return receipt;
+    }, asked.id, questions, AbortSignal.timeout(6000)));
+  assert.deepEqual(answered, { answers: [{ id: 'choose', selected: ['提供路径'] }] });
+  assert.equal(result.reply, '继续完成');
+  assert.equal(lostClose, true);
+  assert.equal(promptsSent, 1);
+  assert.equal((await provider.read(session.id)).remoteQuestion, undefined);
+  await worker('chat/reply', { id: asked.id, sessionId: session.id, ...result });
 
   // Keep an original native turn open while the device has no free slots.
   // The normal outbox must remain unchanged and the user must receive a real

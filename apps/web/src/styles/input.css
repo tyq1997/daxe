@@ -1788,6 +1788,40 @@ button.secondary:hover {
   color: var(--muted);
   font-size: 12.5px;
 }
+.chat-page__interrupted > span { flex: 1; overflow-wrap: anywhere; }
+.chat-page__interrupted > button { flex-shrink: 0; }
+.daxe-question {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  max-height: min(420px, 44vh);
+  overflow: auto;
+  padding: 14px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.daxe-question__head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.daxe-question__head strong { color: #975106; background: #fff1d6; border-radius: 5px; padding: 3px 7px; }
+.daxe-question fieldset { display: grid; gap: 6px; min-width: 0; padding: 0; margin: 0; border: none; }
+.daxe-question legend { font-weight: 600; padding: 0 0 5px; max-width: 100%; white-space: pre-wrap; }
+.daxe-question p { white-space: pre-wrap; margin: 0; }
+.daxe-question small { color: var(--muted); font-size: 12px; font-weight: 400; }
+.daxe-question__choice {
+  display: flex; gap: 10px; align-items: baseline; text-align: left; padding: 9px 12px;
+  border: 1px solid var(--border); background: var(--bg); color: inherit; border-radius: 8px;
+  font: inherit; cursor: pointer; white-space: normal; overflow-wrap: anywhere;
+}
+.daxe-question__choice small { display: block; margin-top: 3px; }
+.daxe-question__choice:enabled:hover, .daxe-question__choice[aria-pressed=true] {
+  border-color: var(--accent); background: var(--accent-soft);
+}
+.daxe-question__choice:disabled { cursor: default; opacity: .75; }
+.daxe-question textarea { border: 1px solid var(--border); border-radius: 7px; padding: 8px; background: var(--bg); color: inherit; font: inherit; resize: vertical; }
+.daxe-question > button { justify-self: end; }
 .chat-page__thinking span {
   display: inline-flex;
   gap: 3px;
@@ -2008,7 +2042,6 @@ button.secondary:hover {
   background: var(--panel-2);
 }
 .md-code-title { margin-right: auto; overflow-wrap: anywhere; }
-.md-code-pages { display: inline-flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
 .md-code-wrap button { font: 12px system-ui, sans-serif; color: var(--text); border-radius: 5px; padding: 4px 6px; cursor: pointer; }
 .md-code-wrap button:hover:not(:disabled) { background: var(--accent-soft); }
 .md-code-wrap button:disabled { opacity: .4; cursor: default; }
@@ -2028,7 +2061,6 @@ button.secondary:hover {
 
 .md-code[data-wrap="true"] { white-space: pre-wrap; overflow-wrap: anywhere; }
 .md-code code { white-space: inherit; }
-.md-code-wrap:has(.md-code-pages) .md-code { height: min(254px, 34vh); }
 
 .chat-message__body .md-table-wrap {
   margin: 0.65em 0;

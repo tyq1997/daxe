@@ -1,4 +1,5 @@
 import { useRef, useState, type FormEvent } from 'react';
+import { RemoteQuestionCard, type RemoteAnswer } from '../chat/RemoteQuestionCard.tsx';
 import {
   formatPatrolDate, processingTime,
   type PatrolBlockerAction, type PatrolQuotaStatus, type PatrolTask,
@@ -255,7 +256,8 @@ function BlockerRow({ task, submit, onAction, loadLog }: {
   </article>;
 }
 
-export function PatrolBlockers({ tasks, submit, onAction, loadLog, loading, quota, onRetryQuota, quotaRetryPending, quotaRetryError }: {
+export function PatrolBlockers({ tasks, submit, onAnswer, onAction, loadLog, loading, quota, onRetryQuota, quotaRetryPending, quotaRetryError }: {
+  onAnswer?: (task: PatrolTask, answer: RemoteAnswer) => Promise<void>;
   tasks: PatrolTask[];
   submit: BlockerSubmit;
   onAction?: BlockerActionRun;
@@ -284,7 +286,10 @@ export function PatrolBlockers({ tasks, submit, onAction, loadLog, loading, quot
       {quotaRetryError && <p className="lw-error" role="alert">{quotaRetryError}</p>}
     </div>}
     {loading ? <p className="lw-muted" role="status">正在读取阻塞…</p>
-      : blockers.length ? blockers.map((task) => <BlockerRow key={task.issueId} task={task} submit={submit}
+      : blockers.length ? blockers.map((task) => task.remoteQuestion && onAnswer
+        ? <RemoteQuestionCard key={task.remoteQuestion.id} question={task.remoteQuestion}
+          title={task.identifier + ' · ' + task.title} submit={answer => onAnswer(task, answer)} />
+        : <BlockerRow key={task.issueId} task={task} submit={submit}
         onAction={onAction} loadLog={loadLog} />)
         : <p className="lw-muted">当前没有阻塞。</p>}
   </section>;

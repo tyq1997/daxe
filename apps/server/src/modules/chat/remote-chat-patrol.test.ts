@@ -55,6 +55,49 @@ test('DSH 重发相同快照不增加进展序号，相同工具的新调用仍�
   assert.equal(seq(), 2);
 });
 
+test('人工消息显示远端负载，过期后释放排队且不误领，轮巡消息保留', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  const send = (sessionId: string) => chat.send({ sessionId, prompt: 'test', signal: new AbortController().signal,
+    onQueued() {}, onSession() {}, onDelta() {} });
+  await send('manual');
+  await send('patrol');
+  const { sqlite } = db;
+  sqlite.exec("INSERT INTO remote_chat_outbox_options(outbox_id,non_interactive) SELECT id,1 FROM remote_chat_outbox WHERE session_id='patrol'");
+  sqlite.exec('CREATE TABLE IF NOT EXISTS remote_bridge_load(agent_id TEXT PRIMARY KEY, sample TEXT NOT NULL)');
+  sqlite.prepare('INSERT OR REPLACE INTO remote_bridge_load VALUES (?,?)').run(agent.id,
+    JSON.stringify({ slots: 0, pressure: 'cpu', cpu: 100, at: new Date().toISOString() }));
+  const queued = await chat.read('manual');
+  assert.equal(queued.remotePending, true);
+  assert.match(queued.remoteNotice!, /CPU 100%.*名额为 0/);
+  sqlite.exec("UPDATE remote_chat_outbox SET created_at='2020-01-01',updated_at='2020-01-01'");
+  const claimed = pollRemoteChatOutboxBatch(db, agent.id, true, false, true, { maxMessages: 2 });
+  assert.deepEqual(claimed.map(row => row.sessionId), ['patrol']);
+  const released = await chat.read('manual');
+  assert.equal(released.busy, false);
+  assert.equal(released.hasQueuedMessages, false);
+  assert.match(released.messages.at(-1)!.content, /已取消排队/);
+  assert.equal((await chat.read('manual')).messages.length, 2);
+});
+
+test('远端执行中断不会自动重发，迟到的原始回执仍可补收且不会重复', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  await chat.send({ sessionId: 'lost', prompt: 'test', signal: new AbortController().signal, onQueued() {}, onSession() {}, onDelta() {} });
+  const [msg] = pollRemoteChatOutboxBatch(db, agent.id, true);
+  assert.ok(msg);
+  renewRemoteChatOutbox(db, agent.id, msg.id, { text: '已有内容' });
+  db.sqlite.prepare('UPDATE remote_chat_outbox SET updated_at=?').run(new Date(Date.now() - 100_000).toISOString());
+  assert.match((await chat.read('lost')).remoteNotice!, /没有心跳/);
+  db.sqlite.exec("UPDATE remote_chat_outbox SET updated_at='2020-01-01'");
+  assert.equal(pollRemoteChatOutboxBatch(db, agent.id, true).length, 0);
+  const released = await chat.read('lost');
+  assert.equal(released.busy, false);
+  assert.match(released.messages.at(-1)!.content, /已有内容[\s\S]*远端可能仍在运行/);
+  for (let i = 0; i < 2; i++) completeRemoteChatOutbox(db, agent.id, { id: msg.id, reply: '迟到的回复' });
+  assert.equal((await chat.read('lost')).messages.filter(row => row.content === '迟到的回复').length, 1);
+});
+
 test('超时的复核请求定向停止，执行会话保留', async t => {
   const { db, agent } = setupDb(t);
   const chat = new RemoteWorkerChat(db, agent);

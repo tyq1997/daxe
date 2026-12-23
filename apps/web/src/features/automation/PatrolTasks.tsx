@@ -607,6 +607,11 @@ export function PatrolTasks({
       .map(reason => <p key={reason} role="status" className="muted">{reason}</p>)}
     {!archived && <PatrolBlockers
       tasks={snapshot?.tasks ?? []}
+      onAnswer={async (task, answer) => {
+        const path = task.patrolId ? patrolPath(task.patrolId) : activePath;
+        await activeApi.post(path + '/blockers/' + encodeURIComponent(task.issueId) + '/answer', answer);
+        void refreshTriggerRef.current();
+      }}
       submit={submit}
       onAction={runBlockerAction}
       loadLog={(issueId) => activeApi.get<{ events: PatrolTimelineEvent[] }>(
