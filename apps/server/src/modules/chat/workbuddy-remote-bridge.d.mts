@@ -222,6 +222,8 @@ export function runAcpTurn(
     signal?: AbortSignal;
     permission?: string;
     autoApprove?: boolean;
+    sendQuestion?: (body: { question: { id: string; items: unknown[] } } | { closeQuestion: string }) =>
+      Promise<{ ok: boolean; questionId?: string; answers?: Array<{ selected: number[]; custom?: string }> }>;
     mcpServers?: unknown[];
     requestTimeoutMs?: number;
     initTimeoutMs?: number;

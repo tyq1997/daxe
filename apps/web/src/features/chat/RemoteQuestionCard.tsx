@@ -3,6 +3,7 @@ import { useRef, useState } from 'react';
 export type RemoteQuestion = {
   id: string; turnId: string; createdAt: string; submitted: boolean;
   items: Array<{ header?: string; question: string; detail?: string; multiSelect: boolean; allowCustom: boolean;
+    optional?: boolean; constraints?: { type: string; minimum?: number; maximum?: number; minItems?: number; maxItems?: number; minLength?: number; maxLength?: number };
     options: Array<{ label: string; description?: string }> }>;
 };
 type Answer = { selected: number[]; custom?: string };
@@ -19,7 +20,7 @@ export function RemoteQuestionCard({ question, submit, title }: {
   const done = submitted || question.submitted;
   const disabled = done || sending;
   const direct = question.items.length === 1 && !question.items[0]!.multiSelect;
-  const complete = answers.every(a => a.selected.length || a.custom?.trim());
+  const complete = answers.every((a, i) => question.items[i]?.optional || a.selected.length || a.custom?.trim());
   const textEntry = answers.some(a => a.custom?.trim());
   async function send(values: Answer[]) {
     if (disabled || lock.current) return;
@@ -41,8 +42,16 @@ export function RemoteQuestionCard({ question, submit, title }: {
     </div>
     {question.items.map((item, i) => {
       const answer = answers[i]!;
+      const rule = item.constraints;
+      const hint = rule && [
+        rule.type === 'integer' ? '整数' : rule.type === 'number' ? '数字' : '',
+        rule.minimum != null && '最小值 ' + rule.minimum, rule.maximum != null && '最大值 ' + rule.maximum,
+        rule.minItems != null && '至少选 ' + rule.minItems + ' 项', rule.maxItems != null && '至多选 ' + rule.maxItems + ' 项',
+        rule.minLength != null && '至少 ' + rule.minLength + ' 字', rule.maxLength != null && '至多 ' + rule.maxLength + ' 字',
+      ].filter(Boolean).join(' · ');
       return <fieldset key={i} disabled={disabled}>
-        <legend>{item.header && <small>{item.header} · </small>}{item.question}</legend>
+        <legend>{item.header && <small>{item.header} · </small>}{item.question}{item.optional && '（可跳过）'}</legend>
+        {hint && <small>{hint}</small>}
         {item.detail && <p>{item.detail}</p>}
         {!!item.options.length && <small>{direct ? '点击选项即回答' : item.multiSelect ? '可多选' : '请选择一项'}</small>}
         {item.options.map((option, j) => {
@@ -64,8 +73,8 @@ export function RemoteQuestionCard({ question, submit, title }: {
             ? { selected: item.multiSelect ? a.selected : [], custom: event.target.value } : a))} />}
       </fieldset>;
     })}
-    {(!direct || textEntry || !question.items[0]?.options.length) && !done &&
-      <button type="button" className="lw-primary" disabled={!complete || disabled} onClick={() => void send(answers)}>提交回答</button>}
+    {(!direct || textEntry || question.items[0]?.optional || !question.items[0]?.options.length) && !done &&
+      <button type="button" className="lw-primary" disabled={!complete || disabled} onClick={() => void send(answers)}>{answers.every(a => !a.selected.length && !a.custom?.trim()) && complete ? '跳过' : '提交回答'}</button>}
     {error && <p role="alert" className="lw-error">{error}</p>}
   </section>;
 }

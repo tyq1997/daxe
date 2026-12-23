@@ -165,6 +165,13 @@ async function handleRequest(req) {
           log({ event: 'repair', head: git(['rev-parse', 'HEAD']).trim() });
           reply = '合并冲突已解决并推送';
         } else {
+          if (prompt.includes('NATIVE_QUESTION')) {
+            const answer = await ask('_codebuddy.ai/question', { sessionId: activeId, inputType: 'question', toolCallId: 'tc-9',
+              schema: { questions: [{ id: 'q_0', question: '选择环境', options: [{ label: '开发' }, { label: '测试' }] },
+                { id: 'q_1', question: '说明', options: [] }] } });
+            if (answer.result?.outcome !== 'submitted') throw Error('missing native response');
+            reply = 'received:' + answer.result.answers.q_0 + '/' + answer.result.answers.q_1;
+          }
           if (prompt.includes('NEED_PERMISSION')) {
             const answer = await ask('session/request_permission', {
               sessionId: activeId, toolCall: { toolCallId: 'tc-1' },
@@ -486,6 +493,20 @@ test('TAN-11234 远程 WorkBuddy 全链路：Relay v4 下载 → 启动桥接 �
 
   // ---- 安全护栏：日志、接口响应与错误摘要零凭据泄露 ----
   const chat = new RemoteWorkerChat(db, agentRecord!);
+  const questionSession = 'session-remote-wb-question';
+  await chat.send({ sessionId: questionSession, prompt: 'NATIVE_QUESTION', signal: AbortSignal.timeout(5000),
+    onSession() {}, onDelta() {}, onQueued() {} });
+  const card = await waitFor(async () => (await chat.read(questionSession)).remoteQuestion, 'WorkBuddy 原生提问');
+  assert.equal(card.items[0]?.options[1]?.label, '测试');
+  const answerPath = '/api/chat/native/wb-e2e/sessions/' + questionSession + '/answer';
+  const input = { id: card.id, turnId: card.turnId, answers: [{ selected: [1] }, { selected: [], custom: '验收' }] };
+  const accepted = await post(answerPath, input);
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal((await post(answerPath, input)).statusCode, 409);
+  await waitFor(async () => {
+    const snapshot = await chat.read(questionSession);
+    return !snapshot.remoteQuestion && JSON.stringify(snapshot).includes('received:测试/验收');
+  }, 'WorkBuddy 原会话继续');
   const sendLeakMessage = async (prompt: string, sessionId: string) => {
     await chat.send({ sessionId, prompt, signal: AbortSignal.timeout(5000), onSession() {}, onDelta() {}, onQueued() {} });
     const failed = await waitFor(() => {
@@ -604,7 +625,11 @@ test('TAN-11234 资源紧张 slots=0 时 chat/poll 与 claim 均不领新任务�
   const enqueue = (sessionId: string, prompt: string) => chat.send({
     sessionId, prompt, signal: AbortSignal.timeout(5000), onSession() {}, onDelta() {}, onQueued() {},
   });
-  await enqueue('session-load-1', 'first queued message');
+  const controller = new AbortController();
+  const waiting = chat.send({ sessionId: 'session-load-1', prompt: 'first queued message', waitForReply: true,
+    signal: controller.signal, onSession() {}, onDelta() {} });
+  void waiting.catch(() => {});
+  t.after(() => controller.abort());
   await enqueue('session-load-2', 'second queued message');
 
   const normal = {
@@ -627,10 +652,12 @@ test('TAN-11234 资源紧张 slots=0 时 chat/poll 与 claim 均不领新任务�
   assert.equal(readRemoteLoad(db, 'wb-load')?.slots, 0);
 
   // slots=1：放行恰好一条消息和一个任务。
-  const onePoll = await poll({ busy: false, maxMessages: 50, resources: normal });
+  const onePoll = await poll({ busy: false, maxMessages: 50, resources: normal, questionReady: true, steerReady: [] });
   assert.equal(onePoll.statusCode, 200, onePoll.body);
   assert.equal(onePoll.json().messages.length, 1);
   const message = onePoll.json().messages[0];
+  assert.equal(message.liveQuestions, true);
+  assert.equal(message.liveSteer, undefined);
   const firstClaim = await claim();
   assert.equal(firstClaim.statusCode, 200, firstClaim.body);
   const claimedTask = firstClaim.json().task;
@@ -707,6 +734,12 @@ test('TAN-11234 资源紧张 slots=0 时 chat/poll 与 claim 均不领新任务�
   assert.equal(recoveryTwo.json().messages.length, 1, '并发占用时已有会话仍受互斥约束');
   assert.equal(recoveryTwo.json().messages[0].sessionId, 'session-load-3');
 
+  const completed = await post('/api/agent-worker/chat/reply', {
+    id: message.id, sessionId: message.sessionId, reply: 'completed',
+  }, worker);
+  assert.equal(completed.statusCode, 200, completed.body);
+  await waiting;
+
   // 旧桥接（不发送 resources 字段）仍可连接、领取和心跳。
   const legacy = await createAgent('wb-legacy');
   await assignIssue('legacy-issue-1', 'wb-legacy');
@@ -720,6 +753,7 @@ test('TAN-11234 资源紧张 slots=0 时 chat/poll 与 claim 均不领新任务�
   assert.equal(legacyPoll.statusCode, 200, legacyPoll.body);
   assert.equal(legacyPoll.json().messages.length, 1);
   assert.equal(legacyPoll.json().messages[0].sessionId, 'session-legacy-1');
+  assert.equal(legacyPoll.json().messages[0].liveQuestions, undefined);
   const legacyClaim = await post('/api/agent-worker/claim', {}, legacy);
   assert.equal(legacyClaim.statusCode, 200, legacyClaim.body);
   assert.ok(legacyClaim.json().task?.runId, '旧桥接没有 resources 上报时仍可领取');

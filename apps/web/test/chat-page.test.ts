@@ -822,7 +822,7 @@ test('中断提示可以取消且不发送消息、不清空草稿，刷新后�
   } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
 });
 
-test('远端问题在原会话内点选后直接回答，无需另发消息', async () => {
+for (const platform of ['dsh', 'codex', 'workbuddy', 'antigravity']) test(platform + ' 远端问题在原会话内点选后直接回答，无需另发消息', async () => {
   const session = { id: 'cloud', title: '云对话', busy: true, updatedAt: '2026-01-01' };
   const answers: unknown[] = [];
   const { container, root, window, outDir } = await renderPage('#/chat?agent=cloud-agent&session=cloud', [], true, undefined,
@@ -836,7 +836,7 @@ test('远端问题在原会话内点选后直接回答，无需另发消息', as
         remoteQuestion: { id: 'q1', turnId: 'rout-42', submitted: !!answers.length,
           items: [{ question: '升级包未收到', multiSelect: false, allowCustom: true,
             options: [{ label: '重新上传 ZIP', description: '上传后校验' }, { label: '提供路径' }] }] } });
-    }, [{ id: 'cloud-agent', name: '云端', adapterType: 'external', remotePlatform: 'dsh', scope: 'remote', enabled: true }]);
+    }, [{ id: 'cloud-agent', name: '云端', adapterType: 'external', remotePlatform: platform, scope: 'remote', enabled: true }]);
   try {
     assert.match(container.textContent!, /升级包未收到/);
     assert.match(container.textContent!, /上传后校验/);

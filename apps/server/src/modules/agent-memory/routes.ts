@@ -885,6 +885,7 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
       bridgeVersion: z.literal(2).optional(),
       busy: z.boolean().optional(),
       acceptsImages: z.boolean().optional(),
+      questionReady: z.literal(true).optional(),
       steerReady: z.array(z.object({ id: Id, token: z.string().uuid() })).max(100).optional(),
       maxMessages: z.number().int().min(1).max(100).optional(),
       resources: RemoteLoad.optional(),
@@ -928,7 +929,9 @@ export function registerAgentMemoryRoutes(app: FastifyInstance, deps: Options): 
     const messages: Array<Record<string, unknown>> = [];
     for (const claimed of claimedList) {
       const { imageIds, nonInteractive, ...rawMessage } = claimed;
-      const message = { ...rawMessage, ...(poll.steerReady && !nonInteractive ? { liveSteer: true } : {}) };
+      // Patrol also needs a live RPC for answers, without enabling unsolicited steering.
+      const message = { ...rawMessage, ...(poll.questionReady ? { liveQuestions: true } : {}),
+        ...(poll.steerReady && !nonInteractive ? { liveSteer: true } : {}) };
       if (!imageIds.length) {
         messages.push(message);
         continue;

@@ -48,6 +48,38 @@ test('阻塞卡片单击单选直接回答，重复点击不会另发说明或�
   } finally { await act(async () => root.unmount()); }
 });
 
+test('待你回答表单保留多选顺序，选填项可以跳过，提交前不返回部分答案', async t => {
+  const { window } = setupDom(t);
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(window.document.getElementById('root')!);
+  const answers: unknown[] = [];
+  const task = { issueId: 'item', identifier: 'TAN-2', title: '验收', phase: 'blocked',
+    blocker: { reason: '待你回答' }, remoteQuestion: {
+      id: 'ask-2', turnId: 'rout-2', submitted: false, createdAt: new Date().toISOString(),
+      items: [
+        { question: '平台', multiSelect: true, allowCustom: false, constraints: { type: 'array', maxItems: 2 },
+          options: [{ label: '安卓' }, { label: '苹果' }] },
+        { question: '备注', optional: true, multiSelect: false, allowCustom: true, options: [] },
+      ],
+    } } as PatrolSnapshot['tasks'][number];
+  try {
+    await act(async () => root.render(createElement(PatrolBlockers, {
+      tasks: [task], submit: async () => assert.fail('不应提交处理说明'),
+      onAnswer: async (_, answer) => { answers.push(answer); },
+    })));
+    const choices = window.document.querySelectorAll<HTMLButtonElement>('.daxe-question__choice');
+    const submit = window.document.querySelector<HTMLButtonElement>('.daxe-question .lw-primary')!;
+    assert.match(window.document.body.textContent!, /可跳过/);
+    assert.match(window.document.body.textContent!, /至多选 2 项/);
+    assert.equal(submit.disabled, true);
+    await act(async () => choices[1]!.click());
+    await act(async () => choices[0]!.click());
+    assert.deepEqual(answers, []);
+    await act(async () => submit.click());
+    assert.deepEqual(answers, [{ id: 'ask-2', turnId: 'rout-2', answers: [{ selected: [1, 0] }, { selected: [] }] }]);
+  } finally { await act(async () => root.unmount()); }
+});
+
 function makeSnapshot(teamId: string, overrides: Partial<PatrolSnapshot> = {}): PatrolSnapshot {
   const now = Date.UTC(2026, 11, 14, 12, 0, 0);
   return {

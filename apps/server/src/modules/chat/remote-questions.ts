@@ -6,7 +6,13 @@ const label = z.string().trim().min(1).max(500);
 const item = z.object({
   question: z.string().trim().min(1).max(4000),
   header: label.optional(), detail: z.string().max(12000).optional(),
-  multiSelect: z.boolean(), allowCustom: z.boolean(),
+  multiSelect: z.boolean(), allowCustom: z.boolean(), optional: z.boolean().optional(),
+  constraints: z.object({
+    type: z.enum(['string', 'number', 'integer', 'boolean', 'array']),
+    minimum: z.number().optional(), maximum: z.number().optional(),
+    minLength: z.number().int().nonnegative().optional(), maxLength: z.number().int().nonnegative().optional(),
+    minItems: z.number().int().nonnegative().optional(), maxItems: z.number().int().nonnegative().optional(),
+  }).strict().optional(),
   options: z.array(z.object({ label, description: z.string().max(1500).optional() }).strict()).max(40),
 }).strict();
 export const QuestionRequest = z.object({ id: z.string().uuid(), items: z.array(item).min(1).max(12) }).strict();
@@ -93,8 +99,20 @@ export function submitRemoteAnswer(db: DbHandle, agent: string, session: string,
       throw appError('CONFLICT', '问题已回答或已失效，请刷新');
     if (question.items.length !== answers.length || answers.some(({ selected, custom }, i) => {
       const q = question.items[i]!;
+      if (!selected.length && !custom) return !q.optional;
+      const rule = q.constraints;
+      if (rule?.type === 'array' && (selected.length < (rule.minItems ?? 0) || selected.length > (rule.maxItems ?? 40)))
+        throw appError('VALIDATION_ERROR', '请按要求选择选项数量');
+      if (custom && (rule?.type === 'number' || rule?.type === 'integer')) {
+        const value = Number(custom);
+        if (!Number.isFinite(value) || (rule.type === 'integer' && !Number.isSafeInteger(value)) ||
+            value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))
+          throw appError('VALIDATION_ERROR', '请输入有效范围内的' + (rule.type === 'integer' ? '整数' : '数字'));
+      }
+      if (custom && rule?.type === 'string' && ([...custom].length < (rule.minLength ?? 0) || [...custom].length > (rule.maxLength ?? 8000)))
+        throw appError('VALIDATION_ERROR', '请按要求填写回答长度');
       return new Set(selected).size !== selected.length || selected.some(index => index >= q.options.length) ||
-        (!!custom && !q.allowCustom) || (!selected.length && !custom) ||
+        (!!custom && !q.allowCustom) ||
         (!q.multiSelect && selected.length + Number(!!custom) > 1);
     })) throw appError('VALIDATION_ERROR', '请按问题选项填写完整答案');
     const saved = db.sqlite.prepare(`UPDATE remote_chat_questions SET answer=? WHERE outbox_id=? AND question_id=?

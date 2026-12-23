@@ -163,15 +163,16 @@ export function createLiveRpc(child, { jsonrpc = false, signal, onNotification, 
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
   return {
-    request(method, params, timeoutMs = 30_000) {
+    request(method, params, timeoutMs = 30_000, onId) {
       return new Promise((resolve, reject) => {
         if (closed) { reject(Error('Native session channel closed')); return; }
         const id = ++nextId;
-        const timer = setTimeout(() => {
+        onId?.(id);
+        const timer = timeoutMs === null ? undefined : setTimeout(() => {
           pending.delete(id);
           reject(Error('Native request timed out: ' + method));
         }, timeoutMs);
-        timer.unref?.();
+        timer?.unref?.();
         pending.set(id, { timer, resolve, reject });
         try { send({ id, method, params }); } catch (error) { close(error); }
       });

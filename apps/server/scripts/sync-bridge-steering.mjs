@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const root = new URL('../src/modules/chat/', import.meta.url);
 const source = readFileSync(new URL('remote-steer-shared.mjs', root), 'utf8').replace(/\r\n/g, '\n');
+const questions = readFileSync(new URL('remote-question-shared.mjs', root), 'utf8').replace(/\r\n/g, '\n');
 const start = source.indexOf('/** Shared by');
 const rpc = source.indexOf('// Line-delimited JSON-RPC channel');
 if (start < 0 || rpc < start) throw Error('Missing shared steering source');
@@ -13,7 +14,13 @@ for (const platform of ['dsh', 'workbuddy', 'codex', 'antigravity']) {
   if (!markers.test(original)) throw Error('Missing steering markers in ' + platform);
   const block = source.slice(start, ['dsh', 'workbuddy'].includes(platform) ? rpc : undefined).trimEnd()
     .replace('export function createLiveRpc', 'function createLiveRpc');
-  const updated = original.replace(markers, () => '// BEGIN REMOTE STEER SHARED\n' + block + '\n// END REMOTE STEER SHARED');
+  let updated = original.replace(markers, () => '// BEGIN REMOTE STEER SHARED\n' + block + '\n// END REMOTE STEER SHARED');
+  if (platform !== 'dsh') {
+    const section = /\/\/ BEGIN REMOTE QUESTIONS[\s\S]*?\/\/ END REMOTE QUESTIONS/;
+    if (!section.test(updated)) throw Error('Missing question markers in ' + platform);
+    const shared = questions.slice(questions.indexOf('// BEGIN REMOTE QUESTIONS')).trimEnd();
+    updated = updated.replace(section, () => shared + '\n// END REMOTE QUESTIONS');
+  }
   if (updated !== original) {
     if (process.argv.includes('--check')) throw Error('Stale steering protocol in ' + platform);
     writeFileSync(file, updated);

@@ -437,6 +437,16 @@ test('待你回答直接回传原执行回合，等待不耗尽首响，重复�
     assert.equal(view().phase, 'working');
     assert.equal(poll().ok, false);
     assert.throws(() => submit(answer));
+    const form = { id: '12345678-1234-4123-8123-123456789abd', items: [
+      { question: '数量', multiSelect: false, allowCustom: true, options: [], constraints: { type: 'integer' as const, minimum: 1, maximum: 5 } },
+      { question: '备注', multiSelect: false, allowCustom: true, optional: true, options: [] },
+    ] };
+    assert.equal(exchangeQuestion(f.db, 'worker', 'rout-a', form, undefined).ok, true);
+    const respond = (custom: string) => submit({ turnId: answer.turnId, id: form.id,
+      answers: [{ selected: [], custom }, { selected: [] }] });
+    for (const value of ['0', '1.5', '6', 'NaN']) assert.throws(() => respond(value));
+    assert.equal(respond('3').submitted, true);
+    assert.equal(exchangeQuestion(f.db, 'worker', 'rout-a', undefined, form.id).received, true);
     assert.equal(f.turns.length, 0);
   } finally { await f.close(); }
 });
