@@ -780,6 +780,7 @@ async function pushRemoteWorktree(worktreeDir, remoteGit) {
 
 function extractDshProgress(events, requestId, steered = new Set()) {
   let matched = false;
+  let seq;
   let text = '';
   const toolEvents = [];
   for (const event of events ?? []) {
@@ -789,6 +790,9 @@ function extractDshProgress(events, requestId, steered = new Set()) {
       continue;
     }
     if (!matched) continue;
+    if (event.type === 'turn/end') break;
+    if ((event.type === 'assistant/message' || /tool/i.test(event.type)) && Number.isSafeInteger(event.seq) && event.seq >= 0)
+      seq = event.seq;
     if (event.type === 'assistant/message') {
       const msg = dialogue(event);
       if (msg?.content) text = msg.content;
@@ -814,6 +818,7 @@ function extractDshProgress(events, requestId, steered = new Set()) {
   const summary = recentTools.at(-1)?.label
     || (text ? '正在生成回复' : undefined);
   return {
+    ...(seq !== undefined ? { seq } : {}),
     ...(text ? { text: text.slice(-16000) } : {}),
     ...(recentTools.length ? { events: recentTools } : {}),
     ...(summary ? { summary } : {}),
@@ -896,6 +901,7 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
       return false;
     });
 
+    let deadline = Date.now() + (Number(message.timeoutMs) || 90 * 60_000);
     let progressBusy = false;
     let lastProgressSig = '';
     const progressTimer = onProgress ? setInterval(() => {
@@ -904,16 +910,17 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
       void observe(ctx, sessionId, events => extractDshProgress(events, requestId, steered))
         .then(snapshot => {
           if (!snapshot || (!snapshot.text && !snapshot.events?.length && !snapshot.summary)) return;
-          const sig = `${snapshot.text?.length ?? 0}:${snapshot.summary ?? ''}:${snapshot.events?.length ?? 0}`;
+          const sig = JSON.stringify(snapshot);
           if (sig === lastProgressSig) return;
           lastProgressSig = sig;
+          // Only a changed snapshot of this RPC can extend a patrol turn.
+          if (message.remoteGit && !message.timeoutMs) deadline = Math.max(deadline, Date.now() + 30 * 60_000);
           return onProgress({ stage: snapshot.events?.length ? 'tool' : 'responding', ...snapshot });
         })
         .catch(() => undefined)
         .finally(() => { progressBusy = false; });
     }, 3000) : null;
     progressTimer?.unref?.();
-    const deadline = Date.now() + (Number(message.timeoutMs) || 90 * 60_000);
     let cursor = state.cursor;
     let result;
     try {
@@ -957,11 +964,12 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
           throw Error('已手动停止');
         }
         if (result.reason === 'idle' || result.reason === 'input-required') break;
-        if (result.reason === 'timeout' && Date.now() < deadline) {
+        if (result.reason === 'timeout') {
           const latest = await controller.state({ sessionId }, timeout()).catch(() => undefined);
           if (Number.isFinite(latest?.cursor) && latest.cursor > cursor) cursor = latest.cursor;
           const explicitlyIdle = latest?.running === false || latest?.status === 'idle';
           if (explicitlyIdle) { result = { reason: 'idle' }; break; }
+          if (Date.now() >= deadline) break;
           continue;
         }
         break;
@@ -997,7 +1005,7 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
 // headroom includes the host heap as well as the machine's available RAM.
 export function resourceSampler() {
   const instance = randomUUID();
-  let previous, cooling = false, healthy = 0, lastStart = 0, lastActive = 0;
+  let previous, cooling = false, healthy = 0, lastStart = 0, lastActive = 0, idleSince;
   return (active, configured, sample, now = Date.now()) => {
     if (active > lastActive) lastStart = now;
     lastActive = active;
@@ -1032,7 +1040,16 @@ export function resourceSampler() {
     const cost = Math.max(384, rssMiB / Math.max(1, active));
     const headroom = Math.max(0, Math.floor((availableMiB - reserve) / cost));
     const cap = Number.isFinite(configured) && configured >= 1 ? Math.max(0, Math.floor(configured) - active) : 100;
-    const slots = cooling || (active && now - lastStart < 15000) ? 0
+    // Unrelated CPU load can keep an otherwise idle bridge in cooldown forever.
+    // Offer one poll per minute, only with ample memory and no turn in flight.
+    if (!cooling || active || cpu === null || availableMiB <= reserve * 1.2 || heapPercent >= 76) {
+      idleSince = undefined;
+    } else {
+      idleSince ??= now;
+    }
+    const probe = idleSince !== undefined && now - idleSince >= 60000;
+    if (probe) idleSince = now;
+    const slots = probe ? Math.min(1, cap, headroom) : cooling || (active && now - lastStart < 15000) ? 0
       : Math.min(cap, cpu === null || cpu >= 75 ? 1 : Math.max(1, Math.ceil(headroom / 8)), active ? headroom : 1, active + 1);
     return { instance, ...sample, pressure, active, slots, host: hostname(), platform: process.platform };
   };

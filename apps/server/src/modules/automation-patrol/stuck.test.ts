@@ -400,6 +400,34 @@ test('远程负载过期不作为实时数据，重连标出上次失联前的�
   } finally { await f.close(); }
 });
 
+test('远端未领取时保留队列位置，领取后重新计算首响应窗口，纯心跳仍超时', { timeout: 60000 }, async () => {
+  const f = await fixture();
+  try {
+    ensureRemoteChatTables(f.db);
+    const old = at(f.now, minutes(25));
+    const sql = f.db.sqlite;
+    sql.prepare("INSERT INTO remote_chat_outbox(id,agent_id,session_id,prompt,status,created_at,updated_at) VALUES('rout-q','worker','original-session','test','pending',?,?)").run(old, old);
+    insertTask(f, { attemptedAt: old, trace: { lastActivityAt: old } });
+    await f.tick();
+    const waiting = f.service.task('team', f.issue.id)!;
+    assert.ok(waiting.remoteWait);
+    assert.equal(waiting.trace?.stopRequestedAt, undefined);
+    assert.equal(f.turns.length, 0);
+    sql.prepare("UPDATE remote_chat_outbox SET status='running',updated_at=? WHERE id='rout-q'").run(f.now.toISOString());
+    await f.tick();
+    const claimed = f.service.task('team', f.issue.id)!;
+    assert.equal(claimed.remoteWait, undefined);
+    assert.equal(claimed.trace?.acceptedAt, f.now.toISOString());
+    assert.equal(claimed.trace?.firstResponseAt, undefined);
+    assert.equal(claimed.trace?.stopRequestedAt, undefined);
+    f.advance(minutes(16));
+    sql.prepare("UPDATE remote_chat_outbox SET updated_at=? WHERE id='rout-q'").run(f.now.toISOString());
+    await f.tick();
+    assert.ok(f.service.task('team', f.issue.id)?.trace?.stopRequestedAt);
+    assert.equal(f.turns.length, 0);
+  } finally { await f.close(); }
+});
+
 test('远程桥接离线后只跟踪原请求，重新续租解除误阻塞，不开第二会话', { timeout: 60000 }, async () => {
   const f = await fixture();
   try {

@@ -228,9 +228,8 @@ export class PatrolExecution {
     let lastMessageKey = lastMessage
       ? `${replies.length}:${createHash('sha256').update(lastMessage.content).digest('hex')}`
       : undefined;
-    // 远端桥接（external）在 Daxe 重启后会丢失内存中的 waitForRemoteChatOutbox 监听，
-    // 但远端桥接仍在持续续租 remote_chat_outbox.updated_at；将其作为进展时间戳暴露给巡检，
-    // 避免重启后 30 分钟误判「疑似执行卡死 / 无法确认原会话已停止」。
+    // Renewals prove ownership, not progress. Only a new progress sequence
+    // should advance the watchdog after a restart.
     if (agent.adapterType === 'external' && snapshot.busy) {
       try {
         const runningOutbox = this.db.sqlite.prepare(
@@ -239,8 +238,8 @@ export class PatrolExecution {
            ORDER BY updated_at DESC LIMIT 1`,
         ).get(agent.id, sessionId) as { id: string; updatedAt: string; progressSeq?: number } | undefined;
         if (runningOutbox?.updatedAt && (!lastMessageAt || runningOutbox.updatedAt > lastMessageAt)) {
-          lastMessageAt = runningOutbox.updatedAt;
-          lastMessageKey = `remote-outbox:${runningOutbox.id}:${runningOutbox.progressSeq ?? 0}:${runningOutbox.updatedAt}`;
+          lastMessageAt = (runningOutbox.progressSeq ?? 0) > 0 ? runningOutbox.updatedAt : undefined;
+          lastMessageKey = `remote-outbox:${runningOutbox.id}:${runningOutbox.progressSeq ?? 0}`;
         }
       } catch { /* table may not exist yet in minimal test DBs */ }
     }
@@ -355,7 +354,9 @@ export class PatrolExecution {
     const send = async () => provider.send({
       sessionId: session?.id, prompt: turn.prompt, model: runner.model, effort: runner.effort,
       permission: runner.permission, imagePaths: turn.imagePaths, signal: turn.signal,
-      timeoutMs: patrolTurnLimit(),
+      // Remote development already has the patrol's progress-aware abort signal.
+      // A second fixed deadline would discard a healthy extended turn.
+      ...(turn.remoteGit ? {} : { timeoutMs: patrolTurnLimit() }),
       waitForReply: true,
       stopRemoteOnAbort: turn.mode === 'resolve',
       auto: true,

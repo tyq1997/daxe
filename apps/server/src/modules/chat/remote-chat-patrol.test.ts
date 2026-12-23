@@ -40,6 +40,21 @@ function setupDb(t: test.TestContext) {
   return { db, agent };
 }
 
+test('DSH 重发相同快照不增加进展序号，相同工具的新调用仍记为进展', async t => {
+  const { db, agent } = setupDb(t);
+  const chat = new RemoteWorkerChat(db, agent);
+  await chat.send({ prompt: 'test', signal: AbortSignal.timeout(5000), onQueued() {}, onSession() {}, onDelta() {} });
+  const [msg] = pollRemoteChatOutboxBatch(db, agent.id, true);
+  assert.ok(msg);
+  const seq = () => db.sqlite.prepare('SELECT progress_seq FROM remote_chat_outbox WHERE id=?').pluck().get(msg.id);
+  const sample = { seq: 8, stage: 'tool', summary: 'build', events: [{ kind: 'tool' as const, label: 'build' }] };
+  renewRemoteChatOutbox(db, agent.id, msg.id, sample);
+  renewRemoteChatOutbox(db, agent.id, msg.id, sample);
+  assert.equal(seq(), 1);
+  renewRemoteChatOutbox(db, agent.id, msg.id, { ...sample, seq: 9 });
+  assert.equal(seq(), 2);
+});
+
 test('超时的复核请求定向停止，执行会话保留', async t => {
   const { db, agent } = setupDb(t);
   const chat = new RemoteWorkerChat(db, agent);
@@ -103,6 +118,9 @@ test('RemoteWorkerChat.send 在无 onQueued（轮巡模式）时等待远端心�
   await turnPromise;
   assert.ok(events.includes('session'));
   assert.ok(events.includes('accepted'));
+  assert.ok(events.includes('progress:status:remote-accepted'));
+  assert.ok(events.includes('progress:status:remote-running'));
+  assert.ok(!events.some(event => event.startsWith('progress:tool:')));
   assert.ok(events.includes('final'));
   assert.match(finalReply, /volcengine-ark/);
 });

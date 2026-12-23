@@ -11,6 +11,21 @@ import { ChatAttachments } from './attachments.ts';
 import { RemoteWorkerChat, chatBridgeReady } from './remote-chat.ts';
 import { createRemoteSteerInbox, registerTurnDecisions, runTurn, readSession, resourceSampler } from './dsh-remote-bridge.mjs';
 
+test('DSH 持续 CPU 高负载且空闲时每分钟只试领一次，内存紧张和活跃回合禁止试领', () => {
+  const sample = resourceSampler();
+  const high = { cpu: 100, totalMiB: 32768, availableMiB: 12000, rssMiB: 600, heapPercent: 9 };
+  assert.equal(sample(0, 19, high, 0).slots, 0);
+  assert.equal(sample(0, 19, high, 59000).slots, 0);
+  assert.equal(sample(0, 19, high, 60000).slots, 1);
+  assert.equal(sample(0, 19, high, 65000).slots, 0);
+  assert.equal(sample(1, 19, high, 130000).slots, 0);
+  assert.equal(sample(0, 19, high, 140000).slots, 0);
+  assert.equal(sample(0, 19, { ...high, availableMiB: 4800 }, 210000).slots, 0);
+  assert.equal(sample(0, 19, { ...high, heapPercent: 88 }, 280000).slots, 0);
+  assert.equal(sample(0, 19, high, 290000).slots, 0);
+  assert.equal(sample(0, 19, { ...high, cpu: 82 }, 350000).slots, 1);
+});
+
 test('DSH 负载采样覆盖 32GB 主机堆压、CPU、恢复滞回和弹性增量', () => {
   const sample = resourceSampler();
   const idle = { cpu: 30, totalMiB: 32768, availableMiB: 18000, rssMiB: 1200, heapPercent: 41 };
@@ -23,6 +38,42 @@ test('DSH 负载采样覆盖 32GB 主机堆压、CPU、恢复滞回和弹性增�
   assert.ok(sample(6, NaN, idle).slots > 0);
   assert.equal(sample(6, 6, idle).slots, 0);
   assert.ok(sample(0).totalMiB > 0);
+});
+
+test('DSH 轮巡在 90 分钟检查点按新工具进展续期，相同快照不延长等待', async t => {
+  const start = Date.now();
+  const minute = 60_000;
+  let now = start;
+  let poll;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', callback => {
+    poll = callback;
+    return { unref() {} };
+  });
+  const events = [{ type: 'user/message', data: { source: { kind: 'user', rpcId: 'patrol' } } }];
+  let waits = 0;
+  const updates = [];
+  const ctx = {
+    sessionQuery: { observeSession: async () => ({ events, [Symbol.dispose]() {} }) },
+    sessionController: {
+      state: async () => ({ cursor: 0, running: true }),
+      prompt: async () => ({ accepted: true }),
+      wait: async () => {
+        waits++;
+        assert.ok(waits <= 2);
+        now = start + (waits === 1 ? 89 : 118) * minute;
+        if (waits === 1) events.push({ type: 'tool/result', seq: 9, data: { name: 'build' } });
+        poll();
+        await new Promise(resolve => setImmediate(resolve));
+        now += 2 * minute;
+        return { reason: 'timeout' };
+      },
+    },
+  };
+  await assert.rejects(runTurn(ctx, { sessionId: 'native', id: 'patrol', remoteGit: {}, prompt: 'test' },
+    undefined, undefined, progress => updates.push(progress)), /尚未返回结果/);
+  assert.equal(waits, 2);
+  assert.deepEqual(updates.map(update => update.seq), [9]);
 });
 
 test('remote DSH accepts full access and a recommended first choice only for the dispatched turn', async () => {

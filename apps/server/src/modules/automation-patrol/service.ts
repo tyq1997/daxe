@@ -1821,6 +1821,12 @@ export class PatrolService {
     const at = this.now().toISOString();
     task.trace = recordExecutionActivity(previous ? { ...this.traceFor(task), ...previous } : this.traceFor(task), event, at);
     const firstAccepted = !previous?.acceptedAt && event.kind === 'accepted';
+    if (firstAccepted) {
+      // traceFor supplies a dispatch-time fallback for legacy records. A real
+      // receipt starts the response clock, even after a long queue wait.
+      task.trace.acceptedAt = at;
+      if (task.remoteWait) this.update(teamId, task, { remoteWait: undefined });
+    }
     const firstResponse = !previous?.firstResponseAt && (event.kind === 'response' || event.kind === 'tool');
     const key = teamId + '|' + task.issueId;
     const last = this.traceWrites.get(key) ?? 0;
@@ -2451,6 +2457,24 @@ export class PatrolService {
   // establish that DSH stopped; never spawn a second turn or acknowledge it here.
   private trackRemoteOutage(teamId: string, task: Task): boolean {
     const trace = task.trace;
+    // A queued request has no response/progress key yet. Preserve its position
+    // until the bounded queue budget expires, including after a restart.
+    if (task.phase === 'working' && task.session && task.session.agentId === task.runner?.agentId &&
+        !trace?.cancelRequestedAt && !trace?.stopRequestedAt && !trace?.firstResponseAt && !task.remoteRecoveryPaused) {
+      const now = this.now().getTime();
+      const queued = remoteTurn(this.deps.db, task.session.agentId, task.session.id, now);
+      if (queued?.status === 'pending' && queued.reason && Date.parse(queued.createdAt) >= Date.parse(task.attemptedAt ?? queued.createdAt) &&
+          now - Date.parse(queued.createdAt) < this.limits.hardTimeoutMs) {
+        if (task.remoteWait !== queued.reason) {
+          this.update(teamId, task, { remoteWait: queued.reason });
+          this.record(teamId, '等待远端领取', queued.reason, task);
+        }
+        return true;
+      }
+      if (task.remoteWait && queued?.status === 'running') {
+        this.update(teamId, task, { remoteWait: undefined, trace: { ...trace, acceptedAt: trace?.acceptedAt ?? queued.updatedAt } });
+      }
+    }
     if (task.remoteWait && task.phase === 'blocked' && task.blocker?.reason !== task.remoteWait)
       this.update(teamId, task, { remoteWait: undefined });
     if (!task.session || !trace || trace.cancelRequestedAt || !trace.sessionProgressKey?.startsWith('remote-outbox:') ||

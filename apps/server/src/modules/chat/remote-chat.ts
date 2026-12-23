@@ -1276,6 +1276,12 @@ function mergeRemoteProgress(
   now: string,
 ): { merged: RemoteOutboxProgress; changed: boolean } {
   const prevEvents = Array.isArray(existing?.events) ? existing.events : [];
+  // DSH renews leases by resending its latest snapshot. Do not append the
+  // same tools again or count an unchanged sequence as useful progress.
+  if (existing && incoming.seq !== undefined && incoming.seq === existing.seq &&
+      incoming.text === existing.text && incoming.stage === existing.stage && incoming.summary === existing.summary) {
+    return { merged: existing, changed: false };
+  }
   const nextEvents = [...prevEvents];
   for (const ev of incoming.events ?? []) {
     const label = ev?.label?.trim();
@@ -1299,6 +1305,7 @@ function mergeRemoteProgress(
     || cappedEvents.at(-1)?.label
     || existing?.summary;
   const changed =
+    (incoming.seq !== undefined && incoming.seq !== existing?.seq) ||
     nextText !== existing?.text ||
     nextStage !== existing?.stage ||
     nextSummary !== existing?.summary ||
@@ -1310,7 +1317,7 @@ function mergeRemoteProgress(
     ...(nextSummary ? { summary: nextSummary } : {}),
     ...(nextText !== undefined ? { text: nextText } : {}),
     ...(cappedEvents.length ? { events: cappedEvents } : {}),
-    updatedAt: now,
+    updatedAt: changed ? now : existing?.updatedAt ?? now,
   };
   return { merged, changed };
 }
@@ -1523,7 +1530,7 @@ export async function waitForRemoteChatOutbox(
         accepted = true;
         lastUpdatedAt = row.updatedAt;
         options.onAccepted?.();
-        options.onProgress?.({ kind: 'tool', detail: 'remote-accepted' });
+        options.onProgress?.({ kind: 'status', detail: 'remote-accepted' });
       }
       if ((row.progressSeq || 0) > lastProgressSeq) {
         lastProgressSeq = row.progressSeq || 0;
@@ -1539,7 +1546,7 @@ export async function waitForRemoteChatOutbox(
         options.onProgress?.({ kind: lastEv?.kind === 'text' ? 'text' : 'tool', detail });
       } else if (row.updatedAt !== lastUpdatedAt) {
         lastUpdatedAt = row.updatedAt;
-        options.onProgress?.({ kind: 'tool', detail: 'remote-running' });
+        options.onProgress?.({ kind: 'status', detail: 'remote-running' });
       }
     } else if (row.status === 'done') {
       if (!accepted) options.onAccepted?.();

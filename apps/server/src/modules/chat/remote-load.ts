@@ -47,11 +47,11 @@ export function recordRemoteLoad(db: DbHandle, id: string, sample: Sample, now =
 // Never infer that a remote process stopped merely because a heartbeat was lost.
 export function remoteTurn(db: DbHandle, agentId: string, sessionId: string, now: number) {
   try {
-    const row = db.sqlite.prepare(`SELECT o.id, o.status, o.updated_at AS updatedAt, p.last_poll AS poll,
+    const row = db.sqlite.prepare(`SELECT o.id, o.status, o.created_at AS createdAt, o.updated_at AS updatedAt, p.last_poll AS poll,
       (o.error = 'DSH 未返回本次请求的文本回复') AS missingReply
       FROM remote_chat_outbox o LEFT JOIN remote_chat_presence p ON p.agent_id=o.agent_id
       WHERE o.agent_id=? AND o.session_id=? ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1`)
-      .get(agentId, sessionId) as { id: string; status: string; updatedAt: string; poll: string | null; missingReply: number } | undefined;
+      .get(agentId, sessionId) as { id: string; status: string; createdAt: string; updatedAt: string; poll: string | null; missingReply: number } | undefined;
     if (!row) return;
     const fresh = now - Date.parse(row.updatedAt) < offlineMs;
     const offline = !row.poll || now - Date.parse(row.poll) >= offlineMs;
@@ -61,6 +61,8 @@ export function remoteTurn(db: DbHandle, agentId: string, sessionId: string, now
     let reason: string | undefined;
     if (active && offline && !fresh) {
       reason = '远程桥接失联，' + pressureLabel(load) + '。请检查远端桥接进程及中继网络，重连后将核对原会话。';
+    } else if (row.status === 'pending') {
+      reason = pressure ? '等待远端领取，设备负载较高，桥接正在限流。' : '等待远端领取，尚未开始执行。';
     } else if (active && !fresh && !offline) {
       reason = pressure ? '远端资源紧张，等待原会话恢复。' : '远端桥接在线，等待原请求被领取或续租。';
     }
