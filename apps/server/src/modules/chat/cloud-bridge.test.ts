@@ -298,7 +298,7 @@ async function readThread(ctx: Ctx, threadId: string) {
   };
 }
 
-type FakeMode = 'stream' | 'cancel' | 'quota' | 'not-logged-in';
+type FakeMode = 'resume' | 'stream' | 'cancel' | 'quota' | 'not-logged-in';
 
 interface FakeState {
   mode: FakeMode;
@@ -329,6 +329,7 @@ function fakeProvider(
       const id = turn.sessionId ?? `${kind}-native-auto-${++counter}`;
       state.sessions.push(id);
       turn.onSession({ id, title: 'fixture', cwd: '/fixture', updatedAt: NOW_ISO });
+      if (state.mode === 'resume') throw new Error('当前账号无法恢复原 Codex 会话');
       if (state.mode === 'quota') throw new Error('Insufficient Balance');
       if (state.mode === 'not-logged-in') throw new Error('not logged in');
       if (state.mode === 'cancel') {
@@ -489,6 +490,26 @@ test('TAN-11182：五种适配器绑定线程、流式 delta、final 与重放�
   }
 });
 
+test('Codex 手机首发只有恢复错误且无助手回复时，显式重试可以重新绑定', async t => {
+  const ctx = await setup(t);
+  const bridge = bridgeClient(ctx, 'agent-codex', 'codex', 'retry-empty');
+  const state: FakeState = { mode: 'resume', prompts: [], sessions: [], prepares: 0 };
+  const runner = runnerFor(ctx, 'agent-codex', fakeProvider(ctx, 'codex', state));
+  const threadId = await phoneThread(ctx, { clientThreadId: 'retry-empty', agentId: 'agent-codex', title: '重试' });
+  activateLease(ctx);
+  await phoneSend(ctx, threadId, 'fail-first', '第一次');
+  assert.equal((await runClaimedTurns(bridge, await claimOne(bridge), runner, { cancelPollMs: 0 })).failed, 1);
+  assert.ok(ctx.handle.sqlite.prepare('SELECT 1 FROM chat_cloud_native_threads WHERE thread_id=?').get(threadId));
+  state.mode = 'stream';
+  activateLease(ctx);
+  await phoneSend(ctx, threadId, 'retry-next', '重新发送');
+  const retry = await claimOne(bridge);
+  assert.equal(retry.items[0]?.nativeThreadId, null);
+  assert.equal((await runClaimedTurns(bridge, retry, runner, { cancelPollMs: 0 })).executed, 1);
+  assert.equal(state.sessions.length, 2);
+  assert.notEqual(state.sessions[0], state.sessions[1]);
+});
+
 test('TAN-11182：手机首发由桥预建或延迟绑定同一原线程', async (t) => {
   const ctx = await setup(t);
   for (const adapter of ADAPTERS) {
@@ -515,7 +536,7 @@ test('TAN-11182：手机首发由桥预建或延迟绑定同一原线程', async
     );
     assert.equal(summary.executed, 1);
     const expectedId =
-      adapter.kind === 'antigravity' ? 'antigravity-native-auto-1' : `${adapter.kind}-native-pre-1`;
+      ['antigravity', 'codex'].includes(adapter.kind) ? `${adapter.kind}-native-auto-1` : `${adapter.kind}-native-pre-1`;
     const binding = ctx.handle.sqlite
       .prepare(
         `SELECT agent_kind AS agentKind, native_thread_id AS nativeThreadId
@@ -536,7 +557,7 @@ test('TAN-11182：手机首发由桥预建或延迟绑定同一原线程', async
       { cancelPollMs: 0 },
     );
     assert.equal(secondSummary.executed, 1);
-    assert.equal(state.prepares, adapter.kind === 'antigravity' ? 0 : 1);
+    assert.equal(state.prepares, ['antigravity', 'codex'].includes(adapter.kind) ? 0 : 1);
     assert.equal(state.sessions[1], expectedId);
   }
 });

@@ -1,3 +1,5 @@
+import { desktopOverview, saveDesktopRows, readDesktopRows } from './desktop-overview.ts';
+import type { DbHandle as OverviewDb } from '../../db/client.ts';
 import { basename } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -105,6 +107,8 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
   /** AND-20: resolve a paired PC from device token / JWT + device header for lease routes. */
   device?: (request: FastifyRequest) => { deviceId: string; teamId?: string | null } | null;
   dbPath: () => string;
+  overviewDb?: () => OverviewDb;
+  overviewDevice?: (request: FastifyRequest) => { deviceId: string; teamId?: string | null; ownerId?: string | null } | null;
 }) {
   const path = '/api/automation/patrol/:teamId';
   function scope(request: FastifyRequest, write = false, allowRemote = false, allowArchived = false, allowMultiPatrolRead = false) {
@@ -166,6 +170,18 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
     });
   }
 
+  app.post('/api/automation/patrol-desktop', async request => {
+    const device = deps.overviewDevice?.(request);
+    if (!device?.ownerId || !device.teamId || !deps.overviewDb) throw appError('UNAUTHORIZED', '需要配对电脑凭据');
+    const parsed = desktopOverview.safeParse(request.body);
+    if (!parsed.success) throw appError('VALIDATION_ERROR', '轮巡摘要格式无效');
+    if (device.teamId !== parsed.data.teamId) throw appError('FORBIDDEN', '电脑不属于该团队');
+    const db = deps.overviewDb();
+    if (!db.sqlite.prepare('SELECT 1 FROM memberships WHERE team_id=? AND user_id=?').get(device.teamId, device.ownerId))
+      throw appError('FORBIDDEN', '电脑账号不属于该团队');
+    saveDesktopRows(db, device.deviceId, device.ownerId, parsed.data);
+    return { accepted: parsed.data.items.length };
+  });
   app.get('/api/automation/patrol', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const service = deps.service();
@@ -182,6 +198,14 @@ export function registerPatrolRoutes(app: FastifyInstance, deps: {
       const overview = service.overview(patrol.id);
       return overview ? [{ teamId: patrol.teamId, teamName: patrol.teamName, ...overview }] : [];
     });
+    const team = request.headers['x-daex-team'];
+    if (deps.overviewDb && typeof team === 'string' && team && !deps.desktop(request)) {
+      const actor = deps.authorize(request, team, 'team.read');
+      const existing = new Set(items.filter(item => item['teamId'] === team).map(item => item['id']));
+      for (const row of readDesktopRows(deps.overviewDb(), team, actor, archived)) {
+        if (!existing.has(row.id)) items.push({ ...row, id: 'desktop:' + row.deviceId + ':' + row.id });
+      }
+    }
     return { items };
   });
 

@@ -905,3 +905,95 @@ test('AND-17：回环与隐私边界，设备鉴权拒绝手机/他人电脑冒�
   });
   assert.equal(wrongAgent.statusCode, 403, wrongAgent.body);
 });
+
+test('关联设备只上传人工会话，分页按时间合并，手机回声与每天重扫均不会重复', async t => {
+  const ctx = await setup(t);
+  const { ManualDirectory } = await import('./manual-directory.ts');
+  const bridge = client(ctx, 'agent-dsh', 'dsh', 'directory');
+  const session = { id: 'manual', title: '手工会话', cwd: '/fixture', updatedAt: NOW_ISO };
+  let damaged = true;
+  const provider: import('./native-sessions.ts').ChatProvider = {
+    mode: 'native', canCreate: true, detail: 'test',
+    async list() { return [session, { ...session, id: 'automatic', title: 'Daxe 事项 TAN-123' }]; },
+    async read(id, cursor) {
+      assert.equal(id, 'manual');
+      // A long answer can straddle two pages, including the user/assistant boundary.
+      const message = (id: string, role: 'assistant' | 'user', content: string) =>
+        ({ id, role, content, status: 'done' as const, createdAt: NOW_ISO });
+      return { session, busy: false, ...(damaged && cursor ? { historyWarning: '压缩块校验失败' } : {}), ...(!cursor ? { historyCursor: 'older' } : {}), messages: cursor ? [
+        message('u-pc', 'user', '电脑端问题'),
+      ] : [
+        message('a-pc', 'assistant', '电脑端回答'),
+        message('u-phone', 'user', '手机端问题'),
+        message('a-phone', 'assistant', '手机端回答'),
+      ] };
+    },
+    async send() { assert.fail('同步不能发起新回合'); },
+  };
+  const mirror = new ManualDirectory(ctx.handle, 'agent-dsh', 'team-a', provider, bridge, new AbortController().signal);
+  mirror.rememberPhone('manual', 'turn-phone', '手机端问题');
+  const bind = bridge.bindThread.bind(bridge);
+  const sync = bridge.sync.bind(bridge);
+  let uploads = 0;
+  bridge.sync = (...args) => { uploads++; return sync(...args); };
+  let attempts = 0;
+  bridge.bindThread = async input => {
+    if (++attempts === 1) throw { status: 429, retryAfterMs: 25_000 };
+    return bind(input);
+  };
+  const now = Date.now();
+  await mirror.tick(now - 10_000);
+  assert.equal(attempts, 0, '跨页存在损坏记录时不拼接上传');
+  assert.equal(ctx.handle.sqlite.prepare('SELECT * FROM desktop_chat_stage').get(), undefined);
+  damaged = false;
+  session.title = '已恢复的手工会话';
+  await mirror.tick(now);
+  await mirror.tick(now + 10_000);
+  assert.equal(attempts, 1);
+  await mirror.tick(now + 25_000);
+  assert.equal(attempts, 2);
+  await mirror.tick(now + 86_400_000);
+  assert.equal(uploads, 1, '重扫时不再传输已确认的历史正文');
+  assert.equal(ctx.handle.sqlite.prepare('SELECT * FROM desktop_chat_stage').get(), undefined);
+  const rows = ctx.handle.sqlite.prepare('SELECT id FROM chat_cloud_threads').all() as { id: string }[];
+  assert.equal(rows.length, 1);
+  const stamp = ctx.handle.sqlite.prepare('SELECT updated_at AS value FROM chat_cloud_threads').get() as {value: string};
+  assert.equal(stamp.value, new Date(NOW_ISO).toISOString());
+  const history = await readThread(ctx, rows[0]!.id);
+  assert.deepEqual(history.messages.map(m => m.content), ['电脑端问题', '电脑端回答']);
+  const list = async () => (await ctx.app.inject({ method: 'GET', url: '/api/chat/cloud/threads?teamId=team-a',
+    headers: phoneHeaders(ctx) })).json().directorySize;
+  assert.equal(await list(), 1);
+  ctx.handle.sqlite.prepare(`INSERT INTO native_chat_preferences(agent_id,session_id,archived_at,updated_at)
+    VALUES('agent-dsh','manual',?,?)`).run(NOW_ISO, NOW_ISO);
+  await mirror.tick(Date.now() + 86_410_000);
+  assert.equal(await list(), 0);
+  ctx.handle.sqlite.prepare("UPDATE native_chat_preferences SET archived_at=NULL WHERE agent_id='agent-dsh'").run();
+  await mirror.tick(Date.now() + 86_420_000);
+  assert.equal(await list(), 1);
+});
+
+test('电脑轮巡摘要按设备和团队隔离，归档切换与撤销不创建执行配置', async t => {
+  const ctx = await setup(t);
+  const upload = (teamId: string) => ctx.app.inject({ method: 'POST', url: '/api/automation/patrol-desktop',
+    headers: bridgeHeaders(), payload: { teamId, items: [
+      { id: 'p1', name: '电脑轮巡', enabled: true, archived: false },
+      { id: 'p2', name: '旧轮巡', enabled: false, archived: true },
+    ] } });
+  const list = async (archived: boolean) => {
+    const response = await ctx.app.inject({ method: 'GET', url: '/api/automation/patrol?archived=' + archived,
+      headers: { ...phoneHeaders(ctx), 'x-daex-team': 'team-a' } });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().items as {name: string; desktopOnly: boolean}[];
+  };
+  assert.equal((await ctx.app.inject({ method: 'POST', url: '/api/automation/patrol-desktop',
+    payload: { teamId: 'team-a', items: [] } })).statusCode, 401);
+  assert.equal((await upload('team-b')).statusCode, 403);
+  const ok = await upload('team-a');
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.deepEqual((await list(false)).map(row => [row.name, row.desktopOnly]), [['电脑轮巡', true]]);
+  assert.deepEqual((await list(true)).map(row => row.name), ['旧轮巡']);
+  assert.equal(ctx.handle.sqlite.prepare('SELECT id FROM automation_patrol_configs').all().length, 0);
+  ctx.handle.sqlite.prepare("UPDATE devices SET status='revoked' WHERE id='pc-a'").run();
+  assert.deepEqual(await list(false), []);
+});

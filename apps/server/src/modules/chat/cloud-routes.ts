@@ -1,3 +1,4 @@
+import { readDesktopDirectory } from '../devices/desktop-directory.ts';
 /**
  * AND-15：云端会话 REST。
  *
@@ -33,7 +34,11 @@ import {
   type CloudChatStreamOptions,
 } from './cloud-stream.ts';
 
+import { requestExecution } from '../automation-patrol/mobile-execution.ts';
+import type { TunnelRegistry } from '../devices/tunnel.ts';
+
 export interface CloudChatRoutesDeps {
+  tunnel?: TunnelRegistry;
   db: () => DbHandle;
   auth: () => {
     me(token: string): { user: { id: string }; sessionId: string };
@@ -147,6 +152,7 @@ const BridgeSyncSchema = z
       .array(
         z
           .object({
+            createdAt: z.string().datetime().optional(),
             clientMessageId: z.string().trim().min(1).max(160),
             prompt: z.string().trim().min(1).max(40_000),
             reply: z.string().trim().min(1).max(200_000).optional(),
@@ -414,6 +420,13 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
     activeStreams.clear();
   });
 
+  app.get('/api/chat/cloud/desktop-directory', async (request, reply) => {
+    const identity = resolveIdentity(request, deps);
+    const team = (request.query as { teamId?: string }).teamId;
+    if (!team || !identity.teamIds.includes(team)) throw appError('FORBIDDEN', '无权读取此团队的桌面目录');
+    return reply.header('cache-control', 'no-store').send({ items: readDesktopDirectory(deps.db(), team, identity.userId) });
+  });
+
   app.get('/api/chat/cloud/threads', async (request, reply: FastifyReply) => {
     const parsed = ListQuerySchema.safeParse(request.query ?? {});
     if (!parsed.success) throw appError('VALIDATION_ERROR', '查询参数不合法');
@@ -544,6 +557,16 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
       ...(body.model ? { model: body.model } : {}),
     });
     return reply.status(result.created ? 201 : 200).send(result);
+  });
+
+  app.post('/api/chat/cloud/bridge/visibility', async (request, reply) => {
+    const body = parseBody(z.object({
+      teamId: z.string().trim().min(1).max(160),
+      agentId: AgentIdSchema,
+      items: z.array(z.object({ nativeThreadId: NativeThreadIdSchema, archived: z.boolean() }).strict()).max(200),
+    }).strict(), request);
+    const identity = resolveBridgeIdentity(request, deps, body.agentId);
+    return reply.send(service().syncNativeVisibility(identity, body.teamId, body.agentId, body.items));
   });
 
   app.post('/api/chat/cloud/bridge/sync', async (request, reply: FastifyReply) => {
@@ -677,6 +700,21 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
       });
     },
   );
+
+  app.post('/api/chat/cloud/threads/:threadId/turns/:turnId/steers', async request => {
+    const body = parseBody(z.object({ clientSteerId: ThreadIdSchema, text: z.string().trim().max(8000),
+      attachmentIds: z.array(ThreadIdSchema).optional() }).strict(), request);
+    const identity = resolveIdentity(request, deps);
+    const threadId = parseThreadId(request);
+    const turnId = parseTurnId(request);
+    if (!body.text || body.attachmentIds?.length) throw appError('CONFLICT', '当前插话仅支持文字，草稿已保留');
+    return service().steerTurn(identity, threadId, turnId, body.clientSteerId, body.text, async thread => {
+      if (!deps.tunnel) return false;
+      const result = await requestExecution(deps.tunnel, thread.targetDeviceId, thread.teamId,
+        { op: 'steer', threadId, turnId, clientSteerId: body.clientSteerId, text: body.text });
+      return (result as { inserted?: boolean } | null)?.inserted === true;
+    });
+  });
 
   app.post('/api/chat/cloud/turns/:turnId/cancel', async (request, reply: FastifyReply) => {
     const body = parseBody(CancelSchema, request);

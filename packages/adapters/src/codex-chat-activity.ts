@@ -5,13 +5,13 @@ import { BoundedLru, fileSignature, iterateJsonlBackwards, JSONL_TAIL_CHUNK_BYTE
 
 const RECENT_ACTIVITY_MS = 15 * 60_000;
 
-export async function rollout(file: string, sessionsDir: string) {
+export async function rollout(file: string, sessionsDir: string, allowEmpty = false) {
   if (!isAbsolute(file) || !/^rollout-.+\.jsonl$/i.test(basename(file))) return;
   const [root, path] = await Promise.all([realpath(sessionsDir), realpath(file)]);
   const within = relative(root, path);
   if (!within || within === '..' || within.startsWith('..' + sep) || isAbsolute(within)) return;
   const info = await stat(path);
-  if (!info.isFile() || !info.size) return;
+  if (!info.isFile() || (!allowEmpty && !info.size)) return;
   return { path, info };
 }
 
@@ -50,25 +50,26 @@ export interface CodexTailTurn {
   modifiedAt: number;
 }
 
-interface TailMessage {
+export interface TailMessage {
   id?: string;
   role: 'user' | 'assistant';
   text: string;
   streaming?: boolean;
 }
 
-type PublicEvent =
+export type PublicEvent =
   | { kind: 'start'; turn: string; at: number }
   | { kind: 'end'; turn: string; final: string; interrupted?: boolean }
-  | { kind: 'barrier' }
+  | { kind: 'barrier'; rollback?: number }
   | { kind: 'message' | 'delta'; turn?: string; message: TailMessage };
 
-const MAX_TURN_BYTES = 8 * 1024 * 1024;
+// Standalone consumers (without the SQLite index) page by turns, never by
+// bytes. Only public UI events contribute to the transcript.
 const MAX_TURNS = 30;
 
 // Accept only public Codex UI events. In particular, never interpret response_item
 // (model input), reasoning, developer instructions or tool results as chat.
-function publicEvent(line: string, threadId: string): PublicEvent | undefined {
+export function publicEvent(line: string, threadId: string): PublicEvent | undefined {
   if (!line.includes('"event_msg"')) return;
   const entry = JSON.parse(line);
   if (entry?.type !== 'event_msg') return;
@@ -77,7 +78,7 @@ function publicEvent(line: string, threadId: string): PublicEvent | undefined {
   const turn = typeof event.turn_id === 'string' ? event.turn_id : undefined;
   switch (event.type) {
     case 'thread_rolled_back':
-      return { kind: 'barrier' };
+      return { kind: 'barrier', rollback: Number(event.num_turns) };
     case 'turn_aborted':
       // Steering can interrupt a turn after public messages are already visible.
       // End its stream, without erasing that turn or cutting off earlier turns.
@@ -172,7 +173,7 @@ async function readEvents(path: string, threadId: string, info: { size: number; 
   let boundary = '';
   let start = 0;
   let count = 0;
-  for await (const line of iterateJsonlBackwards(path, { startOffset: info.size - MAX_TURN_BYTES, endOffset: info.size })) {
+  for await (const line of iterateJsonlBackwards(path, { endOffset: info.size })) {
     if (!line.text.trim()) continue;
     if (cached && line.start === cached.start && info.size > cached.size &&
         createHash('sha256').update(line.text).digest('hex') === cached.boundary) {

@@ -1,3 +1,5 @@
+import { executionError } from '../automation-patrol/mobile-execution.ts';
+import type { NativeChatSettings } from '@daex/adapters';
 /**
  * TAN-11183：桌面登录后自动入云。
  *
@@ -25,9 +27,10 @@ import { subscribeAgentChanges } from '../agents/change-events.ts';
 import {
   startCloudBridge,
   type CloudBridgeProviderFactory,
+  steerCloudTurn,
 } from '../chat/cloud-bridge.ts';
 import { CloudBridgeHttpError } from '../chat/cloud-bridge-client.ts';
-import { chatBridgeReady } from '../chat/remote-chat.ts';
+import { chatBridgeReady, formatRemoteModelDisplay } from '../chat/remote-chat.ts';
 import type { DeviceCredentialBridge, DeviceCredentialRecord } from './device-credentials.ts';
 
 const BRIDGE_AGENT_KINDS = new Set([
@@ -91,6 +94,7 @@ export interface DesktopCloudStatusView {
 }
 
 export interface DesktopCloudTunnel {
+  send?(message: object): boolean;
   connect(): void;
   stop(): void;
   sendHeartbeat(): void;
@@ -99,6 +103,10 @@ export interface DesktopCloudTunnel {
 }
 
 export interface DesktopCloudManagerOptions {
+  execution?: (team: string, action: unknown) => Promise<unknown>;
+  desktopAccounts?: import('../chat/desktop-chat-provider.ts').DesktopAccountContext;
+  desktopDevices?: (team: string) => ReturnType<typeof import('../agents/my-devices.ts').listMyDevices>;
+  patrolRows?: (team: string) => ReturnType<typeof import('../automation-patrol/desktop-overview.ts').desktopRows>;
   db: () => DbHandle;
   session: CloudTokenManager;
   credentials: DeviceCredentialBridge;
@@ -563,6 +571,31 @@ export class DesktopCloudManager {
       version: this.version,
       localAgentSnapshot: () => this.localAgentSnapshot(),
       localAgentSnapshotMs: 5_000,
+      onMessage: message => {
+        const mapping = this.mapping;
+        const requestId = message['requestId'];
+        if (this.tunnel !== tunnel || this.stopped || this.revoked || !mapping || !this.options.execution ||
+            message['type'] !== 'execution.request' || typeof requestId !== 'string' ||
+            message['teamId'] !== mapping.cloudTeamId) return;
+        const respond = (body: object) => {
+          if (this.tunnel === tunnel) tunnel.send?.({ type: 'execution.result', requestId, ...body });
+        };
+        const action = message['action'] as { op?: string } & Parameters<typeof steerCloudTurn>[2];
+        const response = action?.op === 'steer'
+          ? steerCloudTurn(this.options.db(), mapping.cloudTeamId, action)
+          : this.options.execution(mapping.localTeamId, action);
+        void response.then(async result => {
+          if (action.op === 'create-patrol') {
+            this.patrolPushAt = 0;
+            await this.pushPatrolRows();
+          }
+          respond({ result });
+          if (['state', 'answer', 'resolve'].includes(String((message['action'] as {op?: string})?.op))) {
+            this.patrolPushAt = 0;
+            void this.pushPatrolRows();
+          }
+        }, error => respond({ error: executionError(error) }));
+      },
       onStatus: (status) => this.onTunnelStatus(status),
       log: (message) => this.log('tunnel_log', { message: message.slice(0, 160) }),
     });
@@ -658,9 +691,29 @@ export class DesktopCloudManager {
     this.agentDebounce.unref?.();
   }
 
+  private readonly catalogs = new Map<string, NativeChatSettings>();
+  private patrolPushAt = 0;
+  private async pushPatrolRows(): Promise<void> {
+    if (!this.mapping || !this.credential || !this.options.patrolRows || Date.now() < this.patrolPushAt) return;
+    this.patrolPushAt = Date.now() + 10_000;
+    try {
+      const items = this.options.patrolRows(this.mapping.localTeamId);
+      const response = await this.fetchImpl(`${this.origin}/api/automation/patrol-desktop`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-daex-device-token': this.credential.deviceToken },
+        body: JSON.stringify({ teamId: this.mapping.cloudTeamId, items }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!response.ok) this.log('patrol_snapshot_rejected', { status: response.status });
+    } catch (error) {
+      this.patrolPushAt = Date.now() + 5_000;
+      this.log('patrol_snapshot_failed', { code: safeError(error) });
+    }
+  }
+
   private async reconcileBridges(trigger: string): Promise<void> {
     if (this.stopped || !this.enabled || this.revoked || this.state !== 'online') return;
     if (!this.credential || !this.mapping) return;
+    void this.pushPatrolRows();
     const cloudAgentIds = await this.loadCloudAgentIds();
     if (!cloudAgentIds) {
       this.log('cloud_agents_unavailable');
@@ -707,6 +760,7 @@ export class DesktopCloudManager {
       current?.stop();
       this.bridges.delete(row.id);
       try {
+        this.catalogs.delete(row.id);
         const stop = startCloudBridge({
           db: this.options.db(),
           env: {
@@ -715,10 +769,15 @@ export class DesktopCloudManager {
             DAEX_CHAT_TEAM_ID: this.mapping.cloudTeamId,
             DAEX_CHAT_AGENT_ID: row.id,
             DAEX_CHAT_CWD: cwd.path,
-            ...(row.modelRef ? { DAEX_CHAT_MODEL: row.modelRef } : {}),
           },
           warn: (warning) => this.log('bridge_warn', { agentId: row.id, warning }),
           agentId: cloudAgentId,
+          syncManual: true,
+          desktopAccounts: this.options.desktopAccounts,
+          onCatalog: catalog => {
+            this.catalogs.set(row.id, catalog);
+            this.tunnel?.refreshLocalAgentSnapshot?.();
+          },
           onError: (error) => {
             this.log('bridge_error', {
               agentId: row.id,
@@ -819,6 +878,8 @@ export class DesktopCloudManager {
       }
     }
     this.bridges.clear();
+    this.catalogs.clear();
+    this.patrolPushAt = 0;
   }
 
   private resolveCwd(row: AgentRow): { ok: true; path: string } | { ok: false; detail: string } {
@@ -853,21 +914,37 @@ export class DesktopCloudManager {
   private localAgentSnapshot(): LocalAgentSnapshot[] {
     const cloudTeamId = this.mapping?.cloudTeamId;
     if (!cloudTeamId) return [];
+    const groups = this.options.desktopDevices?.(this.mapping!.localTeamId) ?? [];
+    const devices = new Map(groups.flatMap(group => group.agents.map(agent => [agent.id, { group, agent }] as const)));
     return this.listAgents().filter((row) =>
       SNAPSHOT_AGENT_KINDS.has(row.adapterType.toLowerCase()),
     ).map((row) => {
       const diagnostic = this.diagnostics.get(row.id);
       const kind = row.adapterType.toLowerCase();
       const enabled = Boolean(row.enabled);
+      const device = devices.get(row.id);
+      const catalog = this.catalogs.get(row.id);
+      const models: NativeChatSettings['models'] = catalog?.models.length ? catalog.models : parseStringArray(row.availableModels)
+        .map(id => ({ id, label: id, efforts: [] }));
+      const defaultModel = [catalog?.currentModel, catalog?.defaultModel, row.modelRef]
+        .find(id => id && models.some(m => m.id === id));
       return {
+        ...(device ? { desktop: {
+          key: device.group.key, name: device.group.name, isLocal: device.group.isLocal,
+          online: device.agent.online, models: models.map(m => ({
+            id: m.id, ...formatRemoteModelDisplay(m.id, m.label, m.group),
+            efforts: m.efforts.map(e => ({ id: e.id, label: e.label })),
+            ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+          })), defaultModel,
+        } } : {}),
         localAgentId: row.localAgentId?.trim() || row.id,
         name: row.name,
         adapterType: row.adapterType,
         teamId: cloudTeamId,
         enabled,
         status: this.agentStatus(row),
-        models: parseStringArray(row.availableModels),
-        defaultModel: row.modelRef,
+        models: models.map(m => m.id),
+        defaultModel: catalog?.models.length ? defaultModel ?? null : row.modelRef,
         chatBridgeReady:
           enabled &&
           diagnostic?.state === 'running' &&

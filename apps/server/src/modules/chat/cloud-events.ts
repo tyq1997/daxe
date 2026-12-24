@@ -16,6 +16,7 @@ export const CLOUD_CHAT_EVENT_TYPES = [
   'turn.final',
   'turn.failed',
   'turn.cancelled',
+  'message.created',
 ] as const;
 
 export type CloudChatEventType = (typeof CLOUD_CHAT_EVENT_TYPES)[number];

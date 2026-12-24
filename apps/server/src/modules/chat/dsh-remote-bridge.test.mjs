@@ -356,6 +356,8 @@ test('authenticated DSH bridge binds an isolated session, deduplicates sync and 
           assert.deepEqual(readFileSync(paths[2]), document);
         }
         observed.push({ type: 'user/message', data: { source: { kind: 'user', rpcId: requestId }, content } });
+        // DSH appends runtime context as extra user/message events after the prompt.
+        observed.push({ type: 'user/message', data: { source: { kind: 'time-context' }, content: 'runtime context' } });
         return { accepted: true };
       },
       async wait() { return nativeWait; },
@@ -432,7 +434,10 @@ test('DSH 远端停止只取消本次 RPC，不能终止他人的后续回合', 
         cancel: ({ sessionId }) => { cancelled.push(sessionId); },
       },
       sessionQuery: { observeSession: async () => ({
-        events: [{ type: 'user/message', data: { source: { rpcId: ours ? 'rout-1' : 'other' } } }],
+        events: [
+          { type: 'user/message', data: { source: { kind: 'user', rpcId: ours ? 'rout-1' : 'other' } } },
+          { type: 'user/message', data: { source: { kind: 'time-context' }, content: 'runtime context' } },
+        ],
         [Symbol.dispose]() {},
       }) },
     };

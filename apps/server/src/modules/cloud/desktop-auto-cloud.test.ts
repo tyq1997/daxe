@@ -1,3 +1,4 @@
+import { IssueService } from '../issues/service.ts';
 /**
  * TAN-11183 验收：桌面登录后自动配对、隧道保活与多智能体云桥托管。
  *
@@ -41,7 +42,10 @@ interface Fixture {
 }
 
 interface FakeState {
+  release?: () => void;
+  steered?: string[];
   prompts: string[];
+  selection?: [string | undefined, string | undefined];
   sessions: string[];
   prepares: number;
 }
@@ -60,10 +64,21 @@ function fakeProvider(state: FakeState): ChatProvider {
     }),
     send: async (turn) => {
       state.prompts.push(turn.prompt);
+      state.selection = [turn.model, turn.effort];
       const id = turn.sessionId ?? `native-auto-${++counter}`;
       state.sessions.push(id);
       turn.onSession({ id, title: 'fixture', cwd: '/fixture', updatedAt: NOW_ISO });
       turn.onDelta('第一段');
+      if (turn.prompt === '云桥自动回合') {
+        turn.onSteerReady?.('fixture-turn', async text => {
+          (state.steered ??= []).push(text);
+          return true;
+        });
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 12000);
+          state.release = () => { clearTimeout(timer); resolve(); };
+        });
+      }
       turn.onDelta('第二段');
       turn.onFinalText?.('第一段第二段');
     },
@@ -105,6 +120,8 @@ function seedLocalAgents(desktopDb: string): void {
        VALUES ('team-a', '团队 A', 'TA', ?, ?, 1)`,
     )
     .run(NOW_ISO, NOW_ISO);
+  sql.prepare("INSERT OR IGNORE INTO users (id,email,name,password_hash,created_at,updated_at) VALUES ('local-user','local@example.com','Local','x',?,?)").run(NOW_ISO, NOW_ISO);
+  sql.prepare("INSERT OR IGNORE INTO memberships (team_id,user_id,role,created_at,updated_at) VALUES ('team-a','local-user','owner',?,?)").run(NOW_ISO, NOW_ISO);
   // TAN-11178 的团队映射；云端团队 ID 由同步 worker 对齐后写入。
   sql
     .prepare(
@@ -143,6 +160,18 @@ function seedLocalAgents(desktopDb: string): void {
   for (const [id, name, adapter, model, models, config] of agents) {
     insert.run(id, name, adapter, model, models, process.cwd(), config, NOW_ISO, NOW_ISO);
   }
+  sql.prepare("INSERT INTO automation_patrol_configs(id,team_id,owner_id,settings,name) VALUES (?,?,?,?,?)")
+    .run('desktop-patrol', 'team-a', 'local-user', JSON.stringify({ dispatch: { agentId: 'local-dsh-1' }, projects: null }), '桌面轮巡验收');
+  sql.prepare("INSERT INTO automation_patrol_configs(id,team_id,owner_id,settings,name) VALUES (?,?,?,?,?)")
+    .run('legacy-patrol', 'team-a', 'local-user', '{}', '旧配置');
+  sql.prepare("INSERT INTO projects (id,name,slug,team_id) VALUES ('test-project','手机验收','mobile','team-a')").run();
+  const issue = new IssueService(db).create({ teamId: 'team-a', title: '阻塞事项', projectId: 'test-project', state: 'todo' });
+  const task = { issueId: issue.id, patrolId: 'desktop-patrol', projectId: 'test-project',
+    identifier: issue.identifier, title: issue.title, projectName: '手机验收', phase: 'blocked', repairs: 0,
+    runner: { agentId: 'local-dsh-1', model: 'm1', permission: 'workspace-write' },
+    blocker: { at: NOW_ISO, reason: '等待人工确认', suggestion: '请提供说明', resume: 'ready', mode: 'manual' } };
+  sql.prepare('INSERT INTO automation_patrol_tasks(issue_id,team_id,project_id,phase,data) VALUES (?,?,?,?,?)')
+    .run(issue.id, 'team-a', 'test-project', task.phase, JSON.stringify(task));
   // 远程 external 智能体只有在真实桥接轮询时才算在线；夹具写入最近心跳。
   sql
     .prepare(
@@ -227,7 +256,22 @@ async function setup(t: TestContext): Promise<Fixture> {
       enabled: true,
       origin: cloudBase,
       credentials,
-      providerFactory: () => fakeProvider(fake),
+      providerFactory: ({ agent }) => {
+        const provider = fakeProvider(fake);
+        if (agent.adapterType === 'codex') {
+          const session = { id: 'pc-discussion', title: '桌面新建讨论', updatedAt: NOW_ISO, cwd: '/fixture' };
+          provider.list = async () => [session];
+          provider.read = async () => ({ session, busy: false, messages: [
+            { id: 'question', role: 'user', content: '来自电脑', createdAt: NOW_ISO, status: 'done' },
+            { id: 'answer', role: 'assistant', content: '电脑回答', createdAt: NOW_ISO, status: 'done' },
+          ] });
+        }
+        if (agent.adapterType === 'codex') provider.settings = async () => ({
+          models: [{ id: 'desktop-codex', label: 'Desktop Codex', efforts: [{ id: 'high', label: '高' }] }],
+          defaultModel: 'desktop-codex',
+        });
+        return provider;
+      },
       bridgePollMs: 50,
       reconcileMs: 300,
       agentDebounceMs: 40,
@@ -396,6 +440,89 @@ test('桌面首次带云端 JWT 启动：自动注册、加密凭据、隧道在
   assert.equal(status.tunnelStatus, 'online');
   assert.equal(status.credentialsStored, true);
   assert.equal(status.agents.length, 5);
+  const pcRead = async (url: string) => {
+    const response = await fixture.cloud.inject({ method: 'GET', url, headers: {
+      authorization: fixture.ownerBearer, 'x-daex-team': 'team-a', 'x-daex-device-id': 'phone-fixture',
+    } });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().items as Array<{ agentId: string; agentName: string; name: string; desktopOnly: boolean;
+      desktop: { key: string; models: { id: string; efforts: { id: string }[] }[] } }>;
+  };
+  const directory = await waitFor('桌面模型菜单与设备分组', async () => {
+    const rows = await pcRead('/api/chat/cloud/desktop-directory?teamId=team-a');
+    return rows.find(row => row.agentName === 'Codex CLI')?.desktop.models[0]?.id === 'desktop-codex' ? rows : null;
+  });
+  assert.equal(directory.find(r => r.agentName === 'Codex CLI')?.desktop.models[0]?.efforts[0]?.id, 'high');
+  assert.equal(new Set(directory.map(r => r.desktop.key)).size, 2);
+  // The physical host also keeps historical probe rows that are absent from the current desktop picker.
+  const probeDb = openDatabase(fixture.cloudDb);
+  try {
+    assert.ok(probeDb.sqlite.prepare(`SELECT 1 FROM device_agent_capabilities
+      WHERE device_id=? AND source='probe' AND enabled=1`).get(device.id));
+  } finally { closeDatabase(probeDb); }
+  const planning = await fixture.cloud.inject({ url: '/api/smart-issues/team-a/capabilities',
+    headers: { authorization: fixture.ownerBearer, 'x-daex-team': 'team-a', 'x-daex-device-id': 'phone-fixture' } });
+  assert.equal(planning.statusCode, 200, planning.body);
+  const choices = planning.json().devices.find((d: {id: string}) => d.id === device.id).agents;
+  assert.equal(choices.length, directory.length);
+  assert.deepEqual(choices.map((choice: {agentId: string}) => choice.agentId).sort(), directory.map(row => row.agentId).sort());
+  const imported = await waitFor('手机能读到电脑新建的原生会话', async () => {
+    const res = await fixture.cloud.inject({ url: '/api/chat/cloud/threads?teamId=team-a',
+      headers: { authorization: fixture.ownerBearer, 'x-daex-device-id': 'phone-fixture' } });
+    return res.json().items.find((item: { title: string; lastMessagePreview: string }) =>
+      item.title === '桌面新建讨论' && item.lastMessagePreview === '电脑回答') ?? null;
+  });
+  assert.equal(imported.targetDeviceId, device.id);
+  await waitFor('桌面真实轮巡显示在手机', async () => (await pcRead('/api/automation/patrol'))
+    .find(r => r.name === '桌面轮巡验收' && r.desktopOnly) ?? null);
+  const exec = (command: object, host = device.id) => fixture.cloud.inject({
+    method: 'POST', url: '/api/automation/mobile-execution', headers: {
+      authorization: fixture.ownerBearer, 'x-daex-team': 'team-a', 'x-daex-device-id': 'phone-fixture',
+    }, payload: { deviceId: host, teamId: 'team-a', command },
+  });
+  const queue = await exec({ op: 'queue', patrolId: 'desktop-patrol' });
+  assert.equal(queue.statusCode, 200, queue.body);
+  assert.equal(queue.json().items.length, 1, queue.body);
+  const issueId = queue.json().items[0].issueId;
+  const options = await exec({ op: 'patrol-options' });
+  assert.equal(options.statusCode, 200, options.body);
+  assert.equal(options.json().items[0].issueId, issueId);
+  assert.ok(options.json().projects.some((p: {id: string}) => p.id === 'test-project'));
+  assert.ok(options.json().agents.some((a: {id: string}) => a.id === 'local-dsh-1'));
+  assert.deepEqual((await exec({ op: 'patrol-options', offset: 200 })).json(), { items: [], total: 1 });
+  const create = { op: 'create-patrol', requestId: '48704095-953b-46c9-aefb-2e228c1c15c1', name: '手机指定事项',
+    settings: { projects: ['test-project'], issueIds: [issueId], milestoneIds: null, enabled: false,
+      intervalMinutes: 5, instructions: '', issueRoutes: [], capacity: { automatic: false },
+      dispatch: { agentId: 'local-dsh-1', permission: 'workspace-write' },
+      executor: { agentIds: ['local-dsh-1'], agents: [{ agentId: 'local-dsh-1', permission: 'auto' }] } } };
+  assert.equal((await exec(create, 'other-host')).statusCode, 403);
+  assert.equal((await exec({ ...create, settings: { ...create.settings, projects: [] } })).statusCode, 400);
+  assert.equal((await exec({ ...create, settings: { ...create.settings, issueIds: ['missing'] } })).statusCode, 409);
+  const created = await exec(create);
+  assert.equal(created.statusCode, 200, created.body);
+  assert.equal(created.json().enabled, false);
+  assert.ok(created.json().id);
+  assert.deepEqual((await exec(create)).json(), created.json());
+  assert.equal((await exec({ op: 'queue', patrolId: created.json().id })).json().items[0].issueId, issueId);
+  const inspect = await exec({ op: 'inspect', patrolId: 'desktop-patrol', issueId });
+  assert.equal(inspect.statusCode, 200, inspect.body);
+  assert.equal(inspect.json().blocker.at, NOW_ISO);
+  const resolve = { op: 'resolve', patrolId: 'desktop-patrol', issueId, text: '已确认', at: NOW_ISO };
+  assert.equal((await exec({ ...resolve, at: 'obsolete' })).statusCode, 409);
+  const queued = await exec(resolve);
+  assert.equal(queued.statusCode, 200, queued.body);
+  assert.equal(queued.json().queued, true);
+  assert.equal((await exec(resolve)).statusCode, 409);
+  const comment = await exec({ op: 'comment', issueId, text: '手机评审意见' });
+  assert.equal(comment.statusCode, 200, comment.body);
+  const global = await exec({ op: 'inspect', issueId });
+  assert.equal(global.statusCode, 200, global.body);
+  assert.ok(global.json().comments.includes('手机评审意见'));
+  assert.equal((await exec({ op: 'queue' }, 'other-host')).statusCode, 403);
+  assert.equal((await exec({ op: 'state', patrolId: 'not-here', enabled: true })).statusCode, 409);
+  const pause = await exec({ op: 'state', patrolId: 'desktop-patrol', enabled: false });
+  assert.equal(pause.statusCode, 200, pause.body);
+  assert.equal(pause.json().enabled, false);
   await waitFor('远程智能体桥接就绪', async () => {
     const items = await cloudStatuses(fixture, device.id);
     return items.find((item) => item.name === '远程 DSH')?.chatBridgeReady ? true : null;
@@ -475,11 +602,26 @@ test('桌面首次带云端 JWT 启动：自动注册、加密凭据、隧道在
       'content-type': 'application/json',
       'x-daex-device-id': 'phone-fixture',
     },
-    payload: { clientMessageId: 'tan11183-msg-1', prompt: '云桥自动回合' },
+    payload: { clientMessageId: 'tan11183-msg-1', prompt: '云桥自动回合', model: 'deepseek-v4.1-flash', effort: 'high' },
   });
   assert.equal(send.statusCode, 202, send.body);
   const turnId = (send.json() as { turn: { id: string } }).turn.id;
 
+  await waitFor('插话通道', async () => fixture.fake.release ?? null, 15000);
+  const steer = () => fixture.cloud.inject({
+    method: 'POST', url: `/api/chat/cloud/threads/${threadId}/turns/${turnId}/steers`,
+    headers: { authorization: fixture.ownerBearer, 'x-daex-device-id': 'phone-fixture' },
+    payload: { clientSteerId: 'steer-test', text: '补充说明', attachmentIds: [] },
+  });
+  try {
+    const first = await steer();
+    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.json().steer.status, 'inserted');
+    assert.equal((await steer()).json().duplicate, true);
+    assert.deepEqual(fixture.fake.steered, ['补充说明']);
+  } finally {
+    fixture.fake.release?.();
+  }
   await waitFor(
     '云桥回合完成',
     async () => {
@@ -507,6 +649,7 @@ test('桌面首次带云端 JWT 启动：自动注册、加密凭据、隧道在
     20_000,
   );
   assert.deepEqual(fixture.fake.prompts, ['云桥自动回合']);
+  assert.deepEqual(fixture.fake.selection, ['deepseek-v4.1-flash', 'high']);
   const events = openDatabase(fixture.cloudDb);
   const deltaCount = (
     events.sqlite
@@ -517,6 +660,24 @@ test('桌面首次带云端 JWT 启动：自动注册、加密凭据、隧道在
   ).n;
   closeDatabase(events);
   assert.equal(deltaCount, 2, '桥接必须回传两段增量');
+
+  // Resume the imported desktop thread itself, not another mobile-only conversation.
+  const follow = await fixture.cloud.inject({
+    method: 'POST', url: `/api/chat/cloud/threads/${imported.id}/turns`,
+    headers: { ...managerHeaders(fixture), 'x-daex-device-id': 'phone-fixture' },
+    payload: { clientMessageId: 'mobile-follow-up', prompt: '手机续聊', model: 'desktop-codex', effort: 'high' },
+  });
+  assert.equal(follow.statusCode, 202, follow.body);
+  await waitFor('手机续聊回到同一桌面原线程', async () => {
+    const detail = await fixture.cloud.inject({
+      url: `/api/chat/cloud/threads/${imported.id}`,
+      headers: { authorization: fixture.ownerBearer, 'x-daex-device-id': 'phone-fixture' },
+    });
+    const messages = detail.json().messages.map((row: {content: string}) => row.content);
+    return messages.length === 4 && messages[3] === '第一段第二段' ? messages : null;
+  });
+  assert.equal(fixture.fake.sessions.at(-1), 'pc-discussion');
+  assert.deepEqual(fixture.fake.selection, ['desktop-codex', 'high']);
 
   // 手机端吊销：WS 4001 → 立即停止重连、清理设备凭据。
   const revoke = await fixture.cloud.inject({

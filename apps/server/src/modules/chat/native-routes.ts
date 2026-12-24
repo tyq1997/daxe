@@ -1,3 +1,6 @@
+import { homedir } from 'node:os';
+import { deleteCodexHistory, saveCodexMessages } from './codex-history.ts';
+import { deleteQuotaTurns, quotaNotice, recoverQuotaTurns, saveQuotaTurn } from './quota-turns.ts';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
@@ -133,7 +136,8 @@ export function recentNativeReply(snapshot: NativeChatSnapshot, since: number, n
 }
 
 function errorMessage(error: unknown): string {
-  return redactSecrets(error instanceof Error ? error.message : '智能体会话服务异常').slice(0, 400);
+  const message = error instanceof Error ? error.message : '智能体会话服务异常';
+  return quotaNotice(message) ?? redactSecrets(message).slice(0, 400);
 }
 
 export function registerNativeChatRoutes(app: FastifyInstance, deps: {
@@ -501,6 +505,14 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     else if (act === 'archive') db.prepare('UPDATE native_chat_preferences SET archived_at=?, updated_at=? WHERE agent_id=? AND session_id=?').run(now, now, agent.id, id);
     else if (act === 'unarchive') db.prepare('UPDATE native_chat_preferences SET archived_at=NULL, updated_at=? WHERE agent_id=? AND session_id=?').run(now, agent.id, id);
     else if (act === 'delete') db.prepare('UPDATE native_chat_preferences SET deleted_at=?, updated_at=? WHERE agent_id=? AND session_id=?').run(now, now, agent.id, id);
+    if (act === 'delete') {
+      deleteQuotaTurns(db, agent.id, id);
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_chat_sent'").get()) {
+        db.prepare('DELETE FROM desktop_chat_sent WHERE agent=? AND session=?').run(agent.id, id);
+      }
+      clearInflightTurn(agent.id, id);
+      if (agent.adapterType === 'codex') deleteCodexHistory(db, agent.id, id);
+    }
     invalidateAgentCache(agent.id, id);
     return { ok: true, action: act };
   });
@@ -676,7 +688,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     reply.header('cache-control', 'no-store');
     try {
       const compact = request.headers['x-daex-chat-page'] === 'recent';
-      const readKey = !query.data.cursor ? `${agent.id}|${id}|${compact ? '1' : '0'}` : '';
+      const ownerHome = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
+      const readKey = !query.data.cursor ? `${agent.id}|${id}|${compact ? '1' : '0'}|${ownerHome ?? ''}` : '';
       let snapshot;
       if (readKey) {
         const cachedRead = readCache.get(readKey);
@@ -707,7 +720,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       let mergedSnapshotMessages = snapshot.messages;
       const isServerActive = active.has(`${agent.adapterType}:${id}`);
       if (isServerActive || snapshot.busy) snapshotInterrupted = false;
-      if (!query.data.cursor && !isServerActive && !snapshot.busy) {
+      if (!query.data.cursor && !isServerActive && !snapshot.busy && !snapshot.indexing) {
         const checkpoint = readInflightTurn(agent.id, id);
         if (checkpoint) {
           const startedMs = Date.parse(checkpoint.startedAt) || 0;
@@ -753,7 +766,15 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           }
         }
       }
+      if (agent.adapterType === 'codex' && !snapshot.historyGeneration) {
+        mergedSnapshotMessages = recoverQuotaTurns(deps.db().sqlite, agent.id, id, mergedSnapshotMessages,
+          Boolean(query.data.cursor), Boolean(snapshot.historyCursor));
+      }
       const lastMessage = mergedSnapshotMessages.at(-1);
+      if (!query.data.cursor && !isServerActive && lastMessage?.status === 'error' && lastMessage.error) {
+        snapshotInterrupted = true;
+        interruptedReason = lastMessage.error;
+      }
       const latestActivityMs = Math.max(
         Date.parse(snapshot.session.updatedAt || '') || 0,
         Date.parse(lastMessage?.createdAt || '') || 0,
@@ -768,14 +789,14 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         (lastMessage?.role === 'user' || lastMessage?.status === 'streaming') &&
         latestActivityMs > 0 &&
         Date.now() - latestActivityMs < 3 * 60_000;
-      const busy = snapshot.busy || isServerActive || externalPending;
+      const busy = isServerActive || externalPending || (snapshot.busy && !snapshotInterrupted);
       // Revisions include a server-specific value because generated file URLs are signed for this server lifetime.
       const revision = !query.data.cursor
         ? createHash('sha256').update(JSON.stringify([snapshot, mergedSnapshotMessages, snapshotInterrupted, interruptedReason,
           busy, isServerActive, outputRevision])).digest('hex')
         : undefined;
       if (revision && revision === query.data.revision) return reply.code(204).send();
-      const home = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
+      const home = ownerHome;
       const localOutput = agent.scope !== 'remote' && !agent.deviceId && agent.adapterType !== 'external';
       const messages = await Promise.all(mergedSnapshotMessages.map(async ({ imagePaths, outputPaths, ...row }) => {
         if (row.role === 'user') row.content = stripInjectedProjectMemory(row.content);
@@ -949,6 +970,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     let completedSessionId = fork ? undefined : sessionId;
     const turnStartedAt = new Date().toISOString();
     let streamedText = '';
+    const prompts = [{ text: prepared.text, offset: 0 }];
     const outputWrites: Promise<void>[] = [];
     const sentOutputs = new Set<string>();
     const emitOutputs = async (content: string, paths?: string[]) => {
@@ -962,6 +984,53 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     };
     let streamedTrace: NativeChatTraceStep[] = [];
     let checkpointSessionId = fork ? undefined : sessionId;
+    let historyHome: string | undefined;
+    let checkpointTimer: NodeJS.Timeout | undefined;
+    const boundaries: { offset: number; item: string }[] = [];
+    const outputs = new Set<string>();
+    function persistCodex(status: 'streaming' | 'done' | 'error' | 'canceled', error?: string) {
+      const turnId = steerId;
+      if (!turnId || !checkpointSessionId || agent.adapterType !== 'codex' || agent.deviceId) return false;
+      try {
+        if (!historyHome) {
+          const owner = historyAgent(deps, agent, checkpointSessionId);
+          historyHome = parseJson<Record<string, string>>(owner.env, {})['CODEX_HOME'] ||
+            deps.env['CODEX_HOME'] || process.env['CODEX_HOME'] || resolve(homedir(), '.codex');
+        }
+        const rows: NativeChatSnapshot['messages'] = [];
+        const base = { turnId, createdAt: turnStartedAt, status: 'done' as const };
+        let part = 0;
+        for (const [i, prompt] of prompts.entries()) {
+          rows.push({ ...base, id: 'local-' + turnId + '-u' + i, role: 'user', content: prompt.text });
+          const end = prompts[i + 1]?.offset ?? streamedText.length;
+          let start = prompt.offset;
+          while (start < end) {
+            while (boundaries[part + 1] && boundaries[part + 1]!.offset <= start) part++;
+            const finish = Math.min(end, boundaries[part + 1]?.offset ?? end);
+            const content = streamedText.slice(start, finish).trim();
+            if (content) rows.push({ ...base, role: 'assistant', content,
+              id: boundaries[part]?.offset === start ? boundaries[part]!.item : 'local-' + turnId + '-a' + i });
+            start = finish;
+          }
+        }
+        if (rows.at(-1)?.role !== 'assistant' && (status === 'streaming' || streamedTrace.length || outputs.size || error)) {
+          rows.push({ ...base, id: 'local-' + turnId + '-end', role: 'assistant', content: '' });
+        }
+        const last = rows.at(-1)!;
+        if (last.role === 'assistant') {
+          last.status = status;
+          if (error) last.error = error;
+          if (outputs.size) last.outputPaths = [...outputs];
+          if (streamedTrace.length) last.trace = streamedTrace.map(step =>
+            status !== 'streaming' && step.status === 'running' ? { ...step, status: 'done' } : step);
+        }
+        saveCodexMessages(deps.db().sqlite, agent.id, checkpointSessionId, historyHome, turnId, rows);
+        return true;
+      } catch {
+        request.log.warn('Codex 历史索引写入失败，保留原生记录');
+        return false;
+      }
+    }
     try {
       const supportsMemory = Boolean(provider.supportsNativeMemory);
       const { teamId, memoryWrite } = parsed.data;
@@ -981,11 +1050,19 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       let receivedReply = false;
       let lastCheckpointAt = 0;
       const persistCheckpoint = (force = false) => {
-        if (!checkpointSessionId) return;
+        if (!checkpointSessionId || (agent.adapterType === 'codex' && !agent.deviceId && !steerId)) return;
         const nowMs = Date.now();
-        if (!force && nowMs - lastCheckpointAt < 600) return;
+        const delay = 600 - (nowMs - lastCheckpointAt);
+        if (!force && delay > 0) {
+          checkpointTimer ??= setTimeout(() => persistCheckpoint(true), delay).unref();
+          return;
+        }
+        clearTimeout(checkpointTimer);
+        checkpointTimer = undefined;
         lastCheckpointAt = nowMs;
-        saveInflightTurn(agent.id, checkpointSessionId, prepared.text, streamedText, streamedTrace, turnStartedAt);
+        if (!persistCodex('streaming')) {
+          saveInflightTurn(agent.id, checkpointSessionId, prepared.text, streamedText, streamedTrace, turnStartedAt);
+        }
       };
       if (checkpointSessionId) {
         clearInflightTurn(agent.id, checkpointSessionId);
@@ -1002,7 +1079,13 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           if (!completedSessionId || controller.signal.aborted) return;
           if (steerId) steering.delete(steerId);
           steerId = turnId;
-          steering.set(turnId, { agentId: agent.id, sessionId: completedSessionId, steer });
+          if (persistCodex('streaming')) clearInflightTurn(agent.id, completedSessionId);
+          steering.set(turnId, { agentId: agent.id, sessionId: completedSessionId, steer: async (text, media) => {
+            const offset = streamedText.length;
+            const accepted = await steer(text, media);
+            if (accepted) { prompts.push({ text, offset }); persistCheckpoint(true); }
+            return accepted;
+          } });
           write({ type: 'steerReady', turnId });
         },
         ...(fork ? { forkFromSessionId: sessionId } : { sessionId }), prompt: prepared.text + context, imagePaths: prepared.imagePaths, images: prepared.images,
@@ -1031,8 +1114,13 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           else rememberCodexProfile(deps.db(), agentForTurn, session);
           write({ type: 'session', session, ...(history && session.id !== sessionId ? { continued: true } : {}) });
         },
-        onOutput: (paths) => { outputWrites.push(emitOutputs('', paths)); },
-        onDelta: (text) => {
+        onOutput: (paths) => {
+          for (const path of paths) outputs.add(path);
+          if (agent.adapterType === 'codex') persistCheckpoint(true);
+          outputWrites.push(emitOutputs('', paths));
+        },
+        onDelta: (text, item) => {
+          if (item && boundaries.at(-1)?.item !== item) boundaries.push({ offset: streamedText.length, item });
           if (text.trim()) receivedReply = true;
           const isFirst = streamedText.length === 0;
           streamedText += text;
@@ -1052,6 +1140,8 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       });
       await Promise.all(outputWrites);
       await emitOutputs(streamedText);
+      clearTimeout(checkpointTimer);
+      persistCodex('done');
       clearInflightTurn(agent.id, checkpointSessionId);
       if (receivedReply && !controller.signal.aborted && !agent.deviceId && agent.scope === 'local') {
         try {
@@ -1069,7 +1159,21 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       write({ type: 'done' });
     } catch (error) {
       const targetCheckpointId = checkpointSessionId ?? completedSessionId ?? (fork ? undefined : sessionId);
-      if (controller.signal.aborted && targetCheckpointId && (streamedText || streamedTrace.length)) {
+      const persisted = persistCodex(controller.signal.aborted ? 'canceled' : 'error',
+        controller.signal.aborted ? '本轮回复已中断，可发送「继续」。' : errorMessage(error));
+      const quota = error instanceof Error && !controller.signal.aborted ? quotaNotice(error.message) : undefined;
+      // Codex publishes its turn id only after turn/start succeeds. Rejected drafts
+      // must not be recorded as messages or replace a previous failed turn.
+      if (!persisted && quota && steerId && targetCheckpointId && agent.adapterType === 'codex') {
+        try {
+          saveQuotaTurn(deps.db().sqlite, agent.id, targetCheckpointId, {
+            turnId: steerId, startedAt: turnStartedAt, prompts, text: streamedText, trace: streamedTrace, error: quota,
+          });
+          clearInflightTurn(agent.id, targetCheckpointId);
+        } catch {
+          request.log.warn('未能保存额度中断记录，保留本轮检查点');
+        }
+      } else if (!persisted && controller.signal.aborted && targetCheckpointId && (streamedText || streamedTrace.length)) {
         saveInflightTurn(
           agent.id,
           targetCheckpointId,
@@ -1086,6 +1190,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         ...(error instanceof CodexWriterBusyError || error instanceof DshWriterBusyError ? { code: error.code } : {}) });
     } finally {
       if (steerId) steering.delete(steerId);
+      clearTimeout(checkpointTimer);
       clearInterval(heartbeat);
       memory?.close();
       raw.off('close', close);

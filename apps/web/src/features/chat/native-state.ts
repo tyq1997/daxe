@@ -43,6 +43,9 @@ export function visibleUserText(content: string): string {
 }
 
 export interface NativeCachedHistory {
+  historyGeneration?: string;
+  historyWarning?: string;
+  indexing?: boolean;
   messages: ChatMessage[];
   olderMessages: ChatMessage[];
   cursor: string | null;
@@ -73,6 +76,7 @@ export function historyNeedsConfirmation(
 }
 
 export interface UnconfirmedTurn {
+  finishedAt?: string;
   afterId?: string;
   user: ChatMessage;
   answer: ChatMessage;
@@ -85,7 +89,7 @@ export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
   const remaining: UnconfirmedTurn[] = [];
   let from = 0;
   for (const turn of turns) {
-    if (Date.now() - Date.parse(turn.user.createdAt) > 10 * 60_000) continue;
+    if (Date.now() - Date.parse(turn.finishedAt ?? turn.user.createdAt) > 10 * 60_000) continue;
     const anchor = turn.afterId ? messages.findIndex(m => m.id === turn.afterId) + 1 : 0;
     const index = messages.findIndex((m, i) => i >= Math.max(from, anchor) && m.role === 'user' &&
       visibleUserText(m.content).trim() === visibleUserText(turn.user.content).trim());
@@ -101,6 +105,10 @@ export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
     while (end < messages.length && messages[end]!.role !== 'user') end++;
     const text = turn.answer.content.trim();
     const replies = messages.slice(from, end);
+    // The server restored this failed turn, including its individual message
+    // boundaries. Do not replay the combined streaming answer over those rows.
+    if (turn.answer.status === 'error' && turn.answer.error &&
+        replies.some(m => m.status === 'error' && m.error === turn.answer.error)) continue;
     const pendingOutputs = (turn.answer.attachments ?? []).filter(item =>
       !replies.some(reply => reply.attachments?.some(attachment => attachment.url === item.url)));
     if (pendingOutputs.length) {

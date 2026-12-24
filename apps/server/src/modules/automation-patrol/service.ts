@@ -84,7 +84,7 @@ interface Dependencies {
   readProjectHandoff?: (teamId: string, ownerId: string, projectId: string, agentId: string, query: string) => Promise<string[]>;
   archiveConversation?: (teamId: string, ownerId: string, projectId: string, agentId: string, sessionId: string, record: MemoryRecord) => Promise<void>;
   execution?: Pick<PatrolExecution, 'agent' | 'models' | 'list' | 'turn' | 'archive'> &
-    Partial<Pick<PatrolExecution, 'sessionBusy' | 'sessionActivity' | 'verifyLocalWorkBuddy'>>;
+    Partial<Pick<PatrolExecution, 'workbenchReplies' | 'sessionBusy' | 'sessionActivity' | 'verifyLocalWorkBuddy'>>;
   now?: () => Date;
   /** 测试注入的抖动源；生产默认 Math.random。 */
   random?: () => number;
@@ -659,7 +659,7 @@ export class PatrolService {
     return `可开工 ${plan.executable.length} 项；待处理 ${plan.waiting.length} 项${cycles}。${top ? `优先：${top}` : ''}`;
   }
 
-  scopeIssues(teamId: string, settings: Settings) {
+  scopeIssues(teamId: string, settings: Pick<Settings, 'projects' | 'issueIds' | 'milestoneIds'>) {
     const team = this.teamOf(teamId);
     const projects = new Set(settings.projects ?? this.projects(teamId).map(({ id }) => id));
     const issueIds = settings.issueIds ? new Set(settings.issueIds) : null;
@@ -1436,6 +1436,15 @@ export class PatrolService {
   }
 
   isProcessing(issueId: string) { return this.active.has(issueId); }
+
+  async workbenchReplies(task: Task) {
+    const view = this.taskView(task);
+    if (!view.agentId || !view.sessionId || !this.execution.workbenchReplies) return [];
+    const runner = task.activity?.runner ?? task.runner;
+    if (!runner || runner.agentId !== view.agentId) return [];
+    if (task.phase !== 'reviewing' && task.session?.agentId !== runner.agentId) return [];
+    return this.execution.workbenchReplies(view.agentId, view.sessionId, runner.accountProfileId);
+  }
 
   taskView(task: Task) {
     return taskSummary(task, this.isProcessing(task.issueId), this.isVerifying(task.issueId), this.remotePending(task),

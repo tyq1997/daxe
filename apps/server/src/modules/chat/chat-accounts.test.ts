@@ -332,3 +332,59 @@ test('Codex 切号按原文件恢复，失败不改绑定，插话只进入指�
   assert.equal(calls.filter(m => m === 'turn/steer').length, 2);
   assert.ok(!calls.includes('turn/interrupt') && !calls.includes('thread/start'));
 });
+
+test('Codex 达到使用上限时提示中文，回读保留整轮并与原生历史去重', async t => {
+  const { app, profiles, root, db } = setup(t);
+  const profile = profiles.create({ teamId: 'team', agentId: 'codex', provider: 'codex',
+    label: 'test', profileDir: 'test', sessionShareMode: 'isolated' });
+  mkdirSync(join(root, 'test'), { recursive: true });
+  writeFileSync(join(root, 'test', 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }));
+  const session = { id: 'thread', title: 'test', cwd: root, updatedAt: new Date().toISOString() };
+  const quota = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 4:34 AM.";
+  let native = false;
+  t.mock.method(CodexChat.prototype, 'send', async (input: import('@daex/adapters').NativeChatTurn) => {
+    input.onSession(session);
+    input.onAccepted?.();
+    input.onSteerReady?.('turn1', async () => true);
+    input.onDelta('检查完成');
+    input.onTrace?.({ id: 'cmd', kind: 'tool', label: '检查', status: 'done' });
+    const steer = await app.inject({ method: 'POST', url: '/api/chat/native/codex/sessions/thread/steer',
+      payload: { turnId: 'turn1', text: '继续' } });
+    assert.equal(steer.json().accepted, true);
+    input.onDelta('补充说明');
+    throw Error(quota);
+  });
+  // Keep the actual indexed read path so this also exercises persisted failed turns.
+  t.mock.method(CodexChat.prototype as any, 'withReader', async (run: any) => run({
+    request: async (method: string) => {
+      if (method === 'thread/read') return { result: { thread: session } };
+      if (method === 'thread/queue/list') return { result: { data: [] } };
+      assert.equal(method, 'thread/turns/list');
+      const pair = (id: string, text: string) => [
+        { type: 'userMessage', id: 'u' + id, content: [{ text: '继续' }] },
+        { type: 'agentMessage', id: 'a' + id, text },
+      ];
+      return { result: { data: [
+        ...(native ? [{ id: 'turn1', startedAt: Date.now() / 1000, items: [...pair('1', '检查完成'), ...pair('2', '补充说明')] }] : []),
+        { id: 'old', startedAt: 1735689600, items: pair('old', '上一轮') },
+      ] } };
+    },
+  }));
+  const send = () => app.inject({ method: 'POST', url: '/api/chat/native/codex/turns',
+    payload: { prompt: '继续', accountProfileId: profile.id } });
+  const result = await send();
+  assert.match(result.body, /使用额度已达上限/);
+  assert.match(result.body, /04:34/);
+  assert.doesNotMatch(result.body, /Upgrade|usage limit/);
+  for (native of [false, true]) {
+    if (native) await send(); // invalidate the short-lived read cache
+    const page = (await app.inject('/api/chat/native/codex/sessions/thread')).json();
+    assert.equal(page.busy, false);
+    assert.equal(page.interrupted, true);
+    assert.deepEqual(page.messages.map((m: { content: string }) => m.content),
+      ['继续', '上一轮', '继续', '检查完成', '继续', '补充说明']);
+    assert.equal(page.messages.at(-1).trace[0].id, 'cmd');
+    assert.match(page.messages.at(-1).error, /使用额度已达上限/);
+    assert.equal(db.sqlite.prepare('SELECT * FROM native_chat_inflight_turns').get(), undefined);
+  }
+});

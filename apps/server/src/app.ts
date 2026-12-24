@@ -1,3 +1,6 @@
+import { desktopExecution, registerMobileExecution } from './modules/automation-patrol/mobile-execution.ts';
+import { listMyDevices } from './modules/agents/my-devices.ts';
+import { desktopRows } from './modules/automation-patrol/desktop-overview.ts';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -1027,6 +1030,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const getDesktopCloudManager = (): DesktopCloudManager => {
     if (!desktopCloudManager) {
       desktopCloudManager = new DesktopCloudManager({
+        execution: (team, action) => desktopExecution(team, action, {
+          db: getRunHandle(), patrol: getPatrol(), delivery: getDeliveryService(), issues: getIssueServices().service,
+          authorize: permission => new TeamsService(getDemoHandle()).requirePermission(team, 'local-user', permission),
+        }),
+        desktopAccounts: { env, vault: getSecretVault },
+        desktopDevices: team => listMyDevices(getIssueHandle(), getAgentService().list({})
+          .filter(agent => !agent.teamId || agent.teamId === team)),
+        patrolRows: team => desktopRows(getPatrol(), team),
         db: getIssueHandle,
         session: cloudSession!,
         credentials:
@@ -2307,6 +2318,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   // AND-15：云端会话。团队范围从 JWT + membership 推导，发送前校验设备租约与智能体连接。
   registerCloudChatRoutes(app, {
+    tunnel: tunnelRegistry,
     db: getIssueHandle,
     auth: () => authService(),
     devices: () => devices(),
@@ -3724,7 +3736,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     devices,
     authorize: authorizeAgentTeam,
   });
+  registerMobileExecution(app, getRunHandle, tunnelRegistry, authorizeAgentTeam);
   registerPatrolRoutes(app, {
+    overviewDb: getRunHandle,
+    overviewDevice: request => {
+      const device = resolveRequestDevice(request, deviceAccessDeps);
+      return device?.source === 'device-token' ? device : null;
+    },
     service: getPatrol, authorize: authorizeAgentTeam, dbPath: () => getRunHandle().path,
     desktop: (request) => isDesktopRequest(request) && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.ip),
     // AND-20: mobile sessions may configure and control patrol; the route still enforces settings.update.

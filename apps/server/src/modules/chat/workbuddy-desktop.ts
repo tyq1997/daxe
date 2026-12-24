@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, win32 } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { formatToolTraceStep, workBuddyAcpSession, workBuddyCliAuth, type NativeChatMessage, type NativeChatSummary, type NativeChatTraceStep, type NativeChatTurn } from '@daex/adapters';
 import type { DbHandle } from '../../db/client.ts';
@@ -14,6 +14,44 @@ type SourcedRow = Row & { workBuddySource: NonNullable<NativeChatSummary['workBu
 interface OfficialCli { node: string; entry: string; env: NodeJS.ProcessEnv }
 interface Binding { db: DbHandle; agentId: string; cwd: string }
 const activeCliTurns = new Set<string>();
+const probeSessions = new Map<string, string>();
+const probeInflight = new Map<string, Promise<Awaited<ReturnType<typeof workBuddyAcpSession>>>>();
+
+async function probeWorkBuddyCatalog(cli: OfficialCli, probeCwd: string) {
+  mkdirSync(probeCwd, { recursive: true });
+  const key = [cli.node, cli.entry, probeCwd].join('\0');
+  const inflight = probeInflight.get(key);
+  if (inflight) return inflight;
+  const job = (async () => {
+    const open = async (sessionId?: string) => {
+      const opened = await workBuddyAcpSession({
+        ...cli, cwd: probeCwd, ...(sessionId ? { sessionId } : {}),
+        allowUnavailableModel: true, signal: AbortSignal.timeout(25_000),
+      });
+      probeSessions.set(key, opened.id);
+      return opened;
+    };
+    const cached = probeSessions.get(key);
+    try {
+      const opened = await open(cached);
+      if (opened.settings.models.length || opened.settings.currentModel) return opened;
+      if (!cached) throw new Error('WorkBuddy CLI 未返回可用模型目录');
+    } catch (error) {
+      if (!cached) throw error;
+    }
+    probeSessions.delete(key);
+    const opened = await open();
+    if (!opened.settings.models.length && !opened.settings.currentModel) {
+      throw new Error('WorkBuddy CLI 未返回可用模型目录');
+    }
+    return opened;
+  })().finally(() => {
+    if (probeInflight.get(key) === job) probeInflight.delete(key);
+  });
+  probeInflight.set(key, job);
+  return job;
+}
+
 function transcript(root: string, row: Row) {
   const project = row.cwd.replace(/^[A-Z]/, c => c.toLowerCase()).replace(/[:\\/]+/g, '-');
   if (!uuid.test(row.id) || !win32.isAbsolute(row.cwd)) throw new Error('WorkBuddy 会话路径无效');
@@ -28,6 +66,7 @@ export class WorkBuddyDesktopChat {
   readonly canOpenDesktopTask: boolean;
   readonly detail: string;
   readonly prepareNewSession?: () => Promise<{ session: NativeChatSummary; settings: Awaited<ReturnType<typeof workBuddyAcpSession>>['settings'] }>;
+  readonly modelCatalog?: () => Promise<Awaited<ReturnType<typeof workBuddyAcpSession>>['settings']>;
   private readonly root: string;
   private readonly userId: string | null;
   private readonly acceptCwd: (cwd: string) => boolean;
@@ -49,6 +88,14 @@ export class WorkBuddyDesktopChat {
     if (canCreate && binding) this.prepareNewSession = () => {
       mkdirSync(binding.cwd, { recursive: true });
       return this.createCliSession(binding.cwd);
+    };
+    if (binding) this.modelCatalog = async () => {
+      if (!this.cliAvailable) throw new Error('WorkBuddy CLI 尚未安装或登录');
+      const local = this.cli.env['LOCALAPPDATA'];
+      const probeCwd = local
+        ? join(local, 'Daxe', 'bridges', 'workbuddy', 'probe')
+        : join(tmpdir(), 'daxe-workbuddy-probe');
+      return (await probeWorkBuddyCatalog(this.cli, probeCwd)).settings;
     };
   }
 
@@ -214,7 +261,11 @@ export class WorkBuddyDesktopChat {
   }
 
   async settings(id?: string, model?: string | null) {
-    if (!id) throw new Error('请先选择或新建 WorkBuddy 会话');
+    if (!id) {
+      if (model !== undefined) throw new Error('请先选择或新建 WorkBuddy 会话');
+      if (!this.modelCatalog) throw new Error('请先选择或新建 WorkBuddy 会话');
+      return this.modelCatalog();
+    }
     const row = this.resumable(id);
     if (model !== undefined && this.summary(row).busy) throw new Error('WorkBuddy 桌面正在处理当前会话');
     const override = model === undefined ? this.modelOverride(id) : model;
@@ -257,7 +308,7 @@ export class WorkBuddyDesktopChat {
 }
 
 export function boundWorkBuddyDesktop(db: DbHandle, agentId: string, acceptCwd: (cwd: string) => boolean,
-  canCreate: boolean, env: NodeJS.ProcessEnv, allowCliOnly: boolean) {
+  canCreate: boolean, env: NodeJS.ProcessEnv, allowCliOnly: boolean, preferredCwd?: string | null) {
   if (process.platform !== 'win32' || !env['LOCALAPPDATA']) return null;
   const root = join(homedir(), '.workbuddy');
   let userId: string | null = null;
@@ -268,6 +319,8 @@ export function boundWorkBuddyDesktop(db: DbHandle, agentId: string, acceptCwd: 
   const cli = officialWorkBuddyCli(env);
   const installed = existsSync(cli.entry);
   if (!userId && (!allowCliOnly || !installed)) return null;
-  const cwd = join(dirname(db.path), 'workbuddy-chat', createHash('sha256').update(JSON.stringify([agentId, userId])).digest('hex'));
-  return new WorkBuddyDesktopChat(root, userId, acceptCwd, canCreate && installed, cli, { db, agentId, cwd });
+  const hiddenCwd = join(dirname(db.path), 'workbuddy-chat', createHash('sha256').update(JSON.stringify([agentId, userId])).digest('hex'));
+  const configuredCwd = preferredCwd?.trim() ? resolve(preferredCwd) : null;
+  const cwd = configuredCwd && acceptCwd(configuredCwd) ? configuredCwd : hiddenCwd;
+  return new WorkBuddyDesktopChat(root, userId, acceptCwd, canCreate && installed && acceptCwd(cwd), cli, { db, agentId, cwd });
 }

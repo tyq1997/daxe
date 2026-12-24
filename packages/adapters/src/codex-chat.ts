@@ -36,6 +36,7 @@ export interface NativeChatTraceStep {
 }
 
 export interface NativeChatMessage {
+  turnId?: string;
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -55,6 +56,9 @@ export interface NativeChatSnapshot {
   historyCursor?: string;
   hasQueuedMessages?: boolean;
   desktopSync?: boolean;
+  indexing?: boolean;
+  historyGeneration?: string;
+  historyWarning?: string;
 }
 
 export interface NativeChatImage {
@@ -77,7 +81,7 @@ export interface NativeChatTurn {
   timeoutMs?: number;
   memory?: { url: string; token: string; tools?: string[]; writable: boolean; teamMemory: boolean; automaticWrite?: boolean };
   onSession(session: NativeChatSummary): void;
-  onDelta(text: string): void;
+  onDelta(text: string, itemId?: string): void;
   onOutput?(paths: string[]): void;
   onFinalText?(text: string): void;
   /** Trusted server-side binding for a single explicitly selected local thread. */
@@ -125,7 +129,19 @@ export interface NativeChatSettings {
   modelOverride?: string | null;
 }
 
+export { publicEvent as codexPublicEvent, type PublicEvent as CodexPublicEvent } from './codex-chat-activity.ts';
+
+export interface CodexHistoryRequest {
+  session: NativeChatSummary;
+  file?: string;
+  home: string;
+  cursor?: string;
+  compact: boolean;
+  load(cursor?: string): Promise<NativeChatSnapshot>;
+}
+
 interface CodexChatOptions {
+  historyIndex?(request: CodexHistoryRequest): Promise<NativeChatSnapshot>;
   readerScope?: string;
   binary: string;
   cwd: string;
@@ -217,13 +233,8 @@ function codexReasoningText(item: Record<string, unknown>): string {
     : typeof item['summary'] === 'string'
       ? [item['summary']]
       : [];
-  const contentParts = Array.isArray(item['content'])
-    ? item['content'].map((part) => (typeof part === 'string' ? part : string(record(part)['text']))).filter(Boolean)
-    : typeof item['content'] === 'string'
-      ? [item['content']]
-      : [];
-  const text = [...summaryParts, ...contentParts].join('\n').trim() || string(item['text']).trim();
-  return text.slice(0, 1200);
+  // Only the public summary belongs in the chat trace.
+  return summaryParts.join('\n').trim().slice(0, 2400);
 }
 
 function codexItemTraceStep(item: Record<string, unknown>, fallbackStatus: 'running' | 'done'): NativeChatTraceStep | null {
@@ -234,12 +245,12 @@ function codexItemTraceStep(item: Record<string, unknown>, fallbackStatus: 'runn
 
   if (type === 'reasoning') {
     const detail = codexReasoningText(item);
-    if (!detail && status !== 'running') return null;
+    if (!detail) return null;
     return {
       ...(id ? { id } : {}),
       kind: 'thinking',
       label: '思考',
-      ...(detail ? { detail } : {}),
+      detail,
       status,
     };
   }
@@ -287,6 +298,7 @@ export function codexSnapshot(thread: Record<string, unknown>, turns: Record<str
   const session = summary(thread);
   const messages: NativeChatMessage[] = [];
   for (const turn of turns.slice(-100)) {
+    const first = messages.length;
     const items = Array.isArray(turn['items']) ? turn['items'].map(record) : [];
     const turnInProgress = ['inProgress', 'in_progress'].includes(string(turn['status']));
     const pendingTrace: NativeChatTraceStep[] = [];
@@ -341,6 +353,8 @@ export function codexSnapshot(thread: Record<string, unknown>, turns: Record<str
         });
       }
     }
+    const turnId = string(turn['id']);
+    if (turnId) for (let i = first; i < messages.length; i++) messages[i]!.turnId = turnId;
   }
   return {
     session,
@@ -383,7 +397,7 @@ function supplementTurns(current: NativeChatSnapshot, turns: Record<string, unkn
       current.busy = false;
     }
     const visible: NativeChatMessage[] = tail.messages.map(({ id, role, text, streaming }, i) => ({
-      id: id || 'rollout-' + tail.id + '-' + i, role, status: streaming ? 'streaming' : 'done',
+      turnId: tail.id, id: id || 'rollout-' + tail.id + '-' + i, role, status: streaming ? 'streaming' : 'done',
       createdAt: new Date(tail.startedAt).toISOString(),
       ...(role === 'user' ? readCodexUserMessage([{ text }]) : { content: text }),
     }));
@@ -699,8 +713,9 @@ export class CodexChat {
     return thread;
   }
 
-  private async readThread(channel: CodexAppServerChannel, threadId: string, cursor?: string, includeLocalActivity = false, limit = 30, checkTail = false) {
-    let thread = await this.threadMetadata(channel, threadId);
+  private async readThread(channel: CodexAppServerChannel, threadId: string, cursor?: string, includeLocalActivity = false, limit = 30, checkTail = false,
+    metadata?: Record<string, unknown>) {
+    let thread = metadata ?? await this.threadMetadata(channel, threadId);
     let turns: Record<string, unknown>[];
     let nextCursor: string | undefined;
     try {
@@ -731,7 +746,21 @@ export class CodexChat {
 
   async read(threadId: string, cursor?: string, latestLimit = 30): Promise<NativeChatSnapshot> {
     return this.withReader(async (channel) => {
-      const current = await this.readThread(channel, threadId, cursor, !cursor, cursor ? 30 : latestLimit, true);
+      let current: NativeChatSnapshot;
+      if (this.options.historyIndex) {
+        // Always re-check thread authorization before consulting even a warm index.
+        const thread = await this.threadMetadata(channel, threadId);
+        const home = this.options.env['CODEX_HOME'] || join(homedir(), '.codex');
+        const source = await rollout(string(thread['path']), join(home, 'sessions'), true).catch(() => undefined);
+        const file = source && basename(source.path).endsWith('-' + threadId + '.jsonl') ? source.path : undefined;
+        current = await this.options.historyIndex({
+          session: summary(thread), home, file, cursor, compact: latestLimit === 8,
+          load: next => this.readThread(channel, threadId, next, false, next ? 30 : latestLimit, false, thread),
+        });
+        if (!cursor && !file && !current.busy && !current.interrupted) current.busy = await this.liveActivity(thread);
+      } else {
+        current = await this.readThread(channel, threadId, cursor, !cursor, cursor ? 30 : latestLimit, true);
+      }
       if (cursor) return current;
       const queued = await channel.request('thread/queue/list', { threadId, limit: 1 }, 2500)
         .then(({ result }) => record(result)['data'], () => undefined);
@@ -988,6 +1017,7 @@ export class CodexChat {
         ...codexAppServerTurnStartParams({ threadId, prompt, imagePaths: input.imagePaths }),
         ...(input.permission ? { sandboxPolicy: turnSandboxPolicies[input.permission] } : {}),
         ...options,
+        summary: 'detailed',
       })).result);
       turnId = string(record(turn['turn'])['id']);
       if (!turnId) throw new Error('Codex 未返回当前轮次 ID');
@@ -1029,6 +1059,7 @@ export class CodexChat {
         onClosed = finish;
         let lastMessageId: string | undefined;
         let previousMessageTail = '';
+        const activeSummaries = new Map<string, number>();
         const streamedMessages = new Set<string>();
         const emitMessage = (itemId: string, delta: string) => {
           if (!delta) return;
@@ -1040,24 +1071,27 @@ export class CodexChat {
           lastMessageId = itemId;
           streamedMessages.add(itemId);
           previousMessageTail = (previousMessageTail + delta).slice(-2);
-          input.onDelta(delta);
+          input.onDelta(delta, itemId);
         };
         handleEvent = ({ method, params }) => {
           if (params?.['threadId'] !== threadId) return;
           if (params['turnId'] === turnId && method?.startsWith('item/') &&
-              (method.endsWith('/delta') || method === 'item/started' || method === 'item/completed')) {
+              (method.endsWith('/delta') || method === 'item/reasoning/summaryTextDelta' || method === 'item/started' || method === 'item/completed')) {
             const key = [method, params['itemId'] ?? record(params['item'])['id'], string(params['delta']).trim().slice(-200)];
             if ((key[1] || key[2]) && fresh(key.join(':'))) timeout?.refresh();
           }
           if (method === 'item/agentMessage/delta' && params['turnId'] === turnId) {
             emitMessage(string(params['itemId']) || lastMessageId || 'agent-message', string(params['delta']));
           }
-          if ((method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') &&
-              params['turnId'] === turnId) {
+          if (method === 'item/reasoning/summaryTextDelta' && params['turnId'] === turnId) {
             const delta = string(params['delta']);
-            const itemId = string(params['itemId']) || 'reasoning';
-            if (delta) {
-              input.onTrace?.({ id: itemId, kind: 'thinking', label: '思考', detail: delta, status: 'running' }, { append: true });
+            const id = string(params['itemId']);
+            if (id && delta) {
+              const index = Number(params['summaryIndex'] ?? 0);
+              const previous = activeSummaries.get(id);
+              const detail = previous !== undefined && previous !== index ? '\n' + delta : delta;
+              activeSummaries.set(id, index);
+              input.onTrace?.({ id, kind: 'thinking', label: '思考', detail, status: 'running' }, { append: true });
             }
           }
           if (method === 'item/completed' && params['turnId'] === turnId) {
@@ -1077,6 +1111,15 @@ export class CodexChat {
               input.onProgress?.({ kind: 'tool', detail: type });
             }
             const traceStep = codexItemTraceStep(item, method === 'item/started' ? 'running' : 'done');
+            if (type === 'reasoning') {
+              const id = string(item['id']);
+              if (method === 'item/started' && traceStep && id) activeSummaries.set(id, 0);
+              // Some providers send deltas but omit the summary on completion.
+              // A status-only update keeps the accumulated detail in both stores.
+              if (method === 'item/completed' && activeSummaries.delete(id) && !traceStep) {
+                input.onTrace?.({ id, kind: 'thinking', label: '思考', status: 'done' });
+              }
+            }
             if (traceStep) input.onTrace?.(traceStep);
           }
           const completed = record(params['turn']);

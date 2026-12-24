@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { openDatabase, closeDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import type { DispatcherService } from '../dispatcher/service.ts';
@@ -119,4 +119,17 @@ test('list_agent_sessions 与 read_agent_session 支持按需列表、sessionRef
   assert.equal(readHandoff.returnedMessages, 2);
   assert.equal(readHandoff.messages[0]?.content, '继续修复剩余测试');
   assert.equal(readHandoff.messages[1]?.content, '正在跑 chat-page.test.ts');
+
+  const damaged = zstdCompressSync(Buffer.from(JSON.stringify({ type: 'user/message', data: { content: '损坏的消息' } })), {
+    params: { [constants.ZSTD_c_checksumFlag]: 1 },
+  });
+  damaged[damaged.length - 1] = damaged[damaged.length - 1]! ^ 1;
+  appendFileSync(join(sessionDir, 'session.jsonl.zstd'), Buffer.concat([damaged,
+    zstdCompressSync(Buffer.from(JSON.stringify({ type: 'user/message', seq: 99, data: { content: '校验通过的新消息' } }))),
+  ]));
+  const recovered = await delegation.readSession(identity, {
+    teamId, agentId: 'agent-dsh', sessionId, mode: 'handoff', limit: 2,
+  });
+  assert.match(recovered.historyWarning ?? '', /1 个压缩块校验失败/);
+  assert.deepEqual(recovered.messages.map(m => m.content), ['正在跑 chat-page.test.ts', '校验通过的新消息']);
 });

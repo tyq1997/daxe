@@ -1,3 +1,4 @@
+import { desktopAgentIds, recordDesktopDirectory } from './desktop-directory.ts';
 /**
  * 设备注册/配对与在线租约（M8-1 / AND-4）：
  *
@@ -157,6 +158,7 @@ export interface DeviceMcpEvidence {
 }
 
 interface NormalizedLocalAgent {
+  desktop: unknown;
   localAgentId: string;
   name: string;
   adapterType: AgentCapabilityKind;
@@ -1027,6 +1029,7 @@ export class DeviceService {
     }
 
     const apply = this.handle.sqlite.transaction(() => {
+      const directory: { agentId: string; teamId: string | null; desktop: unknown }[] = [];
       for (const item of normalized) {
         const existing = this.handle.sqlite
           .prepare(
@@ -1035,6 +1038,7 @@ export class DeviceService {
           )
           .get(ownerUserId, deviceId, item.localAgentId) as { id: string } | undefined;
         const agentId = existing?.id ?? `agent-${randomUUID()}`;
+        directory.push({ agentId, teamId: item.teamId, desktop: item.desktop });
         const platformId = resolvePlatformId(null, item.adapterType);
         const modelsJson = JSON.stringify(item.models);
         if (existing) {
@@ -1183,6 +1187,7 @@ export class DeviceService {
             );
         }
       }
+      recordDesktopDirectory(this.handle, deviceId, ownerUserId, directory, nowIso);
 
       // 本地已删除/停报的 Agent：能力与云端 Agent 立即离线，不保留“假在线”。
       const stale = this.handle.sqlite
@@ -1254,6 +1259,7 @@ export class DeviceService {
       ? (loginRaw as AgentLoginState)
       : 'unknown';
     return {
+      desktop: item['desktop'],
       localAgentId,
       name: boundedText(item['name'], 120) ?? localAgentId,
       adapterType,
@@ -1336,6 +1342,12 @@ export class DeviceService {
       if (!member) throw new DeviceError('FORBIDDEN', '设备所有者不属于该团队', 403);
     }
     return target;
+  }
+
+  listPlanningCapabilities(deviceId: string, teamId: string, ownerId: string): AgentCapabilityView[] {
+    const ids = desktopAgentIds(this.handle, deviceId, teamId, ownerId);
+    return this.listAgentCapabilities(deviceId).filter(agent =>
+      agent.enabled && (!ids.size || (agent.agentId != null && ids.has(agent.agentId))));
   }
 
   listAgentCapabilities(deviceId: string): AgentCapabilityView[] {

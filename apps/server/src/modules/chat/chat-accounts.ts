@@ -172,11 +172,11 @@ export function rememberCodexProfile(db: DbHandle, agent: AgentRecord, session: 
   })();
 }
 
-export function profileThreads(db: DbHandle, agent: AgentRecord) {
+export function profileThreads(db: DbHandle, agent: AgentRecord, all = false) {
   if (agent.adapterType !== 'codex' || agent.deviceId || agent.scope === 'remote') return [];
   const rows = threadStore(db).prepare('SELECT s.session_id AS id,s.title,s.cwd,s.updated_at AS updatedAt,s.profile_id AS accountProfileId ' +
     'FROM native_codex_profiles s JOIN agent_account_profiles p ON p.id=s.profile_id AND p.agent_id=s.agent_id ' +
-    'WHERE s.agent_id=? ORDER BY s.updated_at DESC LIMIT 100').all(agent.id) as (NativeChatSummary & { accountProfileId: string })[];
+    'WHERE s.agent_id=? ORDER BY s.updated_at DESC LIMIT ?').all(agent.id, all ? -1 : 100) as (NativeChatSummary & { accountProfileId: string })[];
   return rows.filter((row) => isAuthorizedChatCwd(row.cwd, agent, db.path));
 }
 

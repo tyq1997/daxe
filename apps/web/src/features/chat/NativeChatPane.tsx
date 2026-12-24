@@ -93,6 +93,9 @@ interface SessionSettings {
 }
 
 interface NativeSnapshot {
+  historyGeneration?: string;
+  historyWarning?: string;
+  indexing?: boolean;
   revision?: string;
   session: NativeSession;
   messages: ChatMessage[];
@@ -349,6 +352,7 @@ export function NativeChatPane({
   const [stopRequest, setStopRequest] = useState('');
   const [stopRevision, refreshAfterStop] = useState(0);
   const [sessionError, setSessionError] = useState('');
+  const [historyWarning, setHistoryWarning] = useState(initialEntry?.historyWarning);
   const [sendError, setSendError] = useState('');
   const [conflict, setConflict] = useState<'running' | 'writer' | 'dsh-writer' | 'settings' | null>(null);
   const [loadedSettings, setLoadedSettings] = useState<SessionSettings>();
@@ -448,6 +452,7 @@ export function NativeChatPane({
     setMemoryWrite(true);
     setSendError('');
     setSessionError('');
+    setHistoryWarning(entry?.historyWarning);
     setRemoteTurn(undefined);
     setServerActive(entry?.serverActive ?? false);
     setOtherClientBusy(entry?.busy ?? false);
@@ -554,7 +559,7 @@ export function NativeChatPane({
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
       const listed = latestListRef.current?.items.find(item => item.id === active);
-      timer = setTimeout(() => void sync(), confirmingHistory || entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
+      timer = setTimeout(() => void sync(), confirmingHistory || entry?.indexing || entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
     };
     const sync = async (first = false) => {
       if (reading || controller.signal.aborted) return;
@@ -571,6 +576,10 @@ export function NativeChatPane({
             // HTTP 204：服务端已核对过实际内容。
             setSessionError('');
             return;
+          }
+          const previousGeneration = cache.get(active)?.historyGeneration;
+          if (previousGeneration && result.historyGeneration && previousGeneration !== result.historyGeneration) {
+            bucket.unconfirmed.delete(active);
           }
           if (!confirmingHistory && !bucket.unconfirmed.has(active) && historyNeedsConfirmation(cache.get(active), result.messages)) {
             confirmingHistory = true;
@@ -591,7 +600,9 @@ export function NativeChatPane({
           const paged = cache.get(active);
           let older = paged?.olderMessages ?? [];
           let cursor = result.historyCursor ?? null;
-          if (paged && saved.length && result.historyCursor) {
+          if (paged && paged.historyGeneration !== result.historyGeneration) {
+            older = [];
+          } else if (paged && saved.length && result.historyCursor) {
             const overlap = paged.messages.findIndex(item => item.id === saved[0]!.id);
             if (overlap >= 0) {
               if (overlap) {
@@ -612,6 +623,9 @@ export function NativeChatPane({
             Boolean(paged?.queued) !== Boolean(result.hasQueuedMessages);
           cache.set(active, {
             messages: nextHistory,
+            indexing: result.indexing,
+            historyGeneration: result.historyGeneration,
+            historyWarning: result.historyWarning,
             olderMessages: older,
             cursor,
             lastSavedId: lastSavedId.current,
@@ -623,6 +637,11 @@ export function NativeChatPane({
             desktopSync: result.desktopSync,
             stale: remaining.length > 0,
           });
+          // Older pages are reloadable. Keep the live transcript and pending turns pinned.
+          if (cache.size > 24) for (const key of cache.keys()) {
+            if (cache.size <= 24) break;
+            if (key !== active && !activeTurnsMap.has(key) && !bucket.unconfirmed.has(key) && !cache.get(key)?.busy) cache.delete(key);
+          }
           if (activityChanged) defaultNativeRegistry.notifyGlobal();
           if (interrupted) {
             interruptedMap.set(active, result.interruptedReason || '上一轮回复已中断，可发送「继续」让智能体接着执行。');
@@ -633,6 +652,7 @@ export function NativeChatPane({
             JSON.stringify(previous) === JSON.stringify(nextHistory) ? previous : nextHistory,
           );
           setOlderCursor(cursor);
+          setHistoryWarning(result.historyWarning);
           setSessionError('');
           const latestSaved = saved.at(-1);
           if (latestSaved?.role === 'assistant' && latestSaved.status === 'done' && !result.busy && !result.interrupted) {
@@ -701,7 +721,7 @@ export function NativeChatPane({
       const result = await readPage(active, controller.signal, olderCursor);
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
-      if (!entry || entry.cursor !== olderCursor) return;
+      if (!entry || entry.cursor !== olderCursor || entry.historyGeneration !== result.historyGeneration) return;
       entry.olderMessages = [...result.messages, ...entry.olderMessages];
       entry.cursor = result.historyCursor || null;
       setOlderHistory(entry.olderMessages);
@@ -1272,7 +1292,7 @@ export function NativeChatPane({
           const turns = bucket.unconfirmed.get(upstream) ?? [];
           const users = [user, ...(turnRecord.additions ?? [])];
           for (const message of users) {
-            turns.push({ afterId, user: message, answer: message === users.at(-1)
+            turns.push({ afterId, finishedAt: new Date().toISOString(), user: message, answer: message === users.at(-1)
               ? { ...answer } : { ...answer, content: '', attachments: undefined, trace: undefined, error: undefined } });
           }
           bucket.unconfirmed.set(upstream, turns.slice(-40));
@@ -1543,6 +1563,9 @@ export function NativeChatPane({
             {listError}
           </p>
         )}
+        {historyWarning && !sessionError && (
+          <p className="px-4 py-2 text-xs text-amber-700 dark:text-amber-400" role="status">{historyWarning}</p>
+        )}
         {sessionError && (
           <p className="chat-native-error" role="alert">
             {missingEmptyThread ? <>
@@ -1550,6 +1573,9 @@ export function NativeChatPane({
               <button type="button" className="chat-page__new" onClick={recoverDraft}>转到新草稿</button>
             </> : sessionError}
           </p>
+        )}
+        {active && cache.get(active)?.indexing && messages.length > 0 && (
+          <p className="text-xs text-muted-foreground" role="status">正在整理更早的会话记录…</p>
         )}
         {messages.length > 0 ? (
           messageList
@@ -1565,7 +1591,9 @@ export function NativeChatPane({
                     : active
                       ? sessionError
                         ? '暂时无法读取会话记录'
-                        : '这个会话还没有已保存的文本消息'
+                        : historyWarning
+                          ? '未找到可显示的完整消息'
+                          : cache.get(active)?.indexing ? '正在整理会话记录…' : '这个会话还没有已保存的文本消息'
                       : hasDraftSession
                         ? '输入消息开始对话'
                         : '选择一个会话'}

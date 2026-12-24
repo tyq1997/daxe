@@ -292,6 +292,7 @@ export class McpDelegation {
       returnedMessages: messages.length,
       truncatedCount,
       historyCursor: matched.snapshot.historyCursor ?? null,
+      ...(matched.snapshot.historyWarning ? { historyWarning: matched.snapshot.historyWarning } : {}),
       messages,
     };
   }

@@ -1,3 +1,4 @@
+import { readCodexHistory } from './codex-history.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import {
   WorkBuddyGatewayError, WorkBuddyHttpAdapter,
   type NativeChatMessage, type NativeChatSettings, type NativeChatSnapshot, type NativeChatSummary, type NativeChatTurn,
 } from '@daex/adapters';
-import { findAgentPlatform, parseAgyArgs, resolveAgentAccess } from '@daex/core';
+import { findAgentPlatform, parseAgyArgs } from '@daex/core';
 import { isAuthorizedChatCwd } from './worktree-routes.ts';
 import { parseCodexExecArgs } from '@daex/core/codex-cli';
 import type { DbHandle } from '../../db/client.ts';
@@ -487,14 +488,13 @@ export function nativeChatProvider(
     profile?: { env?: Record<string, string>; home?: string | null };
   } = {},
 ): ChatProvider | null {
-  const allowedDirs = resolveAgentAccess(agent.adapterType, parseJson(agent.adapterConfig, {})).allowedDirs ?? [];
   const acceptCwd = (cwd: string) => isAuthorizedChatCwd(cwd, agent, db.path);
   if (agent.adapterType === 'workbuddy') {
     const baseUrl = env['DAEX_WORKBUDDY_GATEWAY_URL']?.trim() || env['WB_GATEWAY_BASE']?.trim();
     const token = env['CODEBUDDY_GATEWAY_PASSWORD']?.trim() || env['DAEX_WORKBUDDY_GATEWAY_TOKEN']?.trim();
     if (!agent.deviceId && agent.scope !== 'remote') {
-      const desktop = boundWorkBuddyDesktop(db, agent.id, acceptCwd, !agent.cwd && !allowedDirs.length,
-        safeEnv({ ...env }), Boolean(agent.enabled));
+      const desktop = boundWorkBuddyDesktop(db, agent.id, acceptCwd, Boolean(agent.enabled),
+        safeEnv({ ...env }), Boolean(agent.enabled), agent.cwd);
       return desktop;
     }
     if (!baseUrl || !token) return null;
@@ -572,6 +572,7 @@ export function nativeChatProvider(
   const codexEnv = parseJson<Record<string, string>>(agent.env, {});
   const native = new CodexChat({
     readerScope: JSON.stringify([db.path, agent.id]),
+    historyIndex: input => readCodexHistory(db.sqlite, agent.id, input),
     binary: safeCommandSpec(agent.command || 'codex').command,
     cwd,
     env: safeEnv({

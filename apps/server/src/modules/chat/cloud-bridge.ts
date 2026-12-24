@@ -1,3 +1,5 @@
+import { desktopChatProvider } from './desktop-chat-provider.ts';
+import { ManualDirectory } from './manual-directory.ts';
 /**
  * TAN-11182：通用多适配器本地云桥执行器。
  *
@@ -153,6 +155,7 @@ export interface CloudBridgeRunnerOptions {
   teamId: string;
   env: NodeJS.ProcessEnv;
   provider: ChatProvider | null;
+  onPhoneTurn?: (session: string, turn: string, prompt: string) => void;
   /** 可选固定模型（DAEX_CHAT_MODEL / DAEX_CHAT_DSH_MODEL）。 */
   model?: string;
   /** external 队列回执等待上限；超时回传可读错误。 */
@@ -251,6 +254,30 @@ async function waitForRemoteReply(
  * 把 ChatProvider 包装成云端桥执行器。
  * 测试可注入假的 ChatProvider；生产走 nativeChatProvider。
  */
+interface LiveSteer {
+  teamId: string;
+  threadId: string;
+  signal: AbortSignal;
+  send: (text: string) => Promise<boolean>;
+  attempts: Map<string, { text: string; result: Promise<boolean> }>;
+}
+const liveSteers = new WeakMap<DbHandle, Map<string, LiveSteer>>();
+
+export async function steerCloudTurn(db: DbHandle, teamId: string, request: {
+  threadId: string; turnId: string; clientSteerId: string; text: string;
+}) {
+  const turn = liveSteers.get(db)?.get(request.turnId);
+  if (!turn || turn.teamId !== teamId || turn.threadId !== request.threadId || turn.signal.aborted ||
+      typeof request.text !== 'string' || !request.text.trim() || request.text.length > 8000 ||
+      typeof request.clientSteerId !== 'string' || !request.clientSteerId) return { inserted: false };
+  const prior = turn.attempts.get(request.clientSteerId);
+  if (prior) return { inserted: prior.text === request.text && await prior.result, duplicate: true };
+  if (turn.attempts.size >= 100) return { inserted: false };
+  const result = Promise.resolve().then(() => turn.send(request.text));
+  turn.attempts.set(request.clientSteerId, { text: request.text, result });
+  return { inserted: await result };
+}
+
 export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): CloudBridgeRunner {
   const { db, agent, teamId, env, provider } = options;
   const kind = cloudBridgeAgentKind(agent);
@@ -299,6 +326,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
       if (kind === 'antigravity' && model && !/^[a-z\d][a-z\d._:/-]*$/i.test(model))
         model = undefined;
 
+      if (initialThreadId) options.onPhoneTurn?.(initialThreadId, input.item.turn.id, input.item.prompt);
       let content = '';
       let finalText = '';
       let sessionId = initialThreadId;
@@ -307,13 +335,24 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
       let deltaError: unknown;
       let bindError: unknown;
       let sendError: unknown;
+      const live = liveSteers.get(db) ?? new Map<string, LiveSteer>();
+      liveSteers.set(db, live);
+      let registration: LiveSteer | undefined;
+      let finished = false;
       try {
         await active.send({
           ...(initialThreadId ? { sessionId: initialThreadId } : {}),
           prompt: input.item.prompt,
           ...(model ? { model } : {}),
+          ...(input.item.effort ? { effort: input.item.effort } : {}),
           permission: 'read-only',
           signal: input.signal,
+          onSteerReady(_id, steer) {
+            if (finished || input.signal.aborted) return;
+            registration = { teamId, threadId: input.item.threadId, signal: input.signal,
+              send: text => steer(text), attempts: registration?.attempts ?? new Map() };
+            live.set(input.item.turn.id, registration);
+          },
           onSession(session) {
             if (initialThreadId && session.id !== initialThreadId) {
               bindError ??= new CloudBridgeRunError(
@@ -323,6 +362,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
               return;
             }
             sessionId = session.id;
+            if (!initialThreadId) options.onPhoneTurn?.(sessionId, input.item.turn.id, input.item.prompt);
             if (!initialThreadId && input.onNativeThread) {
               pendingBind = pendingBind
                 .then(() => input.onNativeThread!(session.id))
@@ -347,6 +387,9 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
         });
       } catch (error) {
         sendError = error;
+      } finally {
+        finished = true;
+        if (registration && live.get(input.item.turn.id) === registration) live.delete(input.item.turn.id);
       }
       await pendingDelta;
       await pendingBind;
@@ -375,7 +418,9 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
     },
   };
 
-  if (provider?.prepareNewSession) {
+  // Codex creates a durable rollout only after turn/start. A separate empty
+  // thread/start followed by teardown cannot reliably be resumed on first send.
+  if (provider?.prepareNewSession && !(kind === 'codex' && provider.canCreate)) {
     runner.createThread = async () => {
       const active = ensureAvailable();
       const prepare = active.prepareNewSession;
@@ -386,7 +431,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
         );
       }
       try {
-        const { session } = await prepare();
+        const { session } = await prepare.call(active);
         if (!session.id) throw new Error('原生适配器没有返回会话 ID');
         return { teamId, nativeThreadId: session.id };
       } catch (error) {
@@ -406,6 +451,9 @@ export interface StartCloudBridgeOptions {
    * 本机执行仍按 env 的 DAEX_CHAT_AGENT_ID 读取，领取/回传必须用云端 ID。
    */
   agentId?: string;
+  syncManual?: boolean;
+  desktopAccounts?: import('./desktop-chat-provider.ts').DesktopAccountContext;
+  onCatalog?: (settings: import('@daex/adapters').NativeChatSettings) => void;
   /** TAN-11183：把 HTTP 错误交给上层判断设备是否已被吊销（不在这里打印 token）。 */
   onError?: (error: unknown) => void;
   providerFactory?: CloudBridgeProviderFactory;
@@ -431,8 +479,12 @@ export function startCloudBridge(options: StartCloudBridgeOptions): () => void {
     options.providerFactory ??
     (({ db, agent: record, env }) =>
       nativeChatProvider(db, record, env, { forceDshProbe: true, cwd: config.cwd }));
-  const provider = providerFactory({ db: options.db, agent, env: childEnv });
+  const primary = providerFactory({ db: options.db, agent, env: childEnv });
+  const provider = primary && options.syncManual && !options.providerFactory
+    ? desktopChatProvider(options.db, agent, childEnv, cloud.cwd, primary, options.desktopAccounts) : primary;
+  let directory: ManualDirectory | undefined;
   const runner = createCloudBridgeRunner({
+    onPhoneTurn: (id, turn, prompt) => directory?.rememberPhone(id, turn, prompt),
     db: options.db,
     agent,
     teamId: config.teamId,
@@ -453,6 +505,9 @@ export function startCloudBridge(options: StartCloudBridgeOptions): () => void {
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const defaultPollMs = options.pollIntervalMs ?? 3_000;
+  if (provider && options.syncManual) {
+    directory = new ManualDirectory(options.db, agent.id, cloud.teamId, provider, client, signal);
+  }
 
   async function poll(): Promise<void> {
     let next = defaultPollMs;
@@ -485,8 +540,29 @@ export function startCloudBridge(options: StartCloudBridgeOptions): () => void {
     }
   }
 
+  // Use the same provider and account profile as desktop chat settings. Never start a
+  // throwaway conversation to discover models. Refresh independently of long-running turns.
+  let catalogTimer: ReturnType<typeof setTimeout> | undefined;
+  const refreshCatalog = async () => {
+    if (!options.onCatalog || !provider || signal.aborted) return;
+    try {
+      const settings = provider.modelCatalog ? await provider.modelCatalog() : await provider.settings?.();
+      if (settings && !signal.aborted) options.onCatalog(settings);
+    } catch { /* a busy native adapter keeps its last verified menu */ }
+    if (!signal.aborted) catalogTimer = setTimeout(() => void refreshCatalog(), 60_000);
+  };
+  const syncDirectory = () => {
+    void directory?.tick().catch(() => { if (!signal.aborted) options.warn('人工会话目录同步失败，将重试'); });
+  };
+  // Directory backfill is independent of claim traffic. A long-running mobile turn on
+  // one thread must not starve updates for every other conversation on this agent.
+  const directoryTimer = directory ? setInterval(syncDirectory, 5_000) : undefined;
+  syncDirectory();
+  void refreshCatalog();
   void poll();
   return () => {
+    clearInterval(directoryTimer);
+    clearTimeout(catalogTimer);
     clearTimeout(timer);
     controller.abort();
   };

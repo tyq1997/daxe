@@ -164,6 +164,29 @@ test('外部客户端追加消息时，即使列表更新时间没有变化，�
   }
 });
 
+test('DSH 会话部分校验失败时提示缺口并保留正文，文件恢复后清除提示', async () => {
+  const session = { id: 'recovery', title: 'daxe打包', cwd: '/', updatedAt: '2026-01-01' };
+  const messages = [{ id: 'm1', role: 'assistant', content: '仍可读取的回复', status: 'done', createdAt: session.updatedAt }];
+  let historyWarning: string | undefined = 'DSH 会话中有 1 个压缩块校验失败，已跳过。';
+  const { window, root, container, outDir } = await renderPage('#/chat?agent=agent-2&session=recovery', [], true, undefined,
+    (_, url) => Response.json({ items: url.includes('/agent-2/') ? [session] : [], mode: 'native', canSend: true }),
+    url => url.includes('/sessions/recovery') ? Response.json({ session, busy: false, messages, historyWarning }) : undefined);
+  try {
+    assert.match(container.textContent ?? '', /压缩块校验失败/);
+    assert.match(container.textContent ?? '', /仍可读取的回复/);
+    assert.doesNotMatch(container.textContent ?? '', /暂时无法读取会话记录/);
+    historyWarning = undefined;
+    window.dispatchEvent(new window.Event('focus'));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.doesNotMatch(container.textContent ?? '', /压缩块校验失败/);
+    assert.match(container.textContent ?? '', /仍可读取的回复/);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('会话同步先核对短暂回退和空结果，二次确认后允许真实撤回', async () => {
   const session = { id: 'tail', title: '外部会话', cwd: '/', updatedAt: '2026-01-01' };
   const messages = ['早先答复', '本轮请求', '新一轮答复'].map((content, i) => ({
@@ -500,6 +523,33 @@ test('会话仅显示人工会话并按本机/远程分类，展示跨智能体�
     Simulate.change(paneSelect);
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(container.querySelector('.chat-page')?.getAttribute('data-agent-id'), 'agent-2');
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('展开思考过程显示摘要，旧的空记录不重复显示思考标签', async () => {
+  const session = { id: 'trace', title: '摘要回读', cwd: '/', updatedAt: '2026-01-01' };
+  const { window, root, container, outDir } = await renderPage('#/chat?agent=agent-2&session=trace', [], true, undefined,
+    () => Response.json({ items: [session], mode: 'native', canSend: true }),
+    url => url.endsWith('/sessions/trace') ? Response.json({
+      session, busy: false, messages: [{
+        id: 'reply', role: 'assistant', content: '回复', status: 'done', createdAt: session.updatedAt,
+        trace: [
+          { id: 'r1', kind: 'thinking', label: '思考', status: 'done' },
+          { id: 'r2', kind: 'thinking', label: '思考', status: 'done', detail: '检查接口' },
+        ],
+      }],
+    }) : undefined);
+  try {
+    const button = await waitForElement(container, '.chat-trace button');
+    (button as HTMLButtonElement).click();
+    const body = await waitForElement(container, '.chat-trace__body');
+    assert.match(body.textContent ?? '', /思考 · 检查接口/);
+    assert.match(body.textContent ?? '', /未收到思考摘要/);
+    assert.doesNotMatch(body.textContent ?? '', /思考 · 思考/);
   } finally {
     root.unmount();
     window.close();

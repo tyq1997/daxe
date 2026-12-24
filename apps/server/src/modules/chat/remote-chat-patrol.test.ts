@@ -11,6 +11,7 @@ import {
   remoteStopDirectives,
   pollRemoteChatOutboxBatch,
   RemoteWorkerChat,
+  saveRemoteChatModels,
   renewRemoteChatOutbox,
   syncRemoteChatSessions,
 } from './remote-chat.ts';
@@ -39,6 +40,36 @@ function setupDb(t: test.TestContext) {
   };
   return { db, agent };
 }
+
+test('DSH 心跳缺少已登记的指定模型时保留其完整 ID，不混用同名提供方或恢复历史模型', async t => {
+  const { db, agent } = setupDb(t);
+  const ark = agent.modelRef!;
+  const account = '["deepseek-account","deepseek-flash"]';
+  const old = '["deepseek-account","deepseek-v4-pro"]';
+  db.sqlite.exec("INSERT INTO teams (id,name,key) VALUES ('team-1','Team','T')");
+  db.sqlite.prepare('INSERT INTO agents (id,name,team_id,adapter_type,model_ref,available_models) VALUES (?,?,?,?,?,?)')
+    .run(agent.id, 'DSH', agent.teamId, 'external', ark, JSON.stringify([ark, old]));
+  const chat = new RemoteWorkerChat(db, agent);
+  saveRemoteChatModels(db, agent.id, [account], account);
+  for (const config of ['{}', '{"remotePlatform":"dsh"}']) {
+    db.sqlite.prepare('UPDATE agents SET adapter_config=? WHERE id=?').run(config, agent.id);
+    const settings = await chat.settings();
+    assert.equal(settings.currentModel, account);
+    assert.deepEqual(settings.models.map(m => m.id), [account, ark]);
+    assert.equal(settings.models[1]?.group, '火山方舟');
+    assert.deepEqual(settings.models[1]?.efforts, []);
+  }
+  await chat.send({ model: ark, prompt: 'test', signal: AbortSignal.timeout(5000), onQueued() {}, onSession() {}, onDelta() {} });
+  assert.equal(pollRemoteChatOutboxBatch(db, agent.id, true)[0]?.model, ark);
+  db.sqlite.prepare('UPDATE agents SET adapter_config=? WHERE id=?').run('{"remotePlatform":"codex"}', agent.id);
+  assert.deepEqual((await chat.settings()).models.map(m => m.id), [account]);
+  db.sqlite.prepare("UPDATE agents SET adapter_config='{}',available_models='[]' WHERE id=?").run(agent.id);
+  assert.deepEqual((await chat.settings()).models.map(m => m.id), [account]);
+  saveRemoteChatModels(db, agent.id, [{ id: ark, label: 'Ark', efforts: [{ id: 'high', label: 'High' }] }, account], account);
+  const refreshed = await chat.settings();
+  assert.deepEqual(refreshed.models.map(m => m.id), [ark, account]);
+  assert.equal(refreshed.models[0]?.efforts[0]?.id, 'high');
+});
 
 test('DSH 重发相同快照不增加进展序号，相同工具的新调用仍记为进展', async t => {
   const { db, agent } = setupDb(t);

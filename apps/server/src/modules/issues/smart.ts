@@ -202,7 +202,7 @@ export function deviceAgents(
   if (device.teamId !== teamId && !(device.teamId === null && device.ownerId === actorId)) {
     throw appError('FORBIDDEN', '该电脑不属于当前团队');
   }
-  return { device, agents: service.listAgentCapabilities(deviceId).filter((agent) => agent.enabled) };
+  return { device, agents: service.listPlanningCapabilities(deviceId, teamId, actorId) };
 }
 
 export function agentLabel(agent: AgentCapabilityView) {

@@ -238,3 +238,18 @@ test('慢请求告警只记录路由模板与耗时，不泄露路径参数、�
   assert.ok(!allLogs.includes(prompt), '日志不应包含消息正文');
   assert.ok(!allLogs.includes('apiKey='), '日志不应包含原始 query');
 });
+
+test('bridge polling and history cannot starve mobile directory, thread reads or replies', async t => {
+  const app = buildApp({ env: { AUTH_TOKEN: AUTH, LOG_LEVEL: 'silent' },
+    observability: { registry: new MetricsRegistry(), rateLimit: { windowMs: 60_000, max: 2 } } });
+  t.after(() => app.close());
+  const post = (path: string) => app.inject({ method: 'POST', url: '/api/chat/cloud/bridge/' + path, payload: {} });
+  for (const path of ['claim', 'sync', 'turns/test/delta']) {
+    assert.notEqual((await post(path)).statusCode, 429);
+    assert.notEqual((await post(path)).statusCode, 429);
+    assert.equal((await post(path)).statusCode, 429);
+  }
+  assert.notEqual((await app.inject('/api/chat/cloud/desktop-directory')).statusCode, 429);
+  assert.notEqual((await app.inject('/api/chat/cloud/threads')).statusCode, 429);
+  assert.equal((await app.inject('/api/chat/cloud/threads')).statusCode, 429);
+});

@@ -173,8 +173,12 @@ function AssistantTraceBlock({ trace, streaming }: { trace: readonly ChatTraceSt
               <div style={{ minWidth: 0, flex: 1 }}>
                 {step.kind === 'thinking' ? (
                   <div style={{ color: 'var(--muted)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                    <span style={{ color: 'var(--subtle)', fontWeight: 500 }}>思考 · </span>
-                    {step.detail || step.label}
+                    {step.detail?.trim() || (step.label && step.label !== '思考') ? (
+                      <>
+                        <span style={{ color: 'var(--subtle)', fontWeight: 500 }}>思考 · </span>
+                        {step.detail?.trim() || step.label}
+                      </>
+                    ) : streaming && step.status === 'running' ? '正在思考…' : '未收到思考摘要'}
                   </div>
                 ) : (
                   <>

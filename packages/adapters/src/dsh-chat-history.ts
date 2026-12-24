@@ -77,6 +77,16 @@ function frameEnd(data: Buffer, start: number): number | null {
   return null;
 }
 
+// Only discard failures inside an independently delimited frame. Never
+// search arbitrary bytes for a replacement header or disable verification.
+const FRAME_GAP = Symbol('damaged DSH frame');
+function damagedFrame(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ZSTD_error_checksum_wrong' || code === 'ZSTD_error_corruption_detected' ||
+    error.message === "Restored data doesn't match checksum";
+}
+
 function* rows(data: Buffer, compressed: boolean): Generator<Row> {
   let budget = MAX_BYTES * 2;
   function* parse(text: string) {
@@ -89,7 +99,12 @@ function* rows(data: Buffer, compressed: boolean): Generator<Row> {
   let start = 0;
   let end: number | null;
   while (budget > 0 && (end = frameEnd(data, start)) !== null) {
-    const frame = zstdDecompressSync(data.subarray(start, end), { maxOutputLength: budget });
+    let frame: Buffer;
+    try { frame = zstdDecompressSync(data.subarray(start, end), { maxOutputLength: budget }); }
+    catch (error) {
+      if (!damagedFrame(error)) throw error;
+      throw new Error('DSH 会话头校验失败，无法确认会话身份和工作目录。请从备份恢复原文件。', { cause: error });
+    }
     budget -= frame.byteLength;
     yield* parse(frame.toString('utf8'));
     start = end;
@@ -123,10 +138,18 @@ async function* largeFrameMessages(
       if (type && !types.has(type)) { skip = true; fragments = []; }
     }
   }
+  let parseError: SyntaxError | undefined;
   function finish(): Row | undefined {
     const line = skip ? '' : fragments.join('').trim();
     fragments = []; skip = false;
-    return line ? record(JSON.parse(line)) : undefined;
+    if (!line || parseError) return;
+    try { return record(JSON.parse(line)); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      // Corrupt output may break JSON before the decoder reaches the checksum.
+      // Let it finish checking the frame before reporting a format error.
+      parseError = error;
+    }
   }
   input.end(frame);
   for await (const chunk of input) {
@@ -138,15 +161,50 @@ async function* largeFrameMessages(
   }
   append(decoder.end());
   const last = finish();
+  if (parseError) throw parseError;
   if (last) yield last;
+}
+
+// The stream can emit JSON lines before checking the trailing checksum.
+// Commit only the requested rows, and only after the entire frame validates.
+async function decodeFrame(frame: Buffer, types?: ReadonlySet<string>): Promise<Row[]> {
+  if (frame.length < 256 * 1024) {
+    let decoded: Buffer | undefined;
+    try { decoded = zstdDecompressSync(frame, { maxOutputLength: MAX_BYTES }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+    }
+    if (decoded) {
+      const rows: Row[] = [];
+      for (const line of decoded.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        const row = record(JSON.parse(line));
+        if (!types || types.has(String(row['type']))) rows.push(row);
+      }
+      return rows;
+    }
+  }
+  const rows: Row[] = [];
+  for await (const row of largeFrameMessages(frame, types)) {
+    if (!types || types.has(String(row['type']))) rows.push(row);
+  }
+  return rows;
 }
 
 /** Offline imports read the complete dialogue. DSH does not put a newline between frames. */
 export async function* readDshCompressedHistory(path: string): AsyncGenerator<Row> {
-  yield* compressedHistory(path);
+  let damaged = false, hasDialogue = false;
+  for await (const row of compressedHistory(path)) {
+    if (row === FRAME_GAP) { damaged = true; continue; }
+    if (dialogueRole(row)) hasDialogue = true;
+    yield row;
+  }
+  if (damaged && !hasDialogue) throw new Error('DSH 会话校验失败，未找到可恢复的对话记录。');
 }
 
-async function* compressedHistory(path: string, types?: ReadonlySet<string>, size?: number): AsyncGenerator<Row> {
+async function* compressedHistory(
+  path: string, types?: ReadonlySet<string>, size?: number,
+): AsyncGenerator<Row | typeof FRAME_GAP> {
   let tail: Buffer = Buffer.alloc(0);
   if (size === 0) return;
   for await (const chunk of createReadStream(path, { highWaterMark: 256 * 1024, end: size === undefined ? undefined : size - 1 })) {
@@ -155,20 +213,13 @@ async function* compressedHistory(path: string, types?: ReadonlySet<string>, siz
     let end: number | null;
     while (start < buffer.length && (end = frameEnd(buffer, start)) !== null) {
       const frame = buffer.subarray(start, end);
-      if (frame.length >= 256 * 1024) yield* largeFrameMessages(frame, types);
-      else {
-        let decoded: Buffer | undefined;
-        try { decoded = zstdDecompressSync(frame, { maxOutputLength: MAX_BYTES }); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
-          yield* largeFrameMessages(frame, types);
-        }
-        if (decoded) for (const line of decoded.toString('utf8').split('\n')) {
-          if (!line.trim()) continue;
-          const row = record(JSON.parse(line));
-          if (!types || types.has(String(row['type']))) yield row;
-        }
+      let rows: Row[] | undefined;
+      try { rows = await decodeFrame(frame, types); }
+      catch (error) {
+        if (!damagedFrame(error)) throw error;
       }
+      if (rows) yield* rows;
+      else yield FRAME_GAP;
       start = end;
     }
     tail = buffer.subarray(start);
@@ -177,7 +228,7 @@ async function* compressedHistory(path: string, types?: ReadonlySet<string>, siz
   if (size === undefined && tail.length) throw new Error('DSH 会话末尾的压缩帧尚未写完');
 }
 
-async function* historyRows(file: SessionFile, types: ReadonlySet<string>): AsyncGenerator<Row> {
+async function* historyRows(file: SessionFile, types: ReadonlySet<string>): AsyncGenerator<Row | typeof FRAME_GAP> {
   if (file.path.endsWith('.zstd')) {
     yield* compressedHistory(file.path, types, file.size);
     return;
@@ -393,7 +444,16 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
   let pendingTrace: NativeChatTraceStep[] = [];
   let pendingTraceTime = new Date(createdAt).toISOString();
   let pendingTraceSeq = '0';
+  let gaps = 0;
   for await (const row of historyRows(file, includeMessages ? MESSAGE_EVENTS : LIST_EVENTS)) {
+    if (row === FRAME_GAP) {
+      gaps++;
+      // The missing event may be a turn boundary. Never attach a pending
+      // operation to an unrelated reply on the other side of the gap.
+      pendingTrace = [];
+      turnOpen = false;
+      continue;
+    }
     const payload = record(row['data']);
     if (row['type'] === 'session/title' && typeof payload['title'] === 'string') title = cleanSessionTitle(payload['title']);
     if (!includeMessages) continue;
@@ -454,6 +514,7 @@ async function transcript(file: SessionFile, header: SessionHeader, includeMessa
     messages,
     busy: false,
     ...(finalInterrupted ? { interrupted: true } : {}),
+    ...(gaps ? { historyWarning: 'DSH 会话中有 ' + gaps + ' 个压缩块校验失败，已跳过。其余记录仍可查看，原文件未修改。' } : {}),
   };
 }
 

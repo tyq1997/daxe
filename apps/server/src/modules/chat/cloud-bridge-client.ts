@@ -48,6 +48,7 @@ export interface CloudBridgeBindOptions {
 }
 
 export interface CloudBridgeSyncTurn {
+  createdAt?: string;
   clientMessageId: string;
   prompt: string;
   reply?: string;
@@ -119,6 +120,7 @@ export interface CloudBridgeClaimItem {
   threadId: string;
   clientMessageId: string;
   prompt: string;
+  effort?: string;
   model: string | null;
   agentId: string;
   nativeThreadId: string | null;
@@ -138,9 +140,11 @@ export class CloudBridgeHttpError extends Error {
   readonly status: number;
   readonly code: string;
   readonly details: unknown;
+  readonly retryAfterMs?: number;
 
-  constructor(status: number, code: string, message: string, details?: unknown) {
+  constructor(status: number, code: string, message: string, details?: unknown, retryAfterMs?: number) {
     super(message);
+    this.retryAfterMs = retryAfterMs;
     this.name = 'CloudBridgeHttpError';
     this.status = status;
     this.code = code;
@@ -204,6 +208,7 @@ export class CloudChatBridgeClient {
         typeof error?.code === 'string' ? error.code : 'HTTP_ERROR',
         typeof error?.message === 'string' ? error.message : `桥接请求失败：${response.status}`,
         error?.details,
+        response.status === 429 ? Number(response.headers?.get?.('retry-after')) * 1000 : undefined,
       );
     }
     return payload as T;
@@ -215,6 +220,10 @@ export class CloudChatBridgeClient {
       agentId: this.agentId,
       agentKind: options.agentKind ?? this.agentKind,
     });
+  }
+
+  syncVisibility(teamId: string, items: { nativeThreadId: string; archived: boolean }[]): Promise<{ changed: number }> {
+    return this.post('/api/chat/cloud/bridge/visibility', { teamId, agentId: this.agentId, items });
   }
 
   sync(

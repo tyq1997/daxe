@@ -86,6 +86,19 @@ function pickModel(settings: NativeChatSettings, turn: Turn) {
   return { ...turn.runner, model: model.id, ...(chosenEffort ? { effort: chosenEffort } : {}) };
 }
 
+interface LiveInstruction {
+  key: string;
+  sessionId: string;
+  signal: AbortSignal;
+  send(text: string): Promise<boolean>;
+}
+const liveInstructions = new WeakMap<DbHandle, Map<string, LiveInstruction>>();
+
+export function instructionFor(db: DbHandle, issueId: string, sessionId?: string) {
+  const current = liveInstructions.get(db)?.get(issueId);
+  return current && !current.signal.aborted && current.sessionId === sessionId ? current : undefined;
+}
+
 export class PatrolExecution {
   private readonly db: DbHandle;
   private readonly env: NodeJS.ProcessEnv;
@@ -210,6 +223,17 @@ export class PatrolExecution {
     const provider = nativeChatProvider(this.db, agent, this.env);
     if (!provider) throw new PatrolBlock('智能体会话接口不可用', '确认账号、网关和本机执行方式已授权。');
     return provider.list(true);
+  }
+
+  async workbenchReplies(agentId: string, sessionId: string, profileId?: string) {
+    const agent = this.agent(agentId);
+    if (!agent?.enabled) return [];
+    const provider = nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, profileId));
+    if (!provider) return [];
+    const snapshot = await provider.read(sessionId);
+    if (snapshot.session.id !== sessionId) return [];
+    return snapshot.messages.filter(m => m.role === 'assistant' && m.content.trim()).slice(-12)
+      .map(m => ({ at: m.createdAt, text: m.content, status: m.status }));
   }
 
   async sessionBusy(agent: Agent, sessionId: string, accountProfileId?: string): Promise<boolean | undefined> {
@@ -351,7 +375,15 @@ export class PatrolExecution {
       }
       return err;
     };
+    const instructions = liveInstructions.get(this.db) ?? new Map<string, LiveInstruction>();
+    liveInstructions.set(this.db, instructions);
+    let instruction: LiveInstruction | undefined;
     const send = async () => provider.send({
+      onSteerReady: (_id, steer) => {
+        if (!session || turn.signal.aborted || !['work', 'review'].includes(turn.mode)) return;
+        instruction = { key: randomUUID(), sessionId: session.id, signal: turn.signal, send: text => steer(text) };
+        instructions.set(turn.issue.id, instruction);
+      },
       sessionId: session?.id, prompt: turn.prompt, model: runner.model, effort: runner.effort,
       permission: runner.permission, imagePaths: turn.imagePaths, signal: turn.signal,
       // Remote development already has the patrol's progress-aware abort signal.
@@ -400,7 +432,11 @@ export class PatrolExecution {
       },
     });
     try {
-      await send();
+      try {
+        await send();
+      } finally {
+        if (instruction && instructions.get(turn.issue.id) === instruction) instructions.delete(turn.issue.id);
+      }
     } catch (error) {
       turn.onFailureReceipt?.({ runner, error });
       if (output.trim() || finalText?.trim()) throw attachContext(error);

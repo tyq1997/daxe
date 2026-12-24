@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
 import { agents } from '../../db/schema.ts';
+import { nativeChatProvider } from './native-sessions.ts';
 import { WorkBuddyDesktopChat } from './workbuddy-desktop.ts';
 
 test('desktop history follows the bound account and project and only shows visible message text', async t => {
@@ -131,4 +132,75 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   await assert.rejects(() => otherAccount.read(patrolId), /授权目录/);
   assert.equal((await reducedCatalog.settings(id, null)).modelOverride, null);
   assert.equal((await provider().settings(id)).currentModel, 'hy4');
+});
+
+test('new WorkBuddy session reads models before a session exists and creates it in the configured workspace', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-catalog-'));
+  const local = join(root, 'localappdata');
+  const db = openDatabase(join(root, 'daxe.db'));
+  t.after(() => { closeDatabase(db); rmSync(root, { recursive: true, force: true }); });
+  migrateDatabase(db);
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  db.db.insert(agents).values({ id: 'agent-catalog', name: 'WorkBuddy', adapterType: 'workbuddy', cwd: workspace }).run();
+  writeFileSync(join(root, 'workbuddy-desktop.json'), JSON.stringify({
+    agentId: 'agent-catalog',
+    userId: '11111111-1111-4111-8111-111111111111',
+  }));
+  const entry = join(local, 'Daxe', 'bridges', 'workbuddy', 'cli-2.190.0',
+    'node_modules', '@tencent-ai', 'codebuddy-code', 'bin', 'codebuddy');
+  mkdirSync(join(entry, '..'), { recursive: true });
+  const log = join(root, 'calls.log');
+  writeFileSync(entry, `
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const model = 'gpt-6.3-astra';
+const options = () => [
+  { id:'model', category:'model', type:'select', currentValue:model,
+    options:[{name:'GPT-6.3-Astra',value:model},{name:'deepseek',value:'deepseek'}] },
+  { id:'thought_level', category:'thought_level', type:'select', currentValue:'low',
+    options:[{name:'低',value:'low'},{name:'高',value:'high'}] },
+];
+const send = payload => console.log(JSON.stringify({ jsonrpc:'2.0', ...payload }));
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  let result;
+  switch (method) {
+    case 'initialize': result = { agentCapabilities:{ loadSession:true } }; break;
+    case 'session/new':
+      if (params.cwd !== process.cwd()) throw Error('CLI started outside the requested directory');
+      fs.appendFileSync(${JSON.stringify(log)}, 'new ' + process.cwd() + '\\n');
+      result = { sessionId:randomUUID(), configOptions:options() }; break;
+    case 'session/load':
+      fs.appendFileSync(${JSON.stringify(log)}, 'load ' + process.cwd() + '\\n');
+      result = { configOptions:options() }; break;
+    case 'session/set_config_option': result = { configOptions:options() }; break;
+    default: throw Error('unexpected method ' + method);
+  }
+  send({id, result});
+});
+`);
+  const agent = {
+    id: 'agent-catalog', adapterType: 'workbuddy', platformId: 'workbuddy', adapterConfig: '{}',
+    args: '[]', command: null, cwd: workspace, deviceId: null, scope: 'local', enabled: 1,
+    env: '{}', modelRef: null, health: 'connected', teamId: null,
+  };
+  const env = { ...process.env, LOCALAPPDATA: local, DAEX_WORKBUDDY_GATEWAY_URL: '', WB_GATEWAY_BASE: '' };
+  const provider = nativeChatProvider(db, agent, env);
+  assert.ok(provider, 'WorkBuddy provider should be available');
+  assert.equal(provider!.canCreate, true);
+  const catalog = await provider!.settings!();
+  assert.equal(catalog.currentModel, 'gpt-6.3-astra');
+  assert.deepEqual(catalog.models.map(model => model.id), ['gpt-6.3-astra', 'deepseek']);
+  assert.deepEqual(catalog.models[0]?.efforts.map(effort => effort.id), ['low', 'high']);
+  const second = await provider!.settings!();
+  assert.equal(second.currentModel, 'gpt-6.3-astra');
+  assert.equal((db.sqlite.prepare('SELECT count(*) AS count FROM native_agent_chat').get() as { count: number }).count, 0);
+  const calls = readFileSync(log, 'utf8').trim().split(/\r?\n/);
+  assert.deepEqual(calls.map(line => line.split(' ')[0]), ['new', 'load']);
+  const probeCwd = join(local, 'Daxe', 'bridges', 'workbuddy', 'probe');
+  assert.ok(calls.every(line => line.endsWith(probeCwd)), 'probe should use Daxe internal probe directory');
+  const prepared = await provider!.prepareNewSession!();
+  assert.equal(prepared.session.cwd, workspace);
+  assert.equal((db.sqlite.prepare('SELECT cwd FROM native_agent_chat WHERE id=?').get(prepared.session.id) as { cwd: string }).cwd, workspace);
 });

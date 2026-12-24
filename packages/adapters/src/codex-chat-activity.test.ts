@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { hasActiveCodexTurn } from './codex-chat-activity.ts';
-import { CodexChat } from './codex-chat.ts';
+import { CodexChat, codexSnapshot, type NativeChatTraceStep } from './codex-chat.ts';
+import { mergeTraceStep } from './trace-steps.ts';
 import { jsonlReadStats, resetJsonlReadStats, JSONL_TAIL_CHUNK_BYTES } from './session-tail.ts';
 
 const event = (type: string) => JSON.stringify({ type: 'event_msg', payload: { type, turn_id: 'turn-1' } }) + '\n';
@@ -166,7 +167,8 @@ test('Codex Desktop item_completed：补回多轮、进行中的提问与公开�
     item('other', 'y', 'AgentMessage', '别的回合', 'commentary') +
     JSON.stringify({ type: 'response_item', payload: { role: 'developer', content: '内部指令' } }) + '\n';
   const noise = JSON.stringify({ type: 'response_item', payload: { type: 'tool_output', text: 'x'.repeat(300_000) } });
-  await writeFile(path, prior + start + noise + '\n');
+  // A single interrupted turn can exceed the former 8 MiB tail window.
+  await writeFile(path, prior + start + (noise + '\n').repeat(30));
   const first = await read();
   assert.equal(first.busy, true);
   assert.deepEqual(first.messages.map(m => m.content), ['旧答复', '上轮要求', '上轮交付', '本轮提问']);
@@ -352,4 +354,51 @@ test('Codex 流式输出按消息项分段，同一项分片连续，完整消�
   const parts: string[] = [];
   await chat.send({ prompt: '测试', signal: AbortSignal.timeout(5000), onSession() {}, onDelta: text => parts.push(text) });
   assert.equal(parts.join(''), '开始检查。\n\n完成\n\n结果\n\n只有完成事件');
+});
+
+test('Codex 请求详细摘要，分段合并并保留仅流式返回的摘要，不生成空思考行', async () => {
+  const chat = new CodexChat({ binary: 'stub', cwd: '/', env: {}, acceptCwd: () => true });
+  const traceEvents: NativeChatTraceStep[] = [];
+  let trace: NativeChatTraceStep[] = [];
+  Object.assign(chat, { withChannel: async (run: (channel: unknown) => Promise<void>, notify: (event: unknown) => void) => run({
+    request: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'thread/start') return { result: { thread: { id: 'new', cwd: '/' } } };
+      assert.equal(method, 'turn/start');
+      assert.equal(params.summary, 'detailed');
+      const emit = (method: string, fields: Record<string, unknown>) =>
+        notify({ method, params: { threadId: 'new', turnId: 't', ...fields } });
+      const empty = { type: 'reasoning', id: 'empty', summary: [] };
+      emit('item/started', { item: empty });
+      emit('item/completed', { item: empty });
+      emit('item/started', { item: { ...empty, id: 'r' } });
+      emit('item/reasoning/textDelta', { itemId: 'r', delta: '非摘要' });
+      emit('item/reasoning/summaryTextDelta', { turnId: 'other', itemId: 'r', delta: '其他轮次' });
+      for (const [summaryIndex, delta] of [[0, '检查'], [0, '接口'], [1, '运行测试']]) {
+        emit('item/reasoning/summaryTextDelta', { itemId: 'r', summaryIndex, delta });
+      }
+      emit('item/completed', { item: { ...empty, id: 'r' } });
+      emit('item/completed', { item: { ...empty, id: 'final', summary: ['完成验证'] } });
+      emit('turn/completed', { turn: { id: 't', status: 'completed' } });
+      return { result: { turn: { id: 't' } } };
+    },
+  }) });
+  await chat.send({ prompt: '测试', signal: AbortSignal.timeout(5000), onSession() {}, onDelta: () => assert.fail(),
+    onTrace(step, options) {
+      traceEvents.push(step);
+      trace = mergeTraceStep(trace, step, options);
+    },
+  });
+  assert.equal(traceEvents[0]?.detail, '检查');
+  assert.deepEqual(trace.map(s => [s.id, s.detail, s.status]), [
+    ['r', '检查接口\n运行测试', 'done'], ['final', '完成验证', 'done'],
+  ]);
+});
+
+test('Codex 历史仅显示公开摘要，忽略空项和非摘要字段', () => {
+  const snapshot = codexSnapshot({ id: 'thread' }, [{ id: 't', status: 'inProgress', items: [
+    { type: 'reasoning', id: 'a', summary: [], content: ['非摘要'], text: '非摘要' },
+    { type: 'reasoning', id: 'b', summary: ['检查接口', { text: '运行测试' }], content: ['非摘要'] },
+    { type: 'agentMessage', id: 'm', text: '回复' },
+  ] }]);
+  assert.deepEqual(snapshot.messages[0]?.trace?.map(s => s.detail), ['检查接口\n运行测试']);
 });

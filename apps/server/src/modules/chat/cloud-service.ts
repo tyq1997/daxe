@@ -13,7 +13,7 @@
  * 因此消息不会落库、事件不会排队；客户端保留草稿等用户手动重发。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DbHandle } from '../../db/client.ts';
 import { AppError, appError } from '../../http/errors.ts';
 import { resolveRole } from '../authz/policy.ts';
@@ -147,6 +147,7 @@ export interface ChatNativeBindResult {
 
 /** 一条本机回合：prompt 为用户可见提问，reply 为智能体最终可见回复。 */
 export interface ChatBridgeSyncTurn {
+  createdAt?: string;
   clientMessageId: string;
   prompt: string;
   reply?: string;
@@ -178,6 +179,7 @@ export interface ChatBridgeClaimItem {
   threadId: string;
   clientMessageId: string;
   prompt: string;
+  effort?: string;
   model: string | null;
   agentId: string;
   /** 已绑定的本机原生线程；null 表示 PC 桥需先绑定再执行。 */
@@ -463,7 +465,7 @@ export class CloudChatService {
   listThreads(
     identity: CloudChatIdentity,
     query: { teamId?: string; cursor?: string; limit: number },
-  ): { items: ChatThreadView[]; nextCursor: string | null } {
+  ): { items: ChatThreadView[]; nextCursor: string | null; directorySize?: number } {
     let teamIds = [...identity.teamIds];
     if (query.teamId) {
       if (!identity.teamIds.includes(query.teamId)) {
@@ -484,7 +486,7 @@ export class CloudChatService {
     params.push(query.limit + 1);
     const rows = this.handle.sqlite
       .prepare(
-        `SELECT ${THREAD_COLUMNS}
+        `SELECT ${THREAD_COLUMNS}${query.cursor ? '' : ', COUNT(*) OVER () AS directorySize'}
            FROM chat_cloud_threads t
           WHERE t.status = 'active'
             AND t.team_id IN (${placeholders})
@@ -499,12 +501,13 @@ export class CloudChatService {
           ORDER BY t.updated_at DESC, t.id DESC
           LIMIT ?`,
       )
-      .all(...params) as ThreadRow[];
+      .all(...params) as (ThreadRow & { directorySize?: number })[];
     const hasMore = rows.length > query.limit;
     const items = (hasMore ? rows.slice(0, query.limit) : rows).map(toThread);
     const last = items.at(-1);
     return {
       items,
+      ...(!query.cursor ? { directorySize: rows[0]?.directorySize ?? 0 } : {}),
       nextCursor: hasMore && last ? encodeCursor(last.updatedAt, last.id) : null,
     };
   }
@@ -584,6 +587,11 @@ export class CloudChatService {
         const row = this.requireThreadAccess(identity, linked.threadId);
         if (row.teamId !== input.teamId) {
           throw appError('CONFLICT', '本机原线程已绑定到其他团队的会话');
+        }
+        const title = input.title?.trim();
+        if (title && title !== row.title && row.createdBy === identity.userId) {
+          this.handle.sqlite.prepare('UPDATE chat_cloud_threads SET title=?,updated_at=? WHERE id=?').run(title, iso(this.now()), row.id);
+          return { thread: toThread(this.requireThreadRow(row.id)), created: false, native: linked };
         }
         return { thread: toThread(row), created: false, native: linked };
       }
@@ -812,6 +820,27 @@ export class CloudChatService {
     return { thread: created.thread, native, created: created.created };
   }
 
+  // Only explicit desktop archive/delete preferences hide an existing binding. A partial
+  // provider listing or a transient offline device must never remove a conversation.
+  syncNativeVisibility(identity: CloudChatIdentity, teamId: string, agentId: string,
+    items: { nativeThreadId: string; archived: boolean }[]) {
+    this.requireTeamWrite(identity, teamId);
+    const agent = this.requireBridgeAgent(agentId, identity);
+    if (agent.teamId && agent.teamId !== teamId) throw appError('FORBIDDEN', '智能体不属于该团队');
+    const update = this.handle.sqlite.prepare(`UPDATE chat_cloud_threads SET status = ?
+      WHERE id = ? AND team_id = ? AND created_by = ? AND target_device_id = ? AND agent_id = ? AND status != ?`);
+    return this.handle.sqlite.transaction(() => {
+      let changed = 0;
+      for (const item of items) {
+        const link = this.findNativeThread(identity.userId, identity.originDeviceId, agentId, item.nativeThreadId);
+        if (!link) continue;
+        const status = item.archived ? 'archived' : 'active';
+        changed += update.run(status, link.threadId, teamId, identity.userId, identity.originDeviceId, agentId, status).changes;
+      }
+      return { changed };
+    })();
+  }
+
   /**
    * AND-17：PC 本地发送同步上行。
    * 只接受用户可见的 prompt/reply；重复 clientMessageId 返回 duplicate，
@@ -875,7 +904,10 @@ export class CloudChatService {
           continue;
         }
 
-        const nowIso = iso(this.now());
+        // A historical import must retain PC chronology without backdating subsequent phone activity.
+        const sourceTime = Date.parse(input.createdAt ?? '');
+        const now = this.now();
+        const nowIso = iso(Number.isFinite(sourceTime) ? Math.min(now, sourceTime) : now);
         const seq = Number(thread.lastSeq) + 1;
         const turnId = `turn_${randomUUID()}`;
         const messageId = `msg_${randomUUID()}`;
@@ -957,6 +989,9 @@ export class CloudChatService {
             deliveryState: 'acked',
             nowIso,
           });
+        }
+        if (thread.lastSeq > 0 && nowIso < thread.updatedAt) {
+          this.handle.sqlite.prepare('UPDATE chat_cloud_threads SET updated_at=? WHERE id=?').run(thread.updatedAt, threadId);
         }
         accepted += 1;
       }
@@ -1077,6 +1112,22 @@ export class CloudChatService {
               ORDER BY seq ASC LIMIT 1`,
           )
           .get(turn.id) as { content: string } | undefined;
+        // An older bridge bound an empty Codex draft before the first turn.
+        // Only repair a new, explicit retry from its originating phone, where
+        // every prior turn failed at resume and no reply ever existed.
+        if (agent.adapterType === 'codex' && turn.status !== 'running') {
+          this.handle.sqlite.prepare(`DELETE FROM chat_cloud_native_threads
+            WHERE thread_id=? AND device_id=? AND agent_id=? AND agent_kind='codex'
+            AND EXISTS (SELECT 1 FROM chat_cloud_threads h WHERE h.id=? AND h.origin_device_id=?
+              AND h.origin_device_id<>h.target_device_id)
+            AND EXISTS (SELECT 1 FROM chat_cloud_turns t WHERE t.thread_id=? AND t.id<>?)
+            AND NOT EXISTS (SELECT 1 FROM chat_cloud_turns t WHERE t.thread_id=? AND t.id<>?
+              AND (t.status<>'failed' OR t.origin_device_id<>? OR
+              coalesce(t.error_json,'') NOT LIKE '%当前账号无法恢复原 Codex 会话%'))
+            AND NOT EXISTS (SELECT 1 FROM chat_cloud_messages m WHERE m.thread_id=? AND m.role='assistant')`)
+            .run(turn.threadId, identity.originDeviceId, input.agentId, turn.threadId, turn.originDeviceId,
+              turn.threadId, turn.id, turn.threadId, turn.id, turn.originDeviceId, turn.threadId);
+        }
         const binding = this.findNativeThreadByThread(
           turn.threadId,
           identity.originDeviceId,
@@ -1085,7 +1136,11 @@ export class CloudChatService {
         const threadTeam = this.handle.sqlite
           .prepare('SELECT team_id AS teamId FROM chat_cloud_threads WHERE id = ?')
           .get(turn.threadId) as { teamId: string } | undefined;
+        const options = this.handle.sqlite.prepare(
+          "SELECT json_extract(options_json, '$.effort') AS effort FROM chat_cloud_turns WHERE id=?"
+        ).get(turn.id) as { effort?: string };
         items.push({
+          ...(options.effort ? { effort: options.effort } : {}),
           turn: toTurn(turn),
           teamId: threadTeam?.teamId ?? agent.teamId ?? '',
           threadId: turn.threadId,
@@ -1102,10 +1157,12 @@ export class CloudChatService {
       }
       return items;
     });
+    const items = tx.immediate();
     return {
-      items: tx.immediate(),
+      items,
       claimExpiresAt: expiresAt,
-      nextPollMs: 1_000,
+      // Each desktop agent has its own poller. Twelve idle agents otherwise spend 720 calls/min.
+      nextPollMs: items.length ? 1_000 : 3_000,
     };
   }
 
@@ -1220,6 +1277,45 @@ export class CloudChatService {
   /** TAN-11182：PC 桥执行期间轮询回合状态，用于把手机取消转成原生中止信号。 */
   bridgeTurnState(turnId: string, deviceId: string, agentId: string): ChatTurnView {
     return this.assertBridgeOwnership(turnId, deviceId, agentId);
+  }
+
+  async steerTurn(identity: CloudChatIdentity, threadId: string, turnId: string, clientSteerId: string,
+    text: string, deliver: (thread: ChatThreadView) => Promise<boolean>) {
+    const thread = this.assertThreadAccess(identity, threadId);
+    this.requireTeamWrite(identity, thread.teamId);
+    const turn = this.requireTurn(turnId);
+    if (turn.threadId !== threadId || turn.targetDeviceId !== thread.targetDeviceId)
+      throw appError('NOT_FOUND', '回合不存在');
+    const id = 'steer_' + createHash('sha256').update(JSON.stringify([turnId, identity.userId, clientSteerId])).digest('hex');
+    const existing = () => this.handle.sqlite.prepare(
+      "SELECT content,seq,created_at AS at FROM chat_cloud_messages WHERE id=? AND thread_id=? AND turn_id=?"
+    ).get(id, threadId, turnId) as { content: string; seq: number; at: string } | undefined;
+    const receipt = (seq: number, at: string, duplicate: boolean) => ({
+      steer: { id, threadId, turnId, clientSteerId, status: 'inserted', text,
+        messageId: id, messageSeq: seq, createdAt: at, updatedAt: at }, duplicate, cursor: seq,
+    });
+    const previous = existing();
+    if (previous) {
+      if (previous.content !== text) throw appError('CONFLICT', '该插话已提交，请刷新');
+      return receipt(previous.seq, previous.at, true);
+    }
+    if (turn.status !== 'running') throw appError('CONFLICT', '回合未在运行，可选择排队发送');
+    this.requireDeviceOnline(thread.targetDeviceId, thread.agentId, identity.userId, thread.teamId, this.now());
+    if (!await deliver(thread)) throw appError('CONFLICT', '当前回合暂不支持插话，可选择排队发送');
+    const result = this.handle.sqlite.transaction(() => {
+      const saved = existing();
+      if (saved) return receipt(saved.seq, saved.at, true);
+      const nowIso = iso(this.now());
+      const seq = this.allocateSeq(threadId);
+      this.handle.sqlite.prepare(`INSERT INTO chat_cloud_messages
+        (id,thread_id,turn_id,role,origin_device_id,content,seq,status,created_at)
+        VALUES (?,?,?,'user',?,?,?,'final',?)`).run(id,threadId,turnId,identity.originDeviceId,text,seq,nowIso);
+      this.insertEvent({ threadId, turnId, seq, type: 'message.created', deliveryState: 'acked', nowIso,
+        payload: { messageId: id, role: 'user', originDeviceId: identity.originDeviceId, content: text } });
+      return receipt(seq, nowIso, false);
+    }).immediate();
+    if (!result.duplicate) this.notify(threadId);
+    return result;
   }
 
   sendTurn(
@@ -1351,10 +1447,10 @@ export class CloudChatService {
       this.handle.sqlite
         .prepare(
           `UPDATE chat_cloud_threads
-              SET last_seq = ?, last_message_preview = ?, updated_at = ?
+              SET last_seq = ?, last_message_preview = ?, updated_at = ?, model = ?
             WHERE id = ?`,
         )
-        .run(eventSeq, preview, nowIso, threadId);
+        .run(eventSeq, preview, nowIso, model, threadId);
       this.pruneEvents(threadId);
 
       return {

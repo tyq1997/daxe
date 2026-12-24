@@ -61,7 +61,14 @@ export function registerObservability(
     const limited = path.startsWith('/api') || path.startsWith('/v1');
     if (!rateLimit || !limited) return;
 
-    const key = `${request.ip}:${path.split('/').slice(0, 3).join('/')}`;
+    // A paired host polls once per agent. Keep that traffic and history backfills
+    // out of the phone's interactive budget, even behind a shared reverse proxy.
+    // Only fixed route groups are keys. Never use untrusted device IDs or tokens.
+    const group = path === '/api/chat/cloud/bridge/claim' ? 'poll'
+      : /^\/api\/chat\/cloud\/bridge\/(threads|sync|visibility)$/.test(path) ? 'history'
+      : path.startsWith('/api/chat/cloud/bridge/') ? 'relay'
+      : path.split('/').slice(0, 3).join('/');
+    const key = `${request.ip}:${group}`;
     const current = buckets.get(key);
     const nowMs = now();
     if (!current || current.resetAt <= nowMs) {

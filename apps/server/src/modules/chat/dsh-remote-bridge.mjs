@@ -360,6 +360,12 @@ function inputDetail(questions) {
   return clean(['云电脑 DSH 等待回答', label, choices, '请在云电脑的原会话中处理。'].filter(Boolean).join('。'));
 }
 
+function promptSource(event) {
+  if (event?.type !== 'user/message') return undefined;
+  const source = event.data?.source;
+  return source && ['user', 'retry'].includes(source.kind) ? source : undefined;
+}
+
 export function registerTurnDecisions(ctx) {
   const active = new Map();
   async function ownsCurrentPrompt(request) {
@@ -371,8 +377,9 @@ export function registerTurnDecisions(ctx) {
         for (let i = events.length - 1; i >= 0; i--) {
           const event = events[i];
           if (event.type === 'turn/end') return false;
-          if (event.type === 'user/message' && ['user', 'retry'].includes(event.data?.source?.kind)) {
-            const rpcId = event.data.source.rpcId;
+          const source = promptSource(event);
+          if (source) {
+            const rpcId = source.rpcId;
             return rpcId ? (requestId instanceof Set ? requestId.has(rpcId) : rpcId === requestId) : true;
           }
         }
@@ -393,7 +400,8 @@ export function registerTurnDecisions(ctx) {
         for (let i = events.length - 1; i >= 0; --i) {
           const event = events[i];
           if (event.type === 'turn/end') return false;
-          if (event.type === 'user/message') return watcher.ids.has(event.data?.source?.rpcId);
+          const source = promptSource(event);
+          if (source) return watcher.ids.has(source.rpcId);
         }
         return false;
       }).catch(() => false);
@@ -978,11 +986,12 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
       const current = await controller.state({ sessionId }, timeout());
       if (current?.running === false || current?.status === 'idle') return false;
       const ownsTurn = await observe(ctx, sessionId, events => {
-        for (let i = events.length - 1; i >= 0; --i) {
-          const event = events[i];
-          if (event.type === 'turn/end') return false;
-          if (event.type === 'user/message') return event.data?.source?.rpcId === requestId || steered.has(event.data?.source?.rpcId);
-        }
+          for (let i = events.length - 1; i >= 0; --i) {
+            const event = events[i];
+            if (event.type === 'turn/end') return false;
+            const source = promptSource(event);
+            if (source) return source.rpcId === requestId || steered.has(source.rpcId);
+          }
         return false;
       });
       if (!ownsTurn) return false;
@@ -1068,7 +1077,8 @@ export async function runTurn(ctx, message, bind, decisions, onProgress, signal,
             for (let i = events.length - 1; i >= 0; --i) {
               const event = events[i];
               if (event.type === 'turn/end') return false;
-              if (event.type === 'user/message') return event.data?.source?.rpcId === requestId || steered.has(event.data?.source?.rpcId);
+              const source = promptSource(event);
+              if (source) return source.rpcId === requestId || steered.has(source.rpcId);
             }
             return false;
           });

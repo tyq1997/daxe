@@ -1707,11 +1707,18 @@ export class RemoteWorkerChat {
     const agentRow = this.db.sqlite.prepare(
       'SELECT available_models AS availableModels, model_ref AS modelRef FROM agents WHERE id = ?',
     ).get(this.agent.id) as { availableModels: string | null; modelRef: string | null } | undefined;
-    if (!models.length && agentRow?.availableModels) {
+    // DSH 的桥接目录可能只覆盖部分提供方。仅补回本智能体仍登记的配置模型，
+    // 不将历史模型全量带回，也不从同名模型推断档位。旧版 DSH 未记录平台标记。
+    const configured = agentRow?.modelRef?.trim();
+    const missingDshModel = (platform === 'dsh' || platform === null) && configured &&
+      parseDshModelTuple(configured) && !models.some(model => model.id === configured);
+    if ((!models.length || missingDshModel) && agentRow?.availableModels) {
       try {
         const parsed = JSON.parse(agentRow.availableModels) as unknown;
-        if (Array.isArray(parsed)) {
+        if (Array.isArray(parsed) && !models.length) {
           models = normalizeRemoteModels(parsed as Array<string | RemoteModelOption>, undefined, { platform });
+        } else if (Array.isArray(parsed) && configured && missingDshModel && parsed.includes(configured)) {
+          models.push(...normalizeRemoteModels([configured], undefined, { platform }));
         }
       } catch { /* ignore */ }
     }
@@ -1747,7 +1754,7 @@ export class RemoteWorkerChat {
     };
   }
 
-  async list(): Promise<NativeChatSummary[]> {
+  async list(all = false): Promise<NativeChatSummary[]> {
     expireInteractiveTurns(this.db, this.agent.id);
     const rows = this.db.sqlite.prepare(
       `SELECT session_id AS id, title, cwd, updated_at AS updatedAt,
@@ -1755,7 +1762,7 @@ export class RemoteWorkerChat {
        FROM remote_chat_sessions s
        WHERE agent_id = ?
        ORDER BY updated_at DESC
-       LIMIT 100`,
+       LIMIT ${all ? -1 : 100}`,
     ).all(this.agent.id) as Array<{ id: string; title: string; cwd: string; updatedAt: string; busy: number }>;
     return rows.map((row) => ({
       id: row.id,

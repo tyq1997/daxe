@@ -624,8 +624,7 @@ export class SmartPreviewService {
       .map((device) => {
         const compatibility = smartPreviewCompatibility(device);
         const agents = service
-          .listAgentCapabilities(device.id)
-          .filter((agent) => agent.enabled)
+          .listPlanningCapabilities(device.id, teamId, actorId)
           .map((agent) => ({
             agentId: agent.agentId ?? agent.localAgentId,
             localAgentId: agent.localAgentId,

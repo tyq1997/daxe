@@ -156,3 +156,15 @@ test('多次插话保留各轮未同步内容，同文重复输入逐次核对�
   assert.deepEqual(next.messages, full);
   assert.equal(next.remaining.length, 0);
 });
+
+test('长任务额度中断后从结束时间起保留未同步内容，回读分段后不重复', () => {
+  const createdAt = new Date(Date.now() - 20 * 60_000).toISOString();
+  const user = { id: 'u', role: 'user' as const, content: '任务', status: 'done' as const, createdAt };
+  const answer = { id: 'a', role: 'assistant' as const, content: '部分输出', status: 'error' as const,
+    error: '达到上限', createdAt };
+  const first = reconcileTurns([], [{ user, answer, finishedAt: new Date().toISOString() }]);
+  assert.deepEqual(first.messages, [user, answer]);
+  const saved = [user, { ...answer, content: '部分', id: 'a1', status: 'done' as const },
+    { ...answer, content: '输出', id: 'a2' }];
+  assert.deepEqual(reconcileTurns(saved, first.remaining), { messages: saved, remaining: [] });
+});
