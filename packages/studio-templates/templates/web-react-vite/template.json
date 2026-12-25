@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "web-react-vite",
+  "name": "现代官网",
+  "description": "产品展示、品牌官网与落地页",
+  "version": "1.1.0",
+  "projectType": "web",
+  "platforms": ["web"],
+  "adapter": "vite-web",
+  "previewKind": "web",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "status": "published",
+  "category": "landing",
+  "tags": ["react", "vite", "tailwind", "shadcn", "landing"],
+  "author": {
+    "name": "Daxe Studio"
+  },
+  "license": "MIT",
+  "supportsDesignPreset": true,
+  "defaultDesignPresetId": "modern-saas",
+  "variables": [
+    {
+      "key": "projectTitle",
+      "label": "站点标题",
+      "description": "显示在页面导航栏、Hero 区域与浏览器标签页的主标题",
+      "type": "string",
+      "required": true,
+      "defaultValue": "Forma",
+      "placeholder": "例如：星辰云工作台"
+    },
+    {
+      "key": "projectDescription",
+      "label": "站点简介",
+      "description": "用于 Hero 副标题与 meta description 的简要说明",
+      "type": "string",
+      "required": false,
+      "defaultValue": "从灵感到发布，为创意团队打造的数字工作空间。"
+    },
+    {
+      "key": "authorName",
+      "label": "团队 / 作者名",
+      "type": "string",
+      "required": false,
+      "defaultValue": "Forma Studio"
+    },
+    {
+      "key": "layoutStyle",
+      "label": "Hero 布局风格",
+      "type": "select",
+      "required": false,
+      "defaultValue": "split",
+      "options": [
+        { "label": "居中聚焦", "value": "centered" },
+        { "label": "左右分栏", "value": "split" }
+      ]
+    },
+    {
+      "key": "includeFooter",
+      "label": "包含页脚信息",
+      "type": "boolean",
+      "required": false,
+      "defaultValue": true
+    }
+  ],
+  "filesRoot": "files",
+  "ignorePatterns": [],
+  "postScaffoldCommands": [],
+  "declarations": {
+    "dependencies": {
+      "react": "^19.0.0",
+      "react-dom": "^19.0.0",
+      "lucide-react": "^0.475.0",
+      "clsx": "^2.1.1",
+      "tailwind-merge": "^3.0.1",
+      "class-variance-authority": "^0.7.1"
+    },
+    "devDependencies": {
+      "@tailwindcss/vite": "^4.1.0",
+      "@types/react": "^19.0.0",
+      "@types/react-dom": "^19.0.0",
+      "@vitejs/plugin-react": "^4.3.4",
+      "tailwindcss": "^4.1.0",
+      "typescript": "^5.7.2",
+      "vite": "^6.2.0"
+    },
+    "scripts": {
+      "dev": "vite",
+      "build": "vite build",
+      "preview": "vite preview",
+      "typecheck": "tsc --noEmit"
+    }
+  },
+  "minNodeVersion": ">=20.0.0"
+}

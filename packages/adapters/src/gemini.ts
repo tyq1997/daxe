@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { RunEventInput } from '@daex/protocol';
 import { killProcessTree } from './supervisor.ts';
 import type {
@@ -113,19 +113,63 @@ export interface SpawnSpec {
   args: string[];
   /** 始终 false：批处理脚本用 cmd.exe 包一层，不用 Node 的 shell 模式。 */
   shell: false;
+  /** 仅通过 cmd.exe /d /s /c 启动时为 true；直接启动 .exe 或解包后的 node 脚本时为 false。 */
+  windowsVerbatimArguments?: boolean;
 }
 
 /**
- * 构造启动命令：批处理走 `cmd.exe /d /s /c "..."`，其余直接执行。
- * 所有参数都经过 [quoteCmdArg]，prompt 里的 `&`/`|` 不会被当成命令分隔符。
+ * 解包 Windows 上 npm / pnpm 生成的标准 Node `.cmd` shim（如 `codex.cmd`）：
+ * 绕过 `cmd.exe` 8,191 字符的命令行硬上限（直接 `node <entry.js>` 支持 Win32 32,767 字符），
+ * 同时避免不必要的 cmd.exe 子进程与转义限制；非标准批处理或不存在的测试路径回退 `cmd.exe`。
+ */
+function unwrapNpmCmdShim(bin: string): { command: string; entryScript: string } | null {
+  try {
+    if (!existsSync(bin)) return null;
+    const raw = readFileSync(bin, 'utf8');
+    if (raw.length > 8192) return null;
+    const match =
+      /"%_prog%"\s+"%(?:~?dp0)%[\\/]+([^"%\r\n]+\.(?:js|mjs|cjs))"\s+%\*/i.exec(raw) ??
+      /\bnode(?:\.exe)?"?\s+"%(?:~?dp0)%[\\/]+([^"%\r\n]+\.(?:js|mjs|cjs))"\s+%\*/i.exec(raw);
+    if (!match?.[1]) return null;
+    const dir = dirname(bin);
+    const entryScript = join(dir, match[1]);
+    if (!existsSync(entryScript)) return null;
+    const siblingNode = join(dir, 'node.exe');
+    return {
+      command: existsSync(siblingNode) ? siblingNode : 'node',
+      entryScript,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 构造启动命令：优先解包 npm/pnpm 的 Node `.cmd` shim 直接启动（突破 cmd.exe 8191 字符限制），
+ * 其余批处理走 `cmd.exe /d /s /c "..."`，非批处理直接执行。
+ * 所有走 cmd.exe 的参数都经过 [quoteCmdArg]，prompt 里的 `&`/`|` 不会被当成命令分隔符。
  */
 export function buildSpawnSpec(bin: string, args: string[]): SpawnSpec {
   if (!isBatchScript(bin)) {
-    return { command: bin, args, shell: false };
+    return { command: bin, args, shell: false, windowsVerbatimArguments: false };
+  }
+  const unwrapped = unwrapNpmCmdShim(bin);
+  if (unwrapped) {
+    return {
+      command: unwrapped.command,
+      args: [unwrapped.entryScript, ...args],
+      shell: false,
+      windowsVerbatimArguments: false,
+    };
   }
   const inner = [quoteCmdArg(bin), ...args.map(quoteCmdArg)].join(' ');
   const comSpec = process.env['ComSpec'] ?? 'cmd.exe';
-  return { command: comSpec, args: ['/d', '/s', '/c', `"${inner}"`], shell: false };
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${inner}"`],
+    shell: false,
+    windowsVerbatimArguments: true,
+  };
 }
 
 /** 组装 CLI 参数；单测直接断言，避免把参数散落在 spawn 里。 */

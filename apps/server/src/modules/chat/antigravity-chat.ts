@@ -18,6 +18,22 @@ const pending = new Set<string>();
 const processes = new Map<string, Set<number>>();
 const closed = new Map<string, number>();
 
+// agy can defer the response to session/prompt until the entire turn finishes.
+// Report a successful write separately from acceptance by the harness.
+export async function submitAntigravitySteer(
+  send: (onWritten: () => void) => Promise<boolean>,
+  onFailure: (reason: 'rejected' | 'unconfirmed') => void,
+) {
+  let submitted!: () => void;
+  const written = new Promise<'submitted'>(resolve => { submitted = () => resolve('submitted'); });
+  const receipt = send(submitted);
+  const outcome = await Promise.race([written, receipt]);
+  if (outcome === 'submitted') {
+    void receipt.then(ok => { if (!ok) onFailure('rejected'); }, () => onFailure('unconfirmed'));
+  }
+  return outcome;
+}
+
 export function antigravityWorktreeBusy(db: string, agentId: string, cwd: string, since: string) {
   const key = JSON.stringify([db, agentId, cwd]);
   if (processes.get(key)?.size) return true;
@@ -628,11 +644,18 @@ export class AntigravityChat {
         onAccepted: () => emitAccepted(),
         onDelta,
         onTrace,
-        onSteerReady: input.onSteerReady ? (turnId, steer) => input.onSteerReady!(turnId, async (text, media) => {
-          const accepted = await steer(text, media);
-          if (accepted) steeredMessages.push({ id: randomUUID(), role: 'user', content: text,
-            status: 'done', createdAt: new Date().toISOString() });
-          return accepted;
+        onSteerReady: input.onSteerReady ? (turnId, steer) => input.onSteerReady!(turnId, async (text, media, onSubmitted) => {
+          // Preserve send order even when agy completes several prompts in reverse order.
+          const message = { id: randomUUID(), role: 'user' as const, content: text,
+            status: 'done' as const, createdAt: new Date().toISOString() };
+          steeredMessages.push(message);
+          let accepted = false;
+          try {
+            accepted = await steer(text, media, onSubmitted);
+            return accepted;
+          } finally {
+            if (!accepted) steeredMessages.splice(steeredMessages.indexOf(message), 1);
+          }
         }) : undefined,
       };
       const runWithOptions = (turnOptions: typeof options, turnPrompt: string) =>

@@ -4,13 +4,16 @@
   "private": true,
   "type": "module",
   "main": "./dist/server.js",
-  "files": ["dist", "drizzle"],
+  "files": [
+    "dist",
+    "drizzle"
+  ],
   "scripts": {
     "dev": "node src/server.ts",
     "build": "tsc -p tsconfig.json && node scripts/copy-db-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
-    "test": "node src/app.test.ts && node src/db/db.test.ts && node src/db/maintenance.test.ts && node src/config.test.ts && node src/sse.test.ts && node src/modules/usage/usage.test.ts && node src/modules/usage/usage-glue.test.ts && node src/modules/usage/team-budget.test.ts && node src/modules/usage/project-efficiency.test.ts && node src/modules/issues/delivery.test.ts",
+    "test": "node src/app.test.ts && node src/db/db.test.ts && node src/db/maintenance.test.ts && node src/config.test.ts && node src/sse.test.ts && node src/modules/usage/usage.test.ts && node src/modules/usage/usage-glue.test.ts && node src/modules/usage/team-budget.test.ts && node src/modules/usage/project-efficiency.test.ts && node src/modules/issues/delivery.test.ts && node --import tsx --test src/modules/studio/runtime-unit.test.ts && node --import tsx --test src/modules/studio/runtime-integration.test.ts",
     "dev:watch": "node --watch src/server.ts",
     "db:migrate": "node src/db/migrate.ts",
     "db:rollback": "node src/db/migrate.ts --rollback",
@@ -25,16 +28,21 @@
     "@daex/core": "workspace:*",
     "@daex/device-agent": "workspace:*",
     "@daex/protocol": "workspace:*",
+    "@daex/studio-core": "workspace:*",
+    "@daex/studio-templates": "workspace:*",
     "@fastify/websocket": "^11.3.7",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@node-rs/argon2": "^2.2.2",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.8",
+    "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "nodemailer": "^10.6.1",
     "pdf-parse": "^2.4.5",
     "pg": "^8.23.1",
+    "playwright": "1.65.2",
+    "typescript": "^5.6.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -44,8 +52,7 @@
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
     "drizzle-kit": "^0.31.11",
-    "jszip": "^3.10.2",
     "openai": "7.69.0",
-    "typescript": "^5.6.3"
+    "vite": "^6.4.6"
   }
 }

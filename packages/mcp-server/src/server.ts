@@ -1,5 +1,6 @@
 import { DaexClient } from './client.ts';
 import { toToolError, tools, type ToolContext } from './tools.ts';
+import { isMcpRichToolResult } from './tool-result.ts';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -183,7 +184,9 @@ export async function handleMessage(
               ? args['id']
               : undefined;
         try {
-          const result = await tool.handler(args, ctx);
+          const rawResult = await tool.handler(args, ctx);
+          const richResult = isMcpRichToolResult(rawResult);
+          const result = richResult ? rawResult.structuredContent : rawResult;
           const resultRunId =
             candidateRunId ??
             (result &&
@@ -200,7 +203,9 @@ export async function handleMessage(
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+              content: richResult
+                ? rawResult.content
+                : [{ type: 'text', text: JSON.stringify(result, null, 2) }],
               structuredContent: result,
             },
           };

@@ -125,6 +125,19 @@ test('原生会话 Worktree 路由：只读状态、Diff、创建隔离 Worktree
   assert.equal(isAuthorizedChatCwd(cleanWt.path, agentRow, dbPath), true);
   assert.equal(isAuthorizedChatCwd(outside, agentRow, dbPath), false);
 
+  // Registered Daxe Studio project directories (and their subdirectories) are authorized across all native chat providers.
+  const studioDir = join(root, 'studio-project-outside');
+  mkdirSync(join(studioDir, 'src'), { recursive: true });
+  const nowIso = new Date().toISOString();
+  db.sqlite
+    .prepare(
+      'INSERT INTO studio_projects (id, name, workspace_path, project_type, preview_kind, adapter_id, config_summary_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run('studio-proj-1', 'Studio Test', studioDir, 'web', 'web', 'vite-web', '{}', nowIso, nowIso);
+  assert.equal(isAuthorizedChatCwd(studioDir, agentRow, dbPath, db), true);
+  assert.equal(isAuthorizedChatCwd(join(studioDir, 'src'), agentRow, dbPath, db), true);
+  assert.equal(isAuthorizedChatCwd(outside, agentRow, dbPath, db), false);
+
   const createDirty = await app.inject({
     method: 'POST',
     url: '/api/chat/native/agent-wt/worktree',

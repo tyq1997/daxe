@@ -12,6 +12,7 @@ export const DAXE_MCP_ROUTING_SUMMARY = [
   '- 派单运行与轮巡诊断：list_runs、get_run、list_run_events、get_patrol_queue、get_patrol_health。远程 pending 表示待领取。确认用户要求停止后，按精确运行 ID 使用 cancel_run。',
   '- 轮巡管理与阻塞排查：优先用 list_patrol_tasks、get_patrol_status、list_patrol_blockers、list_patrol_logs、resolve_patrol_blocker；具备 settings.update 权限时可用 create_patrol_task、update_patrol_capacity、set_patrol_enabled 新建轮巡、调整并发或启停。',
   '- 知识库与团队/共有记忆：优先用 list_kb_collections、search_kb、get_kb_document、search_team_memory、save_team_memory、search_common_memory。',
+  '- Daxe Studio 建站、导入、部署与视觉验收：用 studio_list_templates、studio_list_projects、studio_create_project、studio_import_project、studio_get_project、studio_delete_project 管理与导入项目；studio_start_preview/studio_stop_preview/studio_get_status 控制预览并用 studio_get_errors 查报错；studio_capture_preview 返回 PNG image content 做肉眼自检；studio_list_annotations/studio_resolve_annotation 核销页面批注；studio_save_project_as_template、studio_build_project 沉淀模板与构建；studio_get_deploy_config/studio_configure_deploy/studio_test_deploy/studio_run_deploy/studio_stop_deploy 管理本地或 SSH 部署服务器；studio_get_repo_status/studio_configure_repo/studio_push_repo 管理代码仓库与一键推送。标准闭环：修改代码 → studio_get_status 等 HMR 就绪 → studio_get_errors 确认 0 错误 → studio_capture_preview 截图肉眼自检排版/白屏 → 如有用户批注则调 studio_resolve_annotation 核销。',
   '- Worker 接入与连通自检：用 get_workspace_info、get_daxe_mcp_guide；Worker 首次接入若可用模型为空，先调 register_agent_models 登记。',
 ].join('\n');
 
@@ -29,6 +30,7 @@ export function buildDaxeClientRoutingRule(): string {
     '- **智能体查询与派单**：先用 `list_agents`、`list_agent_models` 查询，需要执行时用 `dispatch_issue_to_agent` 派单，并用 `get_dispatch_status` 核对状态（避免重复派单）。',
     '- **轮巡管理与阻塞排查**：使用 `list_patrol_tasks`、`get_patrol_status`、`list_patrol_blockers`、`list_patrol_logs`、`resolve_patrol_blocker`；具备 `settings.update` 权限时可使用 `create_patrol_task`、`update_patrol_capacity`、`set_patrol_enabled`。',
     '- **知识库与团队/共有记忆**：使用 `list_kb_collections`、`search_kb`、`get_kb_document`、`search_team_memory`、`save_team_memory`、`search_common_memory`。',
+    '- **Daxe Studio 建站、导入、部署与代码仓库**：使用 `studio_list_templates`、`studio_list_projects`、`studio_create_project`、`studio_import_project`、`studio_get_project`、`studio_delete_project`、`studio_save_project_as_template`、`studio_check_env`、`studio_start_preview`、`studio_stop_preview`、`studio_get_status`、`studio_get_errors`、`studio_capture_preview`、`studio_list_annotations`、`studio_resolve_annotation`、`studio_build_project`、`studio_get_deploy_config`、`studio_configure_deploy`、`studio_test_deploy`、`studio_run_deploy`、`studio_stop_deploy`、`studio_get_repo_status`、`studio_configure_repo`、`studio_push_repo`。修改代码后必须按标准闭环验收：`studio_get_status` 等 HMR 就绪 → `studio_get_errors` 确认 0 错误 → `studio_capture_preview` 截图肉眼自检排版/白屏 → 有用户批注时调用 `studio_resolve_annotation` 核销。',
     '- **不确定参数或详细规范时**：先读取对应工具 schema、MCP `instructions` 或调用 `get_daxe_mcp_guide`。',
     DAXE_MCP_ROUTING_RULE_END,
   ].join('\n');
@@ -60,6 +62,7 @@ export function buildDaxeClientSkillMd(schemaHint = '对应工具 schema 或 `ge
     '| 轮巡操作 | `rename_patrol`、`set_patrol_archived`、`run_patrol_blocker_action`、`cancel_patrol_execution`、`stop_failed_patrol_review` | 需 settings.update。按建议动作重试，确认超时的独立复核才可按 turnId 停止。恢复归档后保持暂停 |',
     '| 轮巡管理与阻塞处理 | `list_patrol_tasks`、`get_patrol_status`、`list_patrol_blockers`、`list_patrol_logs`、`resolve_patrol_blocker`、`create_patrol_task`、`update_patrol_capacity`、`set_patrol_enabled` | 建轮巡/调并发/启停/解阻塞需 `settings.update` 权限；先查 `list_patrol_blockers` 再处理并核对日志 |',
     '| 知识库与记忆 | `list_kb_collections`、`search_kb`、`get_kb_document`、`search_team_memory`、`save_team_memory`、`search_common_memory` | 查规范、业务背景或沉淀共识 |',
+    '| Daxe Studio 建站、导入、部署与仓库 | `studio_list_templates`、`studio_list_projects`、`studio_create_project`、`studio_import_project`、`studio_get_project`、`studio_delete_project`、`studio_start_preview`、`studio_get_status`、`studio_get_errors`、`studio_capture_preview`、`studio_list_annotations`、`studio_resolve_annotation`、`studio_build_project`、`studio_get_deploy_config`、`studio_configure_deploy`、`studio_test_deploy`、`studio_run_deploy`、`studio_stop_deploy`、`studio_get_repo_status`、`studio_configure_repo`、`studio_push_repo` | 导入本地项目用 `studio_import_project`；绑定服务器与仓库用 `studio_configure_deploy`/`studio_configure_repo`；修改代码 → `studio_get_status` → `studio_get_errors` → `studio_capture_preview` → `studio_resolve_annotation` |',
     '| Worker 领单与自检 | `list_agent_models`、`register_agent_models`、`claim_issue`、`renew_issue_lease`、`report_issue_result` | Worker 首次接入若 models 为空，需先调用 `register_agent_models` |',
     '',
     '完整规范见 MCP `instructions` 或调用 `get_daxe_mcp_guide`。',
@@ -86,6 +89,9 @@ export function buildDaxeIntentHint(query: string): string {
   }
   if (/知识库|团队记忆|共有记忆|个人记忆|mcp\s*说明/i.test(query)) {
     hints.push('检测到知识库/记忆查询需求：优先调用 Daxe MCP 的 search_kb、get_kb_document、search_team_memory、search_common_memory 或 get_daxe_mcp_guide。');
+  }
+  if (/Daxe\s*Studio|studio|建站|视觉验收|截图|页面批注|预览/i.test(query)) {
+    hints.push('检测到 Studio 建站/视觉验收需求：优先调用 Daxe MCP 的 studio_* 工具；修改代码后按「studio_get_status 等 HMR 就绪 → studio_get_errors 确认 0 错误 → studio_capture_preview 截图肉眼自检 → studio_resolve_annotation 核销批注」闭环验收。');
   }
   if (/新建事项|拆.?事项|建单|里程碑|看板|issue/i.test(query)) {
     hints.push('检测到事项/规划需求：优先调用 Daxe MCP 的 search_issues、list_projects、create_milestone、create_issue、add_issue_relation。');
@@ -115,6 +121,7 @@ export const DAXE_MCP_GUIDE = {
     'Antigravity 在添加智能体时选择 Antigravity（agy）。Windows 本机探测先查 PATH，再查 %LOCALAPPDATA%/agy/bin/agy.exe。用新建的 CLI 会话验证授权。',
     'Antigravity CLI 使用原生 Streamable HTTP。向 /api/mcp/connections 申请对应作用域的连接后，执行返回的客户端注册命令。手动设置时，把 headers 中的占位符换成本机凭据，配置可保存在 ~/.gemini/config/mcp_config.json。重新加载后，用 tools/list 和 get_daxe_mcp_guide 核对连接。',
     '工具覆盖事项、关系、评论、团队标签、项目、里程碑、周期、智能体、文档和共享记忆。连接后调用 tools/list 可查看已授权的实际工具。',
+    'Daxe Studio 工具已注册（共 38 个）：studio_list_templates、studio_list_projects、studio_create_project、studio_import_project、studio_get_project、studio_delete_project、studio_save_project_as_template、studio_check_env、studio_start_preview、studio_stop_preview、studio_get_status、studio_get_errors、studio_capture_preview、studio_list_annotations、studio_resolve_annotation、studio_build_project、studio_get_deploy_config、studio_configure_deploy、studio_test_deploy、studio_run_deploy、studio_stop_deploy、studio_get_repo_status、studio_configure_repo、studio_push_repo、studio_get_database_config、studio_configure_database、studio_test_database、studio_init_test_database、studio_list_database_tables、studio_prepare_database_confirm、studio_query_database_rows、studio_insert_database_row、studio_update_database_row、studio_delete_database_row、studio_execute_database_sql、studio_list_database_backups、studio_backup_database、studio_delete_database_backup。标准视觉验收闭环：修改代码 → studio_get_status 等 HMR 就绪 → studio_get_errors 确认 0 错误 → studio_capture_preview 截图肉眼自检排版/白屏 → 如有用户批注则调 studio_resolve_annotation 核销。写工具执行前走 mcp-policy 确认门禁；数据库增删改查/SQL 均需先调 studio_prepare_database_confirm 完成二次验证。',
     DAXE_DELEGATION_GUIDE,
     '自动派单（轮巡）默认每 10 分钟扫描一次；有事项在执行或审核时自动缩短到 5 分钟，全部空闲时回落到 30 分钟。默认不开启自动审核，交付提交直接合并；需要审核时在「自动派单 › 审核方式」里指定智能体。',
     '已授权的连接可在「MCP 连接」中测试、重新授权或撤销。连接凭据保存在客户端授权配置中，请勿放入对话、代码库或记忆库。',

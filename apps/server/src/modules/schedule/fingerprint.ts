@@ -36,7 +36,7 @@ export function issueContentVersion(
     .all(issue.id) as Array<{ label_id: string }>)
     .map((row) => row.label_id).join(',');
   const relations = (sqlite.prepare(
-    'SELECT type, related_issue_id FROM issue_relations WHERE issue_id = ? ORDER BY type, related_issue_id',
+    'SELECT type, related_issue_id FROM issue_relations WHERE issue_id = ? AND deleted_at IS NULL ORDER BY type, related_issue_id',
   ).all(issue.id) as Array<{ type: string; related_issue_id: string }>)
     .map((row) => `${row.type}:${row.related_issue_id}`).join(',');
   const activity = sqlite.prepare(

@@ -13,7 +13,7 @@ import {
 import { effectiveScope, parseRoute, workspaceHref } from '../navigation/routes.ts';
 import { readCurrentTeam, TEAM_CHANGED_EVENT } from '../teams/team-context.ts';
 import { ACCESS_TOKEN_KEY, createSharedTokenStorage } from '../auth/session.ts';
-import { createApiClient } from '../../lib/api.ts';
+import { createApiClient, defaultToken } from '../../lib/api.ts';
 import type { SidebarTeamItem } from '../../components/layout/shell.ts';
 
 /** 搜索输入到发请求的防抖；太短会把每次按键都打到 /api/search。 */
@@ -148,9 +148,11 @@ function navigate(hash: string): void {
 }
 
 function loadTeams(): Promise<SidebarTeamItem[]> {
+  const bearer = createSharedTokenStorage().getItem(ACCESS_TOKEN_KEY);
+  if (!bearer && !defaultToken()) return Promise.resolve([]);
   return createApiClient({
     onError: () => {},
-    bearerToken: () => createSharedTokenStorage().getItem(ACCESS_TOKEN_KEY),
+    bearerToken: () => bearer,
   })
     .get<{ items?: SidebarTeamItem[] }>('/api/teams')
     .then((body) => body.items ?? [])

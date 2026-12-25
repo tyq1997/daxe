@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { DaexApiError, type DaexClient } from './client.ts';
 import { kbTools } from './kb.ts';
+import { studioTools } from './studio.ts';
+
+// 工具入参异常统一返回中文 Zod 提示（MCP 面向智能体与用户，不暴露英文默认文案）。
+z.config(z.locales.zhCN());
 
 export interface ToolContext {
   client: DaexClient;
@@ -231,6 +235,7 @@ export const tools: McpTool[] = [
   tool('list_projects', '列出项目（含进度/里程碑数）', {}, [], schemas.list_projects, (_input, { client }) =>
     client.request('/api/projects')),
   ...kbTools,
+  ...studioTools,
 ];
 
 export interface ToolErrorPayload {

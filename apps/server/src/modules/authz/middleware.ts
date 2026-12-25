@@ -93,6 +93,7 @@ export function installAclHook(
     // TAN-11118：论坛是全局社区数据，不按团队隔离；角色由 forum/access.ts 在路由内校验。
     if (path.startsWith('/api/forum')) return;
     if (path === '/api/feedback') return; // 跨团队产品反馈，路由验证账号
+    if (path === '/api/notifications' || path.startsWith('/api/notifications/')) return; // 账号级通知路由自行校验 JWT，不要求先选择团队
     // 视图按目标视图所属团队/范围自行授权：个人与工作区视图在没有 x-daex-team 时也必须可用。
     // 路由会验证 JWT 会话，不能用「无团队头」绕过身份校验。
     if (path.startsWith('/api/views')) return;
@@ -148,6 +149,15 @@ export function installAclHook(
     if (read && path === '/api/issue-subscriptions') return;
     if (path === '/api/initiatives' || path.startsWith('/api/initiatives/')) return;
     if (read && path === '/api/issues') return;
+    // TAN-11264：Studio 工作台路由（模板/风格/环境检测/脚手架/本地导入/预览会话）属于本机工作区能力，
+    // 未加入或未选中团队的 JWT 登录用户也可使用；若显式携带 x-daex-team 则校验团队成员关系，
+    // 关联/创建 Daxe 项目时由 Studio 路由按成员权限校验。
+    if (path === '/api/studio' || path.startsWith('/api/studio/')) {
+      if (team && !resolveRole(deps.db(), team, actor)) {
+        throw appError('FORBIDDEN', '不是该团队成员');
+      }
+      return;
+    }
     const matchedRoute = request.routeOptions.url;
     const target = classifyRoute(request.method, request.url, matchedRoute);
     if (desktop) {

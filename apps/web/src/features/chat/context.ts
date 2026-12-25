@@ -9,7 +9,13 @@
  * 纯函数 + 一个可选的 React chips 组件；不依赖具体路由实现，便于单测。
  */
 
-export type ContextKind = 'selection' | 'view' | 'filters' | 'recent';
+export type ContextKind =
+  | 'selection'
+  | 'view'
+  | 'filters'
+  | 'recent'
+  | 'studio_element'
+  | 'studio_error';
 
 function omit<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K> {
   const copy = { ...value };
@@ -18,12 +24,39 @@ function omit<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K>
 }
 
 export interface ContextSelection {
-  type: 'issue' | 'project';
+  type: 'issue' | 'project' | 'studio_element' | 'studio_error';
   id: string;
   identifier?: string;
   title?: string;
   /** 正文（描述/评论）；隐私开关关闭时会被丢弃。 */
   body?: string;
+}
+
+export interface StudioElementContextItem {
+  id: string;
+  componentName?: string;
+  tagName: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  elementPath: string;
+  textPreview?: string;
+  componentStack?: readonly string[];
+  computedStyle?: Readonly<Record<string, string>>;
+  route?: string;
+  screenshotAssetId?: string;
+  screenshotDataUrl?: string;
+}
+
+export interface StudioErrorContextItem {
+  id: string;
+  source: string;
+  severity?: 'error' | 'warning' | 'info';
+  message: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  stack?: string;
 }
 
 export interface RecentItem {
@@ -39,6 +72,8 @@ export interface ChatContext {
   view?: { name?: string; groupBy?: string; sortBy?: string };
   filters?: Record<string, unknown>;
   selection?: ContextSelection;
+  studioElements?: StudioElementContextItem[];
+  studioErrors?: StudioErrorContextItem[];
   recent: RecentItem[];
   privacy: { includeBodies: boolean };
   /** 裁剪信息（由 trimContext 填充）。 */
@@ -53,6 +88,8 @@ export interface CollectInput {
   view?: ChatContext['view'];
   filters?: Record<string, unknown>;
   selection?: ContextSelection | null;
+  studioElements?: readonly StudioElementContextItem[];
+  studioErrors?: readonly StudioErrorContextItem[];
   recent?: RecentItem[];
   privacy?: { includeBodies?: boolean };
 }
@@ -138,6 +175,12 @@ export function collectChatContext(input: CollectInput = {}): ChatContext {
     ...(input.view ?? viewFromParams(params) ? { view: input.view ?? viewFromParams(params) } : {}),
     ...(input.filters ?? filtersFromParams(params) ? { filters: input.filters ?? filtersFromParams(params) } : {}),
     ...(selection ? { selection } : {}),
+    ...(input.studioElements && input.studioElements.length > 0
+      ? { studioElements: input.studioElements.slice(0, 12) }
+      : {}),
+    ...(input.studioErrors && input.studioErrors.length > 0
+      ? { studioErrors: input.studioErrors.slice(0, 12) }
+      : {}),
     recent: (input.recent ?? []).slice(0, 8),
     privacy: { includeBodies },
   };
@@ -155,10 +198,44 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk + other / 4);
 }
 
+function shortFileName(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function formatStudioElementForPrompt(el: StudioElementContextItem): string {
+  const loc = el.file ? `${el.file}${el.line ? `:${el.line}` : ''}${el.column ? `:${el.column}` : ''}` : '';
+  const parts = [
+    `[Studio 元素] ${el.componentName ? `${el.componentName} (<${el.tagName}>)` : `<${el.tagName}>`}`,
+    loc ? `源码位置：${loc}` : '',
+    `DOM 路径：${el.elementPath}`,
+    el.componentStack && el.componentStack.length > 0 ? `组件栈：${el.componentStack.join(' > ')}` : '',
+    el.textPreview ? `文本片段：${el.textPreview}` : '',
+    el.computedStyle && Object.keys(el.computedStyle).length > 0
+      ? `计算样式：${JSON.stringify(el.computedStyle)}`
+      : '',
+    el.screenshotAssetId ? `元素局部截图资产：${el.screenshotAssetId}` : '',
+  ].filter(Boolean);
+  return parts.join('\n');
+}
+
+function formatStudioErrorForPrompt(err: StudioErrorContextItem): string {
+  const loc = err.file ? `${err.file}${err.line ? `:${err.line}` : ''}${err.column ? `:${err.column}` : ''}` : '';
+  return [
+    `[Studio 报错/${err.source}]${loc ? ` (${loc})` : ''} ${err.message}`,
+    err.stack ? `堆栈：${err.stack}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 function contextText(context: ChatContext): string {
   return [
     context.route,
     context.selection ? `${context.selection.identifier ?? context.selection.id} ${context.selection.title ?? ''} ${context.selection.body ?? ''}` : '',
+    ...(context.studioElements ?? []).map(formatStudioElementForPrompt),
+    ...(context.studioErrors ?? []).map(formatStudioErrorForPrompt),
     context.view ? JSON.stringify(context.view) : '',
     context.filters ? JSON.stringify(context.filters) : '',
     ...context.recent.map((item) => `${item.kind}:${item.id}:${item.title}`),
@@ -170,11 +247,17 @@ function dropRecent(context: ChatContext, from: number): ChatContext {
 }
 
 /**
- * 按预算裁剪：selection 保留；filters/view 可被丢弃；recent 从尾部逐条丢弃。
+ * 按预算裁剪：selection 保留；filters/view 可被丢弃；recent 从尾部逐条丢弃；
+ * 若仍超预算，依次裁剪 studio_error 堆栈/尾部项、studio_element 样式详情/尾部项与 selection.body。
  * 返回的 context.budget 标明是否裁剪、被丢弃的类别与估算 token。
  */
 export function trimContext(context: ChatContext, maxTokens = 600): ChatContext {
-  let current = { ...context, recent: [...context.recent] };
+  let current: ChatContext = {
+    ...context,
+    recent: [...context.recent],
+    ...(context.studioElements ? { studioElements: context.studioElements.map((e) => ({ ...e })) } : {}),
+    ...(context.studioErrors ? { studioErrors: context.studioErrors.map((e) => ({ ...e })) } : {}),
+  };
   const dropped = new Set<ContextKind>();
   let tokens = estimateTokens(contextText(current));
   if (tokens <= maxTokens) {
@@ -199,7 +282,56 @@ export function trimContext(context: ChatContext, maxTokens = 600): ChatContext 
     dropped.add('view');
     tokens = estimateTokens(contextText(current));
   }
-  // 4) 最后仍超：截断 selection.body
+  // 4) studioErrors：先剥离 stack，再从尾部逐条丢弃
+  if (tokens > maxTokens && current.studioErrors && current.studioErrors.length > 0) {
+    let stripped = false;
+    current = {
+      ...current,
+      studioErrors: current.studioErrors.map((err) => {
+        if (err.stack) {
+          stripped = true;
+          return omit(err, 'stack');
+        }
+        return err;
+      }),
+    };
+    if (stripped) {
+      dropped.add('studio_error');
+      tokens = estimateTokens(contextText(current));
+    }
+    while (tokens > maxTokens && current.studioErrors && current.studioErrors.length > 0) {
+      const next = current.studioErrors.slice(0, -1);
+      current = next.length > 0 ? { ...current, studioErrors: next } : omit(current, 'studioErrors');
+      dropped.add('studio_error');
+      tokens = estimateTokens(contextText(current));
+    }
+  }
+  // 5) studioElements：先精简 computedStyle / textPreview，再从尾部逐条丢弃
+  if (tokens > maxTokens && current.studioElements && current.studioElements.length > 0) {
+    let compacted = false;
+    current = {
+      ...current,
+      studioElements: current.studioElements.map((el) => {
+        if (el.computedStyle || el.textPreview) {
+          compacted = true;
+          const base = omit(omit(el, 'computedStyle'), 'textPreview');
+          return base;
+        }
+        return el;
+      }),
+    };
+    if (compacted) {
+      dropped.add('studio_element');
+      tokens = estimateTokens(contextText(current));
+    }
+    while (tokens > maxTokens && current.studioElements && current.studioElements.length > 0) {
+      const next = current.studioElements.slice(0, -1);
+      current = next.length > 0 ? { ...current, studioElements: next } : omit(current, 'studioElements');
+      dropped.add('studio_element');
+      tokens = estimateTokens(contextText(current));
+    }
+  }
+  // 6) 最后仍超：截断 selection.body
   if (tokens > maxTokens && current.selection?.body) {
     const overflow = (tokens - maxTokens) * 4;
     const keep = Math.max(0, current.selection.body.length - overflow);
@@ -220,6 +352,7 @@ export interface ContextChip {
   id: string;
   kind: ContextKind;
   label: string;
+  thumbnailUrl?: string;
 }
 
 const KIND_LABEL: Record<ContextKind, string> = {
@@ -227,6 +360,8 @@ const KIND_LABEL: Record<ContextKind, string> = {
   view: '视图',
   filters: '筛选',
   recent: '最近',
+  studio_element: '元素',
+  studio_error: '报错',
 };
 
 export function contextChips(context: ChatContext): ContextChip[] {
@@ -238,6 +373,32 @@ export function contextChips(context: ChatContext): ContextChip[] {
       label: `${KIND_LABEL.selection} ${context.selection.identifier ?? context.selection.id}${
         context.selection.title ? ` · ${context.selection.title}` : ''
       }`,
+    });
+  }
+  for (const el of context.studioElements ?? []) {
+    const comp = el.componentName || `<${el.tagName}>`;
+    const loc = el.file
+      ? `${shortFileName(el.file)}${el.line ? `:${el.line}` : ''}`
+      : el.elementPath.length > 36
+        ? `${el.elementPath.slice(0, 35)}…`
+        : el.elementPath;
+    chips.push({
+      id: `studio_element:${el.id}`,
+      kind: 'studio_element',
+      label: `${comp} · ${loc}`,
+      ...(el.screenshotDataUrl ? { thumbnailUrl: el.screenshotDataUrl } : {}),
+    });
+  }
+  for (const err of context.studioErrors ?? []) {
+    const loc = err.file
+      ? `${shortFileName(err.file)}${err.line ? `:${err.line}` : ''}`
+      : err.message.length > 32
+        ? `${err.message.slice(0, 31)}…`
+        : err.message;
+    chips.push({
+      id: `studio_error:${err.id}`,
+      kind: 'studio_error',
+      label: `⚠ ${err.source} · ${loc}`,
     });
   }
   if (context.view?.name || context.view?.groupBy) {
@@ -264,6 +425,26 @@ export function contextChips(context: ChatContext): ContextChip[] {
 
 /** 移除某个 chip 对应的上下文。 */
 export function removeContextItem(context: ChatContext, chipId: string): ChatContext {
+  if (chipId === 'studio_element') {
+    return omit(context, 'studioElements');
+  }
+  if (chipId.startsWith('studio_element:')) {
+    const targetId = chipId.slice('studio_element:'.length);
+    const remaining = (context.studioElements ?? []).filter((item) => item.id !== targetId);
+    return remaining.length > 0
+      ? { ...context, studioElements: remaining }
+      : omit(context, 'studioElements');
+  }
+  if (chipId === 'studio_error') {
+    return omit(context, 'studioErrors');
+  }
+  if (chipId.startsWith('studio_error:')) {
+    const targetId = chipId.slice('studio_error:'.length);
+    const remaining = (context.studioErrors ?? []).filter((item) => item.id !== targetId);
+    return remaining.length > 0
+      ? { ...context, studioErrors: remaining }
+      : omit(context, 'studioErrors');
+  }
   switch (chipId) {
     case 'selection': {
       return omit(context, 'selection');
@@ -307,12 +488,24 @@ export function savePrivacy(storage: PrivacyStore | null, includeBodies: boolean
 export function contextToPromptText(context: ChatContext): string {
   const lines: string[] = [`当前页面：${context.route}`];
   if (context.selection) {
+    const labelMap: Record<ContextSelection['type'], string> = {
+      issue: ' 事项',
+      project: '项目',
+      studio_element: '页面元素',
+      studio_error: '运行报错',
+    };
     lines.push(
-      `当前${context.selection.type === 'issue' ? ' 事项' : '项目'}：${context.selection.identifier ?? context.selection.id}${
+      `当前${labelMap[context.selection.type]}：${context.selection.identifier ?? context.selection.id}${
         context.selection.title ? `（${context.selection.title}）` : ''
       }`,
     );
     if (context.selection.body) lines.push(`正文：${context.selection.body}`);
+  }
+  for (const el of context.studioElements ?? []) {
+    lines.push(formatStudioElementForPrompt(el));
+  }
+  for (const err of context.studioErrors ?? []) {
+    lines.push(formatStudioErrorForPrompt(err));
   }
   if (context.view) lines.push(`视图：${JSON.stringify(context.view)}`);
   if (context.filters) lines.push(`筛选：${JSON.stringify(context.filters)}`);

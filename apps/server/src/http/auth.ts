@@ -54,6 +54,16 @@ export function registerAuth(app: FastifyInstance, config: AppConfig): void {
     }
     // AND-15：云端会话只接受用户 JWT（手机无本地单租户绕过），路由内校验团队与设备。
     if (request.url.startsWith('/api/chat/cloud/')) return;
+    // AND-13：消息通知写接口（标记已读/全部已读）自行校验用户 Bearer JWT。
+    if (
+      (request.url === '/api/notifications' ||
+        request.url.startsWith('/api/notifications/') ||
+        request.url.startsWith('/api/notifications?')) &&
+      typeof request.headers.authorization === 'string' &&
+      /^Bearer\s+\S+$/i.test(request.headers.authorization)
+    ) {
+      return;
+    }
     // 摘要上传由路由验证配对设备令牌、账号及团队，不能使用本地管理令牌代替。
     if (request.method === 'POST' && request.routeOptions.url === '/api/automation/patrol-desktop') return;
     // The mobile endpoint checks the bearer, team permission and paired device owner itself.

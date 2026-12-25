@@ -171,6 +171,10 @@ export class PatrolExecution {
 
   private profileOptions(agent: Agent, accountProfileId?: string) {
     if (!accountProfileId) return {};
+    // Antigravity CLI（agy）与桌面端共用系统凭据库（Windows Credential Manager）及真实 USERPROFILE
+    // 下的 ~/.gemini/antigravity-cli/brain；与普通会话（chat-accounts.ts）保持一致，绝不把 HOME/USERPROFILE
+    // 重定向到空的隔离 profile 目录，否则换号登录后 agy 会报 Please sign in 且无法续跑原会话。
+    if (agent.adapterType === 'antigravity') return {};
     try {
       const resolved = resolveAccountProfileRuntime(
         this.db,
@@ -236,14 +240,18 @@ export class PatrolExecution {
       .map(m => ({ at: m.createdAt, text: m.content, status: m.status }));
   }
 
-  async sessionBusy(agent: Agent, sessionId: string, accountProfileId?: string): Promise<boolean | undefined> {
-    const provider = nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
+  async sessionBusy(agent: Agent, sessionId: string, accountProfileId?: string, directory?: string): Promise<boolean | undefined> {
+    const provider = directory && agent.adapterType !== 'workbuddy'
+      ? this.provider(agent, directory, accountProfileId)
+      : nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
     return provider ? (await provider.read(sessionId)).busy : undefined;
   }
 
   /** 读取忙碌状态和最后一条消息时间，用来识别“只有心跳、没有新消息”的假活跃。 */
-  async sessionActivity(agent: Agent, sessionId: string, accountProfileId?: string): Promise<SessionProbeState | undefined> {
-    const provider = nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
+  async sessionActivity(agent: Agent, sessionId: string, accountProfileId?: string, directory?: string): Promise<SessionProbeState | undefined> {
+    const provider = directory && agent.adapterType !== 'workbuddy'
+      ? this.provider(agent, directory, accountProfileId)
+      : nativeChatProvider(this.db, agent, this.env, this.profileOptions(agent, accountProfileId));
     if (!provider) return undefined;
     const snapshot = await provider.read(sessionId);
     const replies = snapshot.messages.filter(({ role, content }) => role === 'assistant' && content.trim());

@@ -299,7 +299,15 @@ export function registerAccountRelayRoutes(
       const { id } = IdParamsSchema.parse(request.params);
       const existing = profiles().get(id);
       authorize(request, existing.teamId, 'settings.update');
-      return reply.send(profiles().update(id, request.body ?? {}, { allowCrossTeamAgent: desktop }));
+      const updated = profiles().update(id, request.body ?? {}, { allowCrossTeamAgent: desktop });
+      if (
+        updated.profileDir !== existing.profileDir ||
+        updated.billingType !== existing.billingType ||
+        updated.provider !== existing.provider
+      ) {
+        clearProfileUsageCache(id, deps.profilesRoot());
+      }
+      return reply.send(updated);
     } catch (error) {
       return sendError(reply, error);
     }
@@ -311,6 +319,7 @@ export function registerAccountRelayRoutes(
       const existing = profiles().get(id);
       authorize(request, existing.teamId, 'settings.update');
       profiles().remove(id);
+      clearProfileUsageCache(id, deps.profilesRoot());
       return reply.send({ ok: true, id });
     } catch (error) {
       return sendError(reply, error);
@@ -345,7 +354,9 @@ export function registerAccountRelayRoutes(
       const existing = profiles().get(id);
       authorize(request, existing.teamId, 'settings.update');
       const body = request.body === undefined || request.body === null ? {} : request.body;
-      return reply.send(profiles().resetState(id, body));
+      const reset = profiles().resetState(id, body);
+      clearProfileUsageCache(id, deps.profilesRoot());
+      return reply.send(reset);
     } catch (error) {
       return sendError(reply, error);
     }
@@ -484,10 +495,10 @@ export function registerAccountRelayRoutes(
         exitedEarly = true;
         if (isAntigravity && code === 0) {
           void snapshotCurrentAntigravityAccount(resolvedDir)
-            .then(() => clearProfileUsageCache())
+            .then(() => clearProfileUsageCache(undefined, deps.profilesRoot()))
             .catch(() => {});
         } else if (code === 0) {
-          clearProfileUsageCache(id);
+          clearProfileUsageCache(id, deps.profilesRoot());
         }
       });
 
@@ -537,7 +548,7 @@ export function registerAccountRelayRoutes(
       authorize(request, existing.teamId, 'settings.update');
       const init = profiles().initDirectory(id);
       const meta = await snapshotCurrentAntigravityAccount(init.profileDir);
-      clearProfileUsageCache();
+      clearProfileUsageCache(undefined, deps.profilesRoot());
       return reply.send({ ok: true, ...meta });
     } catch (error) {
       return sendError(reply, error);
@@ -551,7 +562,7 @@ export function registerAccountRelayRoutes(
       authorize(request, existing.teamId, 'settings.update');
       const init = profiles().initDirectory(id);
       const meta = await activateAntigravityAccount(init.profileDir);
-      clearProfileUsageCache();
+      clearProfileUsageCache(undefined, deps.profilesRoot());
       return reply.send({ ok: true, ...meta });
     } catch (error) {
       return sendError(reply, error);

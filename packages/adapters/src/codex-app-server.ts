@@ -150,7 +150,7 @@ function assistantText(...values: unknown[]): string | undefined {
 }
 
 export interface CodexAppServerChannelOptions {
-  write: (line: string) => void;
+  write: (line: string, onWritten?: () => void) => void;
   onNotification?: (message: CodexAppServerMessage) => void;
   onServerRequest?: (
     message: CodexAppServerMessage,
@@ -182,6 +182,7 @@ export class CodexAppServerChannel {
     method: string,
     params: JsonRecord = {},
     timeoutMs = this.options.requestTimeoutMs ?? 30_000,
+    onWritten?: () => void,
   ): Promise<CodexAppServerMessage> {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId++;
@@ -203,7 +204,7 @@ export class CodexAppServerChannel {
         };
       }
       this.pending.set(id, pending);
-      this.write(codexAppServerRequest(id, method, params));
+      this.write(codexAppServerRequest(id, method, params), onWritten);
     });
   }
 
@@ -243,9 +244,9 @@ export class CodexAppServerChannel {
     this.pending.clear();
   }
 
-  private write(message: CodexAppServerMessage): void {
+  private write(message: CodexAppServerMessage, onWritten?: () => void): void {
     if (this.closedError) throw this.closedError;
-    this.options.write(`${JSON.stringify(message)}\n`);
+    this.options.write(`${JSON.stringify(message)}\n`, onWritten);
   }
 
   private handle(message: CodexAppServerMessage): void {

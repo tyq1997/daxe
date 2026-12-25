@@ -63,7 +63,7 @@ export async function chatAccounts(deps: Dependencies, agent: AgentRecord, refre
       usage: { checkedAt: state.updatedAt, note, ...usage, loggedIn: true } }];
   }
   const { root, profiles } = pool(deps, agent);
-  const activeEmail = platform === 'antigravity' && profiles.length ? await getActiveAntigravityEmail() : undefined;
+  const activeEmail = platform === 'antigravity' && profiles.length ? await getActiveAntigravityEmail({ force: refresh }) : undefined;
   let remaining = profiles.length;
   const tasks = profiles.map(async (profile): Promise<Choice | undefined> => {
     if (selected && selected !== profile.id) return;
@@ -74,7 +74,7 @@ export async function chatAccounts(deps: Dependencies, agent: AgentRecord, refre
       if (billingType === 'api_key') {
         if (platform === 'antigravity' || !profileKey(deps.vault, id)) return;
       } else if (!hasProfileLogin(dir, platform)) {
-        clearProfileUsageCache(id);
+        clearProfileUsageCache(id, root);
         return;
       }
       const usage = await probeProfileUsage(root, profile, platform, { forceRefresh: refresh, activeEmail });
@@ -139,7 +139,7 @@ export async function requireChatAccount(deps: Dependencies, agent: AgentRecord,
   } else if (platform === 'antigravity') {
     const email = readAntigravityVaultMeta(dir)?.email.toLowerCase();
     if (!email) throw appError('CONFLICT', addAccount);
-    if ((await getActiveAntigravityEmail())?.toLowerCase() !== email) {
+    if ((await getActiveAntigravityEmail({ force: true }))?.toLowerCase() !== email) {
       throw appError('CONFLICT', 'AntiGravity 当前登录账号已变化，请在账号管理中确认后刷新。');
     }
   } else if (platform === 'claude') env['CLAUDE_CONFIG_DIR'] = dir;
@@ -177,7 +177,7 @@ export function profileThreads(db: DbHandle, agent: AgentRecord, all = false) {
   const rows = threadStore(db).prepare('SELECT s.session_id AS id,s.title,s.cwd,s.updated_at AS updatedAt,s.profile_id AS accountProfileId ' +
     'FROM native_codex_profiles s JOIN agent_account_profiles p ON p.id=s.profile_id AND p.agent_id=s.agent_id ' +
     'WHERE s.agent_id=? ORDER BY s.updated_at DESC LIMIT ?').all(agent.id, all ? -1 : 100) as (NativeChatSummary & { accountProfileId: string })[];
-  return rows.filter((row) => isAuthorizedChatCwd(row.cwd, agent, db.path));
+  return rows.filter((row) => isAuthorizedChatCwd(row.cwd, agent, db.path, db));
 }
 
 export function codexProfileForThread(db: DbHandle, agent: AgentRecord, id?: string) {

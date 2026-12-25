@@ -96,7 +96,7 @@ async function runDshSession(options: DshChatSettingsOptions, existingId: string
   const handshakeMs = dshHandshakeMs();
   const child = spawn(spec.command, spec.args, {
     cwd: options.cwd, env: options.env, stdio: 'pipe', windowsHide: true,
-    windowsVerbatimArguments: spec.command !== binary, detached: process.platform !== 'win32',
+    windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments), detached: process.platform !== 'win32',
   });
   let sessionId: string | undefined;
   let prompting = false;

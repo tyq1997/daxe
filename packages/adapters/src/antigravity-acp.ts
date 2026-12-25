@@ -28,7 +28,7 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
   const pendingSteers = new Set<Promise<boolean>>();
   let steerEcho: { text: string; received: string; accept: () => void } | undefined;
   return withNativeAcp({ name: 'Antigravity', command: plan.command, args: plan.args, cwd: options.cwd, env,
-    windowsVerbatimArguments: plan.command !== binary,
+    windowsVerbatimArguments: Boolean(plan.windowsVerbatimArguments),
     onProcess: options.onProcess },
     (channel) => ({
       onServerRequest: message => {
@@ -119,16 +119,22 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
       });
       turn.signal.throwIfAborted();
       prompting = true;
-      turn.onSteerReady?.(randomUUID(), async (text, media) => {
-        if (!prompting || turn.signal.aborted || !sessionId || steerEcho) return false;
+      // Publish the steering handle only after the initial prompt is on the wire.
+      const first = channel.request('session/prompt', {
+        sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
+      }, idleMs ?? 0);
+      turn.onSteerReady?.(randomUUID(), async (text, media, onSubmitted) => {
+        if (!prompting || turn.signal.aborted || !sessionId || (!onSubmitted && steerEcho)) return false;
         // agy ACP explicitly supports steering by sending the next session/prompt
         // on the same connection while the first prompt is active.
-        let echoAccept!: () => void;
-        const echoed = new Promise<boolean>(resolve => { echoAccept = () => resolve(true); });
-        steerEcho = { text, received: '', accept: echoAccept };
+        // Some agy builds omit user_message_chunk and defer all prompt
+        // responses until end_turn. Correlate concurrent sends by RPC id, not text.
+        const echoed = onSubmitted ? undefined : new Promise<boolean>(resolve => {
+          steerEcho = { text, received: '', accept: () => resolve(true) };
+        });
         const receipt = channel.request('session/prompt', {
           sessionId, prompt: nativeAcpPrompt(text, media?.images),
-        }, 0).then(({ result }) => {
+        }, 0, onSubmitted).then(({ result }) => {
           const response = result as { sessionId?: string; stopReason?: string };
           if (response?.sessionId && response.sessionId !== sessionId) throw new Error('Antigravity steer session mismatch');
           if (response?.stopReason !== 'end_turn') throw new Error('Antigravity steer completion was not confirmed');
@@ -136,11 +142,11 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         });
         pendingSteers.add(receipt);
         void receipt.finally(() => pendingSteers.delete(receipt)).catch(() => undefined);
-        try { return await Promise.race([echoed, receipt]); }
+        try { return await (echoed ? Promise.race([echoed, receipt]) : receipt); }
         catch (error) {
           if (error instanceof Error && /already in flight|no active|not steerable|method not found/i.test(error.message)) return false;
           throw error;
-        } finally { steerEcho = undefined; }
+        } finally { if (!onSubmitted) steerEcho = undefined; }
       });
       turn.onAccepted?.();
       if (idleMs && idleMs > 0) {
@@ -153,10 +159,8 @@ export async function antigravityAcpTurn(options: AntigravityAdapterOptions & { 
         watchdog.unref?.();
       }
       try {
-        const reply = (await channel.request('session/prompt', {
-          sessionId, prompt: nativeAcpPrompt(turn.prompt, turn.images),
-        }, idleMs ?? 0)).result as { sessionId?: string; stopReason?: string } | undefined;
-        await Promise.allSettled([...pendingSteers]);
+        const reply = (await first).result as { sessionId?: string; stopReason?: string } | undefined;
+        while (pendingSteers.size) await Promise.allSettled([...pendingSteers]);
         traceEmitter.finish();
         if (reply?.sessionId && reply.sessionId !== sessionId) throw new Error('Antigravity 返回了其他会话的结果');
         if (denied) throw new Error('Antigravity 需要在原客户端确认此授权，请确认后重试。');

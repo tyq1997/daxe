@@ -55,6 +55,7 @@ export function mountAdminUsers(
   host.innerHTML = `
     <section class="admin-page" data-testid="admin-users">
       <nav class="settings-subnav" aria-label="后台导航" style="margin-bottom:16px;">
+        <a class="settings-subnav__tab" href="#/admin/home">首页</a>
         <a class="settings-subnav__tab is-active" href="#/admin/users">用户管理</a>
         <a class="settings-subnav__tab" href="#/admin/messages">消息发送</a>
         <a class="settings-subnav__tab" href="#/admin/feedback">用户反馈</a>
@@ -173,6 +174,15 @@ export function mountAdminUsers(
       setStatus(`已加载 ${data.items.length} 条`, 'ok');
     } catch (error) {
       if (disposed) return;
+      if (error instanceof SessionError && error.status === 401) {
+        try {
+          sessionStorage.setItem('daex.adminLogin', '1');
+        } catch {
+          /* ignore */
+        }
+        location.hash = '#/login';
+        return;
+      }
       if (error instanceof SessionError && error.status === 403) {
         host.innerHTML =
           '<section class="admin-page" data-testid="admin-denied"><h1>无权访问</h1><p class="admin-page__hint">后台管理仅限管理员账号；请用管理员登录后再打开本页。</p></section>';

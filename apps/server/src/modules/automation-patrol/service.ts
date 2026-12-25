@@ -39,7 +39,7 @@ import { contains, deleteRemoteBranch, deliverySha, fetchDev, fetchRemoteDeliver
   closeVerificationTrees, verifyMergedProject, withRepositoryWorktree, worktreeStamp } from './repository.ts';
 import {
   buildAccountRelayHandoffRecord, buildHandoffRecord, buildVerificationEvidence, createLease, decideReconciliation, formatHandoffPromptSection,
-  isLeaseHeldBy, isRejectedCommit, isSessionUnrecoverable, leaseDurationMs, renewLease, revokeLease,
+  isLeaseExpired, isLeaseHeldBy, isRejectedCommit, isSessionUnrecoverable, leaseDurationMs, renewLease, revokeLease,
   type ExecutionLease, type HandoffRecord, type LeaseKind, type ReconciliationReport, type SessionProbeState,
 } from './handoff.ts';
 import { AccountRelayRuntime } from './account-relay-runtime.ts';
@@ -467,7 +467,7 @@ export class PatrolService {
     const completed = this.statusKey(config.teamId, 'completed');
     const terminal = new Set(createTeamStateRules(this.deps.db).terminalKeys(config.teamId));
     const activeIssues = issues.filter(({ state }) => state === completed || (state !== 'canceled' && !terminal.has(state)));
-    const summaries = remote?.tasks ?? tasks.map(task => ({ ...task, phase: patrolQuestion(this.deps.db, task) ? 'blocked' : task.phase, remotePending: this.remotePending(task) }));
+    const summaries = remote?.tasks ?? tasks.map(task => this.taskView(task));
     const byId = new Map(summaries.map(task => [task.issueId, task] as const));
     const counts = { activeCount: 0, blockedCount: 0, doneCount: 0, mergeCount: 0, waitCount: 0 };
     for (const issue of activeIssues) {
@@ -475,9 +475,11 @@ export class PatrolService {
       const phase = task?.phase;
       if (phase === 'done' || (!phase && issue.state === completed)) counts.doneCount++;
       else if (phase === 'blocked') counts.blockedCount++;
-      else if (task?.remotePending && phase === 'working') counts.waitCount++;
+      else if (task?.remotePending) counts.waitCount++;
       else if (task && 'capacityWait' in task && task.capacityWait) counts.waitCount++;
-      else if (this.isProcessing(issue.issueId) || (task && 'active' in task && task.active)
+      else if (task && 'mergeRepairing' in task && task.mergeRepairing) counts.activeCount++;
+      else if (phase === 'approved' && task && 'mergeRepairPending' in task && task.mergeRepairPending) counts.waitCount++;
+      else if ((task && 'active' in task && task.active)
         || phase === 'working' || phase === 'reviewing' || phase === 'merged') counts.activeCount++;
       else if (phase === 'approved') counts.mergeCount++;
       else counts.waitCount++;
@@ -645,7 +647,7 @@ export class PatrolService {
       .all(team) as PatrolQueueIssue[];
     const relations = this.db.prepare(`SELECT r.type AS type,r.issue_id AS issueId,r.related_issue_id AS relatedIssueId
       FROM issue_relations r JOIN issues a ON a.id=r.issue_id JOIN issues b ON b.id=r.related_issue_id
-      WHERE r.type IN ('blocks','blocked_by') AND (a.team_id=? OR b.team_id=?)`).all(team, team) as
+      WHERE r.deleted_at IS NULL AND r.type IN ('blocks','blocked_by') AND (a.team_id=? OR b.team_id=?)`).all(team, team) as
       Array<{ type: string; issueId: string; relatedIssueId: string }>;
     return planPatrolQueue({ issues, scopedIssueIds, relations, terminalStates: rules.terminalKeys(team), now: this.now() });
   }
@@ -1018,6 +1020,25 @@ export class PatrolService {
       return { action, waiting: true, task: taskSummary(task) };
     }
     const resume = task.blocker?.resume ?? 'ready';
+    // 人工主动点击重试/切换模型/重连等恢复动作时，必须同步解除旧的线路健康冷却并刷新账号 Profile，
+    // 避免 credentials-missing 等缓存导致点击「已重新登录，重试」后不重新探测就再次阻塞。
+    if (action === 'retry' || action === 'retry-quota' || action === 'switch-model' || action === 'reconnect-mcp') {
+      this.clearTaskLineHealth(config.teamId, task);
+      this.accountRelay.syncProfiles();
+    }
+    const boundProfileId = task.accountProfileId ?? task.runner?.accountProfileId;
+    const boundProfile = boundProfileId ? this.accountRelay.profile(boundProfileId) : undefined;
+    if (boundProfile && boundProfile.enabled && (action === 'retry' || action === 'retry-quota')) {
+      this.accountRelay.resetProfile(boundProfile.id);
+    }
+    const staleProfile = Boolean(boundProfileId && (!boundProfile || !boundProfile.enabled));
+    const cleanedRunner = staleProfile && task.runner
+      ? (() => {
+          const next = { ...task.runner };
+          delete next.accountProfileId;
+          return next;
+        })()
+      : undefined;
     this.update(config.teamId, task, {
       phase: resume,
       blocker: undefined,
@@ -1026,6 +1047,13 @@ export class PatrolService {
       resolutionReceipt: undefined,
       activity: undefined,
       capacityWait: undefined,
+      ...(staleProfile
+        ? {
+            accountProfileId: undefined,
+            accountRelay: undefined,
+            ...(cleanedRunner ? { runner: cleanedRunner } : {}),
+          }
+        : {}),
       ...(action === 'repair-baseline' ? { mergeDiagnosis: undefined } : {}),
       ...(action === 'repair-merge' && task.mergeRepair
         ? { mergeRepair: { ...task.mergeRepair, attempts: 0, pending: true } } : {}),
@@ -1908,10 +1936,11 @@ export class PatrolService {
     if (!sessionId || !runner) return undefined;
     const agent = this.authorizedAgent(teamId, ownerId, runner);
     const accountProfileId = task.accountProfileId ?? runner.accountProfileId ?? task.activity?.runner?.accountProfileId;
+    const directory = reviewing ? undefined : (task.session?.directory || task.worktree);
     const read = async (): Promise<SessionProbeState | undefined> => {
-      const probe = await this.execution.sessionActivity?.(agent, sessionId, accountProfileId);
+      const probe = await this.execution.sessionActivity?.(agent, sessionId, accountProfileId, directory);
       if (probe) return probe;
-      if (this.execution.sessionBusy) return { busy: await this.execution.sessionBusy(agent, sessionId, accountProfileId) };
+      if (this.execution.sessionBusy) return { busy: await this.execution.sessionBusy(agent, sessionId, accountProfileId, directory) };
       return undefined;
     };
     const timeout = new AbortController();
@@ -2898,6 +2927,27 @@ export class PatrolService {
           this.record(patrolId, '旧版测试输出误判复核', '磁盘检查已通过，保留原交付并重新执行合并验证。', task);
         } else this.recoverBlocked(teamId, issue, task, rules.terminalKeys(teamId));
       }
+      const completedState = this.statusKey(teamId, 'completed');
+      if (task && task.phase !== 'done' && issue.state === completedState && !this.active.has(issue.id)) {
+        const finishingDelivery =
+          ['awaiting_review', 'approved', 'merged', 'working', 'reviewing'].includes(task.phase) ||
+          Boolean(task.pendingArchive) ||
+          (task.phase === 'blocked' && ['awaiting_review', 'approved', 'merged'].includes(task.blocker?.resume ?? ''));
+        if (!finishingDelivery) {
+          this.revokeTaskLease(teamId, task, '事项已标记完成，同步轮巡任务状态');
+          this.update(teamId, task, {
+            phase: 'done',
+            blocker: undefined,
+            recovery: undefined,
+            resolution: undefined,
+            activity: undefined,
+            capacityWait: undefined,
+            mergeRepair: undefined,
+          });
+          this.record(patrolId, '事项已完成，同步结束', `${issue.identifier} 状态已为 ${issue.state}，轮巡任务同步标记为已完成。`, task);
+          continue;
+        }
+      }
       if (!task || task.phase === 'done' || (task.phase === 'blocked' && (!task.resolution || task.resolutionReceipt?.failure))) continue;
       // Older builds resumed work but left the failed advisory request queued.
       // Retain its receipt and session for diagnostics, never resubmit it on a slot wakeup.
@@ -2905,7 +2955,7 @@ export class PatrolService {
         this.update(teamId, task, { resolution: undefined });
       }
       if (rules.terminalKeys(teamId).includes(issue.state) &&
-        (issue.state !== this.statusKey(teamId, 'completed') || !task.head && !task.session)) continue;
+        (issue.state !== completedState || !task.head && !task.session)) continue;
       // 事件到达后到真正派发之间可能又发生暂停、范围调整、依赖变化或别的执行入口占位；
       // 一律以派发瞬间的库中状态为准，避免用扫描开始时的快照重复派单。
       if (!this.dispatchable(patrolId, issue)) continue;
@@ -2913,6 +2963,18 @@ export class PatrolService {
         task.blocker?.resume === 'ready' || task.blocker?.resume === 'rework';
       if (startingWork && (!this.dependenciesReady(issue.id, rules) || this.hasActiveRun(issue.id))) {
         continue;
+      }
+      if (startingWork && task.reconciliation &&
+        (task.reconciliation.action === 'wait-lease' || task.reconciliation.action === 'wait-running')) {
+        const checkedMs = Date.parse(task.reconciliation.checkedAt);
+        const stillCooling = Number.isFinite(checkedMs) && this.now().getTime() - checkedMs < 30_000;
+        const leaseStillActive = task.reconciliation.action === 'wait-lease'
+          ? !isLeaseExpired(task.lease, this.now())
+          : true;
+        if (stillCooling && leaseStillActive) {
+          this.scheduleSoon(patrolId, 30_000);
+          continue;
+        }
       }
       const loads = new Map<string, number>();
       for (const id of this.reservedExecutors.values()) loads.set(id, (loads.get(id) ?? 0) + 1);
@@ -2933,20 +2995,25 @@ export class PatrolService {
         this.reservedExecutors.set(issue.id, task.session?.agentId ?? runner.agentId);
       }
       const beforeDispatch = JSON.stringify(task);
+      const beforePhase = task.phase;
       const work = this.process(patrolId, teamId, ownerId, settings, issue, task, runner, plan.byId.get(issue.id)).finally(() => {
+        const waitDeferred = Boolean(
+          (task.reconciliation?.action === 'wait-lease' || task.reconciliation?.action === 'wait-running') &&
+          task.phase === beforePhase
+        );
         // 只有本轮仍是当前执行时才归还占用，避免旧回合误释放新回合刚认领的核心文件。
         if (this.active.get(issue.id) === work) {
           // 任务结束（完成、阻塞、取消或暂停）自动归还变更占用，等待中的重叠事项可重新评估。
           this.reservedExecutors.delete(issue.id);
           this.active.delete(issue.id);
-          this.releaseOverlap(patrolId, task, '本轮执行结束');
+          this.releaseOverlap(patrolId, task, '本轮执行结束', !waitDeferred || this.overlapState(patrolId).waiting.length > 0);
         }
-        // 只有本轮回写确实改变了任务状态才发名额唤醒：process() 空转返回时不能自激下一轮扫描。
+        // 只有本轮回写确实改变了任务状态才发名额唤醒：process() 空转返回或 wait-lease 延后时不能自激下一轮扫描。
         const progressed = JSON.stringify(task) !== beforeDispatch;
         // 名额释放：无论成功、阻塞还是等待审核，都立即让同团队队列复核一次。
-        if (progressed && !task.capacityWait) this.notify(patrolId, { kind: 'slot', issueId: issue.id, key: 'slot|' + issue.id + '|' + task.phase });
+        if (progressed && !task.capacityWait && !waitDeferred) this.notify(patrolId, { kind: 'slot', issueId: issue.id, key: 'slot|' + issue.id + '|' + task.phase });
         // 阶段切换或依赖解除后提前唤醒本团队，沿用扫描锁和事项去重。
-        if (progressed && !task.capacityWait && !this.controller.signal.aborted && ['done', 'awaiting_review', 'rework', 'approved'].includes(task.phase)) {
+        if (progressed && !task.capacityWait && !waitDeferred && !this.controller.signal.aborted && ['done', 'awaiting_review', 'rework', 'approved'].includes(task.phase)) {
           this.scheduleSoon(patrolId, 15_000);
         }
       }).catch((error) => this.backgroundFailure('轮巡事项收尾失败', error));
@@ -3246,12 +3313,12 @@ export class PatrolService {
     return true;
   }
 
-  private releaseOverlap(patrolId: string, task: Task, reason: string) {
+  private releaseOverlap(patrolId: string, task: Task, reason: string, notifySlot = true) {
     const holder = this.overlap.release(task.issueId);
     if (!holder) return false;
     const scope = [...holder.files, ...holder.directories].slice(0, 6).join('、') || '未声明路径';
     this.record(patrolId, '错峰资源已释放', `${task.identifier} · ${reason} · ${scope}`, task);
-    this.notify(patrolId, { kind: 'slot', issueId: task.issueId, key: 'overlap|' + task.issueId + '|' + holder.since });
+    if (notifySlot) this.notify(patrolId, { kind: 'slot', issueId: task.issueId, key: 'overlap|' + task.issueId + '|' + holder.since });
     return true;
   }
 
@@ -3391,12 +3458,13 @@ export class PatrolService {
     return Boolean(live && !live.archivedAt && live.projectId === issue.projectId);
   }
 
-  /** 与调度器一致的阻塞语义：blocks / blocked_by 两个方向的阻塞方都完成才可派发。 */
+  /** 与调度器一致的阻塞语义：blocks / blocked_by 两个方向的未归档有效阻塞方都完成才可派发。 */
   private dependenciesReady(issueId: string, rules: ReturnType<typeof createTeamStateRules>) {
     const rows = this.db.prepare(`SELECT i.state AS state, i.team_id AS teamId
       FROM issue_relations r
       JOIN issues i ON i.id = CASE WHEN r.type='blocked_by' THEN r.related_issue_id ELSE r.issue_id END
-      WHERE (r.type='blocked_by' AND r.issue_id=?) OR (r.type='blocks' AND r.related_issue_id=?)`)
+      WHERE r.deleted_at IS NULL AND i.archived_at IS NULL
+        AND ((r.type='blocked_by' AND r.issue_id=?) OR (r.type='blocks' AND r.related_issue_id=?))`)
       .all(issueId, issueId) as Array<{ state: string; teamId: string }>;
     return rows.every(({ state, teamId }) => rules.terminalKeys(teamId).includes(state) ||
       (TERMINAL_STATES as readonly string[]).includes(state));
@@ -4287,6 +4355,7 @@ export class PatrolService {
     this.activeTasks.set(issue.id, task);
     this.taskControllers.set(issue.id, controller);
     let activeLeaseToken: string | undefined;
+    let turnFinished = false;
     // 记录进入本轮时是否处于恢复/接力路径，便于决定是否执行恢复前对账。
     const wasRecovering = Boolean(
       task.blocker || task.recovery || task.resolution || task.handoff || task.trace?.stopRequestedAt || task.trace?.stall,
@@ -4557,18 +4626,41 @@ export class PatrolService {
           let activeHandoff = preparedHandoff;
           // TAN-11216：账号接力状态（任务级计数持久化；本轮流中继上下文保存在闭包）。
           const relayScope = `account-relay:patrol:${this.teamOf(teamId)}:${issue.id}`;
+          this.accountRelay.syncProfiles();
           const configuredPolicy = this.accountRelay.policyFor(this.teamOf(teamId), issue.projectId);
           const allTeamProfiles = this.accountRelay.profiles(this.teamOf(teamId)).filter((p) => p.enabled);
+          const profileMatchesAgentAdapter = (profile: (typeof allTeamProfiles)[number], fallbackAdapter?: string) => {
+            const targetAdapter =
+              profile.agentId === attemptRunner.agentId
+                ? attemptAgent.adapterType
+                : this.execution.agent(profile.agentId)?.adapterType ?? fallbackAdapter;
+            return !targetAdapter || profile.provider === targetAdapter;
+          };
+          const compatibleProfiles = allTeamProfiles.filter((p) => profileMatchesAgentAdapter(p));
+          const enabledProfileById = new Map(compatibleProfiles.map((p) => [p.id, p]));
           const patrolSelectedIds = settings.executor.accountProfileIds;
-          const allowedSet = patrolSelectedIds ? new Set(patrolSelectedIds) : null;
-          const agentProfiles = allTeamProfiles.filter(
-            (p) => p.agentId === attemptRunner.agentId && (!allowedSet || allowedSet.has(p.id)),
-          );
+          const explicitlyNoProfiles = Array.isArray(patrolSelectedIds) && patrolSelectedIds.length === 0;
+          const allowedSet = patrolSelectedIds && patrolSelectedIds.length > 0 ? new Set(patrolSelectedIds) : null;
+          const agentProfiles = explicitlyNoProfiles
+            ? []
+            : compatibleProfiles.filter(
+                (p) => p.agentId === attemptRunner.agentId && (!allowedSet || allowedSet.has(p.id)),
+              );
           const relayPolicy = (() => {
+            if (explicitlyNoProfiles) return undefined;
             if (configuredPolicy?.enabled) {
-              if (!allowedSet) return configuredPolicy;
-              const filtered = (configuredPolicy.candidates ?? []).filter((id) => allowedSet.has(id));
-              return { ...configuredPolicy, candidates: filtered.length ? filtered : [...allowedSet] };
+              const filtered = (configuredPolicy.candidates ?? []).filter(
+                (id) => enabledProfileById.has(id) && (!allowedSet || allowedSet.has(id)),
+              );
+              const candidateIds = allowedSet && filtered.length === 0
+                ? [...allowedSet].filter((id) => enabledProfileById.has(id))
+                : filtered;
+              // 当前执行智能体在有效候选中没有任何已启用账号时，不把单账号任务劫持到无关智能体的接力策略。
+              const hasAgentCandidate = candidateIds.some(
+                (id) => enabledProfileById.get(id)?.agentId === attemptRunner.agentId,
+              );
+              if (!hasAgentCandidate) return undefined;
+              return { ...configuredPolicy, candidates: candidateIds };
             }
             if (agentProfiles.length > 0) {
               return {
@@ -4583,15 +4675,30 @@ export class PatrolService {
                 enabled: true,
               };
             }
-            return configuredPolicy;
+            return undefined;
           })();
-          let attemptProfileId: string | undefined = attemptRunner.accountProfileId ?? task.accountProfileId;
+          const rawProfileId = attemptRunner.accountProfileId ?? task.accountProfileId;
+          const activeBoundProfile = rawProfileId ? enabledProfileById.get(rawProfileId) : undefined;
+          let attemptProfileId: string | undefined = activeBoundProfile ? activeBoundProfile.id : undefined;
+          if (rawProfileId && !activeBoundProfile) {
+            // 账号已被删除或停用：清除任务/runner 上悬空的 accountProfileId，回退到默认账号或新选路。
+            if (attemptRunner.accountProfileId) {
+              attemptRunner = { ...attemptRunner };
+              delete attemptRunner.accountProfileId;
+            }
+            if (task.accountProfileId === rawProfileId) {
+              this.update(teamId, task, { accountProfileId: undefined });
+            }
+          }
           let relayCount = task.accountRelayCount ?? 0;
           let activeRelayMode: AccountRelayMode | undefined;
           let pendingNativeHandoff: HandoffRecord | undefined;
           let relayMeta: AccountRelayAuditEvent | undefined;
           if (relayPolicy?.enabled) {
-            const preferred = attemptRunner.accountProfileId ?? task.accountProfileId;
+            const preferred =
+              attemptProfileId ??
+              agentProfiles.find((p) => relayPolicy.candidates?.includes(p.id))?.id ??
+              agentProfiles[0]?.id;
             const initialSelection = this.accountRelay.select({
               policy: relayPolicy,
               sessionKey: relayScope,
@@ -4878,60 +4985,8 @@ export class PatrolService {
                 continue;
               }
 
-              // 403 风控 / 401 凭据失效：立即熔断并转人工，绝不继续换号硬撞。
-              if (
-                attemptProfileId &&
-                (relayFault === 'permission-denied' || relayFault === 'credentials-missing')
-              ) {
-                const source = this.accountRelay.profile(attemptProfileId);
-                if (source) {
-                  const recorded = this.accountRelay.recordFailure(attemptProfileId, error, {
-                    sessionKey: relayScope,
-                    taskId: issue.id,
-                    deviceId: source.deviceId,
-                    ...(relayPolicy ? { policy: relayPolicy } : {}),
-                    relayCount,
-                    fault: relayFault,
-                    now: this.now(),
-                  });
-                  const riskEvent = buildAccountRelayAudit({
-                    sourceProfileId: source.id,
-                    sourceProfileLabel: source.label,
-                    sourceProvider: source.provider,
-                    faultCode: relayFault === 'permission-denied' ? 'risk-blocked' : 'auth-expired',
-                    mode: 'cross-tool-handoff',
-                    result: 'failed',
-                    earliestResetAt: null,
-                    sourceCooldownUntil: recorded.lifecycle?.cooldownUntil ?? null,
-                    leaseEpoch: lease.epoch,
-                    relayIndex: relayCount,
-                    reason: '403 风控/权限拒绝或 401 凭据失效：已熔断并转人工，不触发账号接力',
-                  });
-                  this.revokeTaskLease(teamId, task, '账号风控/凭据熔断');
-                  this.update(teamId, task, {
-                    accountRelayCount: relayCount,
-                    accountProfileId: attemptProfileId,
-                    accountRelay: {
-                      count: relayCount,
-                      lastFaultCode: riskEvent.faultCode,
-                      lastMode: 'cross-tool-handoff',
-                      earliestResetAt: null,
-                      lastEvent: riskEvent,
-                    },
-                  });
-                  this.recordAccountRelayAudit(teamId, issue, task, riskEvent, {
-                    action: '账号风控熔断',
-                  });
-                  this.blockManual(
-                    teamId,
-                    task,
-                    `账号风控熔断（${source.label}）：${failureText}`,
-                    '立即停止换号重试；请人工确认风控/权限或重新登录探测成功后再恢复轮巡。',
-                    this.recoverableStage(resume),
-                  );
-                  return;
-                }
-              }
+              // 不再因单账号登录/权限/配置错误触发整设备「账号风控熔断」，直接走正常失败回执，
+              // 避免误伤本机默认账号或同设备其他智能体。
 
               // 分支 B 跨工具 Handoff / 分支 A 同工具原生 Resume。
               if (
@@ -5249,6 +5304,7 @@ export class PatrolService {
             } else {
               this.update(teamId, task, { session: result.session, runner: result.runner });
             }
+            turnFinished = true;
             if (hasBlockedOutput(result.output)) {
               throw new PatrolBlock(message(result.output).slice(0, 1000), '按原会话反馈处理后提交恢复说明。');
             }
@@ -5642,8 +5698,9 @@ export class PatrolService {
         this.recoverableStage(resume));
         return;
       }
-      if (activeLeaseToken && !task.session) {
-        this.revokeTaskLease(teamId, task, '会话未建立即失败退出');
+      if (activeLeaseToken && (!task.session || turnFinished)) {
+        this.revokeTaskLease(teamId, task, turnFinished ? '本轮执行已返回但未形成有效交付' : '会话未建立即失败退出');
+        activeLeaseToken = undefined;
       }
       this.block(patrolId, task, error, this.recoverableStage(resume));
     } finally {

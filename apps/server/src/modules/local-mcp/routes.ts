@@ -12,6 +12,7 @@ import { registerBusinessTools, type BusinessToolDeps } from './business-tools.t
 import { registerDispatchPlanTools } from './dispatch-plan-tools.ts';
 import { registerIssueApprovalTools } from './issue-approval-tools.ts';
 import { registerKnowledgeTools } from './knowledge-tools.ts';
+import { registerStudioTools, type StudioMcpServices } from './studio-tools.ts';
 import type { McpCallAuditInput } from '../mcp-auth/audit.ts';
 import { MCP_TOOL_POLICIES, type McpIdentity } from '../mcp-auth/service.ts';
 import { validateMcpTransport } from '../mcp-auth/transport.ts';
@@ -41,6 +42,7 @@ export interface LocalMcpOptions {
   delegation?: () => McpDelegation;
   patrol?: BusinessToolDeps['patrol'];
   runs?: BusinessToolDeps['runs'];
+  studio?: StudioMcpServices;
   onConnect?: (identity: McpIdentity) => void;
   memory?: () => MemoryBackend;
   /** TAN-11026：官方 MCP 的团队记忆工具按 Agent 绑定状态放行，并取独立来源身份。 */
@@ -398,6 +400,15 @@ export function registerLocalMcpRoutes(app: FastifyInstance, options: LocalMcpOp
         ...(options.agentMemory ? { agentMemory: options.agentMemory } : {}),
         identity: () => actor,
         guard: (name, args, run, recheck) => guarded(name, run, recheck)(args),
+      });
+    }
+
+    // Daxe Studio 全流程工具（项目导入/创建/列表/预览/截图/批注/部署服务器/代码仓库）。
+    if (options.studio) {
+      registerStudioTools(server, {
+        studio: options.studio,
+        identity: () => actor,
+        guard: (name, args, run) => guarded(name, run)(args),
       });
     }
 

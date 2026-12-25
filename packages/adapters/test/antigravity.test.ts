@@ -286,7 +286,9 @@ test('TAN-11214：不同 Antigravity Profile 的 HOME/GEMINI 环境隔离，不�
   assert.equal(process.env.ANTIGRAVITY_CONFIG_DIR, before.ANTIGRAVITY_CONFIG_DIR);
 });
 
-test('Antigravity ACP steers running prompt with document text and image on the original connection', async t => {
+for (const deferred of [false, true]) test(deferred
+  ? 'Antigravity ACP submits consecutive steers before end_turn without waiting for user_message_chunk'
+  : 'Antigravity ACP steers running prompt with document text and image on the original connection', async t => {
   const { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -298,7 +300,7 @@ test('Antigravity ACP steers running prompt with document text and image on the 
   writeFileSync(script, `
 const fs=require('node:fs');
 const send=message=>console.log(JSON.stringify({jsonrpc:'2.0',...message}));
-let first;
+let first, second;
 const update=(kind,content)=>send({method:'session/update',params:{sessionId:'same-session',update:{sessionUpdate:kind,content}}});
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
   const m=JSON.parse(line);
@@ -306,7 +308,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   if(m.method==='session/resume')return send({id:m.id,result:{sessionId:'same-session'}});
   if(m.method==='session/prompt') {
     if (!first) { first=m.id; update('agent_message_chunk',{type:'text',text:'Working'}); return; }
+    if (${deferred} && second !== undefined) {
+      fs.writeFileSync('second.json',JSON.stringify(m.params));
+      send({id:m.id,error:{code:-1,message:'not steerable'}});
+      send({id:second,result:{stopReason:'end_turn'}});
+      send({id:first,result:{stopReason:'end_turn'}});
+      return;
+    }
     fs.writeFileSync('steer.json',JSON.stringify(m.params));
+    if (${deferred}) { second=m.id; return; }
     update('user_message_chunk',m.params.prompt[0]);
     send({id:m.id,result:{stopReason:'end_turn'}});
     send({id:first,result:{stopReason:'end_turn'}});
@@ -319,14 +329,27 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   if (process.platform !== 'win32') chmodSync(binary, 0o700);
   let steer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1] | undefined;
   let receipt: Promise<boolean> | undefined;
-  const result = await antigravityAcpTurn({ cwd, binary }, {
+  let written!: () => void;
+  const submitted = new Promise<void>(resolve => { written = resolve; });
+  const running = antigravityAcpTurn({ cwd, binary }, {
     sessionId: 'same-session', prompt: 'starting', signal: AbortSignal.timeout(10_000),
     onSession() {}, onSteerReady: (_, handler) => { steer = handler; },
     onDelta() { receipt ??= steer!('document /tmp/report.pdf', {
       images: [{ id: 'img', name: 'img.png', mimeType: 'image/png', data: 'YWJjZA==' }],
-    }); },
+    }, deferred ? written : undefined); },
   });
+  if (deferred) {
+    // The fake harness will only finish when it receives a second steer.
+    await Promise.race([submitted, running.then(() => assert.fail('prompt ended before submission'))]);
+    const late = await steer!('second steer', undefined, () => {});
+    assert.equal(late, false);
+    const second = JSON.parse(readFileSync(join(cwd, 'second.json'), 'utf8'));
+    assert.equal(second.sessionId, 'same-session');
+    assert.equal(second.prompt[0].text, 'second steer');
+  }
+  const result = await running;
   assert.equal(result, 'same-session');
+  assert.equal(await steer!('expired'), false);
   assert.equal(await receipt, true);
   const payload = JSON.parse(readFileSync(join(cwd, 'steer.json'), 'utf8'));
   assert.equal(payload.sessionId, 'same-session');

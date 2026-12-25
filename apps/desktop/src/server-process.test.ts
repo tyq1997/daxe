@@ -4,15 +4,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
+  buildServerSpawnArgs,
   generateToken,
   pickPort,
   preflightServerBundle,
   ServerPreflightError,
   serverEnv,
   startServer,
+  startSupervisedServer,
   stopChild,
   type CloudSessionBridge,
   type CloudSessionTokens,
+  type ServerRestartedInfo,
+  type ServerRestartFailedInfo,
+  type ServerUnexpectedExitInfo,
   waitForPort,
 } from './server-process.ts';
 import {
@@ -477,4 +482,204 @@ test('启动诊断：失败计数文件解析容错', () => {
     parseStartupFailureState(JSON.stringify({ count: 2, lastAt: 5, code: 'SERVER_DEPENDENCY_MISSING', message: 'm' })),
     { count: 2, lastAt: 5, code: 'SERVER_DEPENDENCY_MISSING', message: 'm' },
   );
+});
+
+function crashableFakeServer(dir: string): string {
+  const file = join(dir, 'crashable-server.mjs');
+  writeFileSync(
+    file,
+    `import { createServer } from 'node:http';
+const port = Number(process.env.PORT);
+const server = createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      token: process.env.AUTH_TOKEN,
+      pid: process.pid,
+      reportOnFatalError: process.report?.reportOnFatalError ?? false,
+      reportDirectory: process.report?.directory ?? '',
+    }));
+    return;
+  }
+  if (req.url === '/ready') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, ready: true }));
+    return;
+  }
+  if (req.url === '/crash') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    setImmediate(() => process.exit(134));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(port, '127.0.0.1');
+const shutdown = () => server.close(() => process.exit(0));
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+`,
+    'utf8',
+  );
+  return file;
+}
+
+test('buildServerSpawnArgs 与 startServer：支持开启 --report-on-fatalerror 及输出目录', async (t) => {
+  assert.deepEqual(buildServerSpawnArgs('server.js'), ['server.js']);
+  assert.deepEqual(buildServerSpawnArgs('server.js', { enableFatalReport: true }), [
+    '--report-on-fatalerror',
+    'server.js',
+  ]);
+  assert.deepEqual(
+    buildServerSpawnArgs('server.js', { enableFatalReport: true, reportDirectory: '/tmp/reports' }),
+    ['--report-on-fatalerror', '--report-directory=/tmp/reports', 'server.js'],
+  );
+  assert.deepEqual(
+    buildServerSpawnArgs('server.js', { enableFatalReport: false, reportDirectory: '/tmp/reports' }),
+    ['server.js'],
+  );
+
+  const dir = tempDir(t);
+  const reportDir = join(dir, 'logs', 'crash-reports');
+  const entry = crashableFakeServer(dir);
+  const srv = await startServer({
+    entry,
+    dbPath: join(dir, 'daex.db'),
+    enableFatalReport: true,
+    reportDirectory: reportDir,
+  });
+  try {
+    assert.equal(existsSync(reportDir), true, '应自动创建崩溃报告目录');
+    const health = (await (await fetch(`${srv.baseUrl}/health`)).json()) as {
+      ok: boolean;
+      reportOnFatalError: boolean;
+      reportDirectory: string;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.reportOnFatalError, true);
+    assert.equal(health.reportDirectory, reportDir);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('startSupervisedServer：异常退出后自动在原端口重启并复用同一 token', async (t) => {
+  const dir = tempDir(t);
+  const entry = crashableFakeServer(dir);
+  const exits: ServerUnexpectedExitInfo[] = [];
+  const restarts: ServerRestartedInfo[] = [];
+  let resolveRestarted!: () => void;
+  const restartedPromise = new Promise<void>((resolve) => {
+    resolveRestarted = resolve;
+  });
+
+  const srv = await startSupervisedServer({
+    entry,
+    dbPath: join(dir, 'daex.db'),
+    restartDelayMs: 50,
+    onUnexpectedExit: (info) => exits.push(info),
+    onRestarted: (info) => {
+      restarts.push(info);
+      resolveRestarted();
+    },
+  });
+
+  const originalPort = srv.port;
+  const originalToken = srv.token;
+  const originalPid = srv.child.pid;
+
+  try {
+    await fetch(`${srv.baseUrl}/crash`);
+    await Promise.race([
+      restartedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('等待自动重启超时')), 10_000),
+      ),
+    ]);
+
+    assert.equal(exits.length, 1);
+    assert.equal(exits[0]?.code, 134);
+    assert.equal(exits[0]?.willRestart, true);
+    assert.equal(restarts.length, 1);
+    assert.equal(restarts[0]?.port, originalPort);
+    assert.equal(restarts[0]?.portChanged, false);
+    assert.equal(srv.token, originalToken);
+
+    const health = (await (await fetch(`${srv.baseUrl}/health`)).json()) as {
+      ok: boolean;
+      token: string;
+      pid: number;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.token, originalToken);
+    assert.notEqual(health.pid, originalPid);
+  } finally {
+    await srv.stop();
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(exits.length, 1, '主动 stop 不应触发意外退出或再次重启');
+  assert.equal(restarts.length, 1);
+});
+
+test('startSupervisedServer：短时间内连续崩溃触发熔断停止重启', async (t) => {
+  const dir = tempDir(t);
+  const entry = crashableFakeServer(dir);
+  const exits: ServerUnexpectedExitInfo[] = [];
+  const failures: ServerRestartFailedInfo[] = [];
+  let waitNextRestart: (() => void) | null = null;
+  let resolveExhausted!: () => void;
+  const exhaustedPromise = new Promise<void>((resolve) => {
+    resolveExhausted = resolve;
+  });
+
+  const srv = await startSupervisedServer({
+    entry,
+    dbPath: join(dir, 'daex.db'),
+    maxRestartsInWindow: 2,
+    restartWindowMs: 60_000,
+    restartDelayMs: 30,
+    onUnexpectedExit: (info) => exits.push(info),
+    onRestarted: () => {
+      waitNextRestart?.();
+      waitNextRestart = null;
+    },
+    onRestartFailed: (info) => {
+      failures.push(info);
+      if (info.exhausted) resolveExhausted();
+    },
+  });
+
+  const crashAndWaitRestart = async () => {
+    const restarted = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('等待重启超时')), 10_000);
+      waitNextRestart = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    await fetch(`${srv.baseUrl}/crash`);
+    await restarted;
+  };
+
+  try {
+    await crashAndWaitRestart(); // attempt 1
+    await crashAndWaitRestart(); // attempt 2
+    await fetch(`${srv.baseUrl}/crash`); // attempt 3 -> circuit breaker
+    await Promise.race([
+      exhaustedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('等待熔断超时')), 10_000),
+      ),
+    ]);
+
+    assert.equal(exits.length, 3);
+    assert.equal(exits[2]?.willRestart, false);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0]?.exhausted, true);
+  } finally {
+    await srv.stop();
+  }
 });

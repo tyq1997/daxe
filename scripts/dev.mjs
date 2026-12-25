@@ -33,7 +33,13 @@ const children = [
   spawn(process.execPath, ['src/server.ts'], {
     cwd: resolve(root, 'apps/server'),
     stdio: 'inherit',
-    env: process.env,
+    env: {
+      ...process.env,
+      DAEX_DB_PATH:
+        process.env.DAEX_DB_PATH?.trim() ||
+        process.env.DB_PATH?.trim() ||
+        resolve(root, '.data', 'daex.db'),
+    },
   }),
   spawn(process.execPath, ['scripts/dev-server.mjs'], {
     cwd: resolve(root, 'apps/web'),

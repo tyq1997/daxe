@@ -247,6 +247,11 @@ const MessageRow = memo(function MessageRow({
             {(message.content || message.status !== 'streaming' || !message.trace?.length) && (
               <div className="chat-message__body">
                 {renderedBody}
+                {message.status === 'streaming' && !message.content && !message.trace?.length && (
+                  <span className="chat-message__thinking-inline" role="status">
+                    正在思考中…
+                  </span>
+                )}
                 {message.status === 'streaming' && (
                   <span className="streaming-cursor" aria-label="生成中">
                     ▍
@@ -554,11 +559,11 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
         maxHeight: useSidePane ? '100%' : '84vh',
         flexShrink: 0,
         borderRadius: useSidePane ? 0 : 12,
-        background: 'var(--surface, #ffffff)',
-        color: 'var(--text-primary, #0f172a)',
-        border: useSidePane ? undefined : '1px solid var(--border, #e2e8f0)',
-        borderLeft: useSidePane ? '1px solid var(--border, #e2e8f0)' : undefined,
-        boxShadow: useSidePane ? undefined : '0 24px 60px rgba(0, 0, 0, 0.25)',
+        background: 'var(--panel)',
+        color: 'var(--text)',
+        border: useSidePane ? undefined : '1px solid var(--border)',
+        borderLeft: useSidePane ? '1px solid var(--border)' : undefined,
+        boxShadow: useSidePane ? undefined : 'var(--shadow-pop)',
         overflow: 'hidden',
       }}
     >
@@ -570,7 +575,8 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
           flexWrap: 'wrap',
           gap: 10,
           padding: '10px 14px',
-          borderBottom: '1px solid var(--border, #e2e8f0)',
+          background: 'var(--panel-2)',
+          borderBottom: '1px solid var(--border)',
         }}
       >
         <div style={{ minWidth: 0 }}>
@@ -581,7 +587,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
               : ''}
           </strong>
           {filePreview.path && (
-            <small style={{ color: 'var(--text-muted, #64748b)', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={filePreview.path}>
+            <small style={{ color: 'var(--muted)', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={filePreview.path}>
               {filePreview.path}
             </small>
           )}
@@ -610,7 +616,7 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
       </header>
       <div key={filePreview.href} className="chat-file-preview-content" style={{ flex: 1, overflow: 'auto', padding: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 12, lineHeight: 1.55 }}>
         {filePreview.loading && <p>正在读取文件内容…</p>}
-        {filePreview.error && <p style={{ color: '#dc2626' }}>{filePreview.error}</p>}
+        {filePreview.error && <p style={{ color: 'var(--danger)' }}>{filePreview.error}</p>}
         {filePreview.binary && <p>此文件无法以纯文本预览，请选择「本地打开」或「在文件夹中打开」。</p>}
         {filePreview.isDirectory && <p>这是一个文件夹，请选择「本地打开」。</p>}
         {!filePreview.loading && !filePreview.error && !filePreview.binary && !filePreview.isDirectory && (
@@ -630,16 +636,16 @@ export const MessageList = memo(function MessageList({ messages, beforeMessages,
                     gap: 10,
                     padding: '0 6px',
                     background: highlighted ? 'rgba(59, 130, 246, 0.14)' : undefined,
-                    borderLeft: highlighted ? '3px solid #2563eb' : '3px solid transparent',
+                    borderLeft: highlighted ? '3px solid var(--focus-ring)' : '3px solid transparent',
                   }}
                 >
-                  <span style={{ minWidth: 34, textAlign: 'right', color: '#94a3b8', userSelect: 'none' }}>{lineNo}</span>
+                  <span style={{ minWidth: 34, textAlign: 'right', color: 'var(--subtle)', userSelect: 'none' }}>{lineNo}</span>
                   <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{line || ' '}</span>
                 </div>
               );
             })}
             {filePreview.truncated && (
-              <p style={{ marginTop: 10, color: '#64748b' }}>（文件超过 64 KB，已截断预览；可点击「本地打开」查看完整内容）</p>
+              <p style={{ marginTop: 10, color: 'var(--muted)' }}>（文件超过 64 KB，已截断预览；可点击「本地打开」查看完整内容）</p>
             )}
           </>
         )}

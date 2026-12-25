@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   NativeStateRegistry,
+  formatSessionAge,
   formatThinkingElapsed,
   nativeTurnSlot,
+  touchSessionInList,
   visibleUserText,
   reconcileTurns,
 } from './native-state.ts';
@@ -167,4 +169,38 @@ test('长任务额度中断后从结束时间起保留未同步内容，回读�
   const saved = [user, { ...answer, content: '部分', id: 'a1', status: 'done' as const },
     { ...answer, content: '输出', id: 'a2' }];
   assert.deepEqual(reconcileTurns(saved, first.remaining), { messages: saved, remaining: [] });
+});
+
+test('发送消息立即刷新会话时间并置顶，且不被后端未落盘的旧时间戳回退覆盖', () => {
+  const registry = new NativeStateRegistry();
+  const oldTime = '2026-12-24T09:00:00.000Z';
+  const newerOtherTime = '2026-12-24T20:00:00.000Z';
+  const sentTime = '2026-12-24T21:48:00.000Z';
+
+  const initial = [
+    { id: 'pinned-1', updatedAt: oldTime, pinned: true, pinnedAt: '2026-12-24T10:00:00.000Z' },
+    { id: 'other-1', updatedAt: newerOtherTime },
+    { id: 'target-1', updatedAt: oldTime },
+  ];
+
+  // 1. 发送消息瞬间立即刷新时间并排到非置顶首位
+  registry.touchSessionTimestamp('agent-codex', 'target-1', sentTime);
+  const touchedList = touchSessionInList(initial, 'target-1', sentTime);
+  assert.deepEqual(touchedList.map((s) => s.id), ['pinned-1', 'target-1', 'other-1']);
+  assert.equal(touchedList[1]!.updatedAt, sentTime);
+  assert.equal(formatSessionAge(touchedList[1]!.updatedAt, Date.parse(sentTime) + 5_000), '刚刚');
+
+  // 2. 轮询返回旧时间戳（智能体尚未写盘/尚未回答）时，保持新时间不回退
+  const polledStale = registry.reconcileSessionTimestamps('agent-codex', [
+    { id: 'target-1', updatedAt: oldTime },
+    { id: 'other-1', updatedAt: newerOtherTime },
+  ]);
+  assert.equal(polledStale[0]!.updatedAt, sentTime);
+
+  // 3. 当服务端返回更新后的时间后，自然采用服务端时间并清理临时记录
+  const serverFinishedTime = '2026-12-24T21:49:10.000Z';
+  const polledFresh = registry.reconcileSessionTimestamps('agent-codex', [
+    { id: 'target-1', updatedAt: serverFinishedTime },
+  ]);
+  assert.equal(polledFresh[0]!.updatedAt, serverFinishedTime);
 });

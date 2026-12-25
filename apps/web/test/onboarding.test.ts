@@ -26,8 +26,8 @@ function memoryStorage(): OnboardingStorage & { dump(): Record<string, string> }
   };
 }
 
-test('三步引导支持前进、后退、完成，并兼容旧进度', () => {
-  assert.deepEqual(ONBOARDING_STEPS.map((step) => step.id), ['team', 'agent', 'workspace']);
+test('两步引导支持前进、后退、完成，并兼容旧进度', () => {
+  assert.deepEqual(ONBOARDING_STEPS.map((step) => step.id), ['team', 'agent']);
   const base = loadOnboardingState(null);
   assert.equal(base.step, 0);
   assert.equal(base.completed, false);
@@ -36,11 +36,10 @@ test('三步引导支持前进、后退、完成，并兼容旧进度', () => {
   const step2 = nextState(base);
   assert.equal(step2.step, 1);
   assert.equal(prevState(step2).step, 0);
+  assert.equal(canAdvance(step2), false, '第 2 步即为最后一步，主按钮应直接结束引导');
+  assert.equal(ONBOARDING_STEPS[1]?.cta, '我已发送提示词');
 
-  const last = nextState(nextState(base));
-  assert.equal(last.step, 2);
-  assert.equal(canAdvance(last), false, '最后一步主按钮应是「完成」');
-  const done = completeState(last);
+  const done = completeState(step2);
   assert.equal(done.completed, true);
 
   const skipped = skipState(base);
@@ -53,7 +52,7 @@ test('三步引导支持前进、后退、完成，并兼容旧进度', () => {
   assert.equal(restored.completed, false);
   assert.equal(restored.step, 1, '重启后应恢复到第 2 步');
   storage.setItem('daex.onboarding.v1', JSON.stringify({ ...base, step: 3 }));
-  assert.equal(loadOnboardingState(storage).step, 2, '旧引导的第四步现在直接显示工作目录');
+  assert.equal(loadOnboardingState(storage).step, 1, '旧引导超出步数应收敛到第 2 步');
 
   storage.setItem('daex.onboarding.v1', JSON.stringify(completeState(base)));
   assert.equal(loadOnboardingState(storage).completed, true);
@@ -72,9 +71,9 @@ test('全新数据目录才自动弹引导；有项目/已完成/已跳过都不
 
 test('没有团队时即使旧进度显示完成，也必须创建团队', () => {
   const html = renderToStaticMarkup(
-    createElement(OnboardingWizard, { hasTeam: false, initial: { ...loadOnboardingState(null), step: 2, completed: true } }),
+    createElement(OnboardingWizard, { hasTeam: false, initial: { ...loadOnboardingState(null), step: 1, completed: true } }),
   );
-  assert.match(html, /1 \/ 3/);
+  assert.match(html, /1 \/ 2/);
   assert.match(html, /创建你的第一个团队/);
   assert.doesNotMatch(html, /跳过/);
   assert.match(html, /disabled=""[^>]*>继续/);
@@ -160,8 +159,8 @@ test('已有团队可以跳过，或走完三步从工作目录完成引导', as
     primary()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.match(container2.textContent ?? '', /选择工作目录/);
-  assert.equal(primary()?.textContent, '完成');
+  assert.match(container2.textContent ?? '', /一键接入本机全部智能体/);
+  assert.equal(primary()?.textContent, '我已发送提示词');
   primary()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -514,4 +513,252 @@ test('引导完成不调用 /api/demo/seed（验收 1：不自动创建示例事
     '引导不应写示例数据',
   );
   mounted.unmount();
+});
+
+test('DOM：两步引导第 2 步展示一键接入提示词，支持一键复制，点击「我已发送提示词」结束引导', async () => {
+  const jsdom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1:5181/',
+    pretendToBeVisual: true,
+  });
+  const { window } = jsdom;
+  globalThis.window = window as unknown as Window & typeof globalThis;
+  globalThis.document = window.document as unknown as Document;
+  globalThis.HTMLElement = window.HTMLElement as unknown as typeof HTMLElement;
+  globalThis.Event = window.Event as unknown as typeof Event;
+  globalThis.Node = window.Node as unknown as typeof Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+
+  let copiedSyncText = '';
+  (window as unknown as { daexDesktop?: { copyTextSync?: (value: string) => boolean } }).daexDesktop = {
+    copyTextSync: (value: string) => {
+      copiedSyncText = value;
+      return true;
+    },
+  };
+
+  const { mountOnboarding } = await import('../src/features/onboarding/mount.ts');
+  const host = window.document.querySelector<HTMLElement>('#root')!;
+  const storage = memoryStorage();
+  let closed = 0;
+  const mounted = mountOnboarding(host, {
+    force: true,
+    team: () => ({ id: 'team-new-1', name: '新团队' }),
+    storage,
+    client: {
+      get: async () => ({ items: [] }),
+      post: async () => ({}),
+    } as never,
+    onClose: () => {
+      closed += 1;
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // 第 1 步 → 点击「继续」进入第 2 步
+  const primary = () =>
+    [...host.querySelectorAll('button')].find((b) => b.className.includes('onboarding__primary'))!;
+  assert.equal(primary().textContent, '继续');
+  primary().dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // 第 2 步：包含提示词与一键复制按钮
+  const promptField = host.querySelector<HTMLTextAreaElement>('[data-testid="onboarding-prompt-text"]');
+  assert.ok(promptField, '第 2 步应展示接入本机全部智能体提示词');
+  assert.match(promptField!.value, /自动扫描并连接本机所有可接入 Daxe 的智能体/);
+  assert.match(promptField!.value, /team-new-1/);
+
+  const copyBtn = host.querySelector<HTMLButtonElement>('[data-testid="onboarding-copy-prompt"]')!;
+  assert.ok(copyBtn, '应有一键复制提示词按钮');
+  copyBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(copiedSyncText, promptField!.value, '一键复制应写入完整提示词');
+  assert.match(copyBtn.textContent ?? '', /已复制提示词/);
+
+  // 点击「我已发送提示词」结束引导
+  assert.equal(primary().textContent, '我已发送提示词');
+  primary().dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(closed, 1, '点击「我已发送提示词」后应关闭引导');
+  assert.match(storage.dump()['daex.onboarding.v1'] ?? '', /"completed":true/);
+
+  mounted.unmount();
+  jsdom.window.close();
+});
+
+test('智能体接入监听：仅对新增接入智能体弹出右下角提示，切换团队或网络异常不误报', async () => {
+  const { createAgentConnectWatcher, formatAgentConnectedToast } = await import(
+    '../src/features/agents/agent-connect-watcher.ts'
+  );
+  assert.equal(formatAgentConnectedToast('Codex CLI'), 'Codex CLI智能体已成功接入daxe');
+  assert.equal(formatAgentConnectedToast('测试智能体'), '测试智能体已成功接入daxe');
+
+  let currentItems: Array<{ id: string; name: string }> = [{ id: 'a-existing', name: 'Existing' }];
+  let shouldFail = false;
+  let scope = 'user-1:team-1';
+  const notices: string[] = [];
+  let discoveredCount = 0;
+
+  const watcher = createAgentConnectWatcher({
+    client: {
+      get: async () => {
+        if (shouldFail) throw new Error('network error');
+        return { items: currentItems };
+      },
+    } as never,
+    intervalMs: 60_000,
+    getScopeKey: () => scope,
+    isActive: () => true,
+    onNotify: (msg) => notices.push(msg),
+    onAgentsDiscovered: (items) => {
+      discoveredCount += items.length;
+    },
+  });
+
+  watcher.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(notices, [], '首次基线不应误报已有智能体');
+
+  // 新增接入一个智能体
+  currentItems = [...currentItems, { id: 'a-codex', name: 'Codex' }];
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['Codex智能体已成功接入daxe']);
+  assert.equal(discoveredCount, 1);
+
+  // 重复检查不再重复弹出
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['Codex智能体已成功接入daxe']);
+
+  // 网络失败后恢复，不应误报已有智能体
+  shouldFail = true;
+  await watcher.checkOnce();
+  shouldFail = false;
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['Codex智能体已成功接入daxe']);
+
+  // 切换团队重置基线，不误报目标团队已有智能体
+  scope = 'user-1:team-2';
+  currentItems = [{ id: 'a-other-team', name: 'DSH' }];
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['Codex智能体已成功接入daxe']);
+
+  // 新团队里再接入一个新智能体时正常提示
+  currentItems = [...currentItems, { id: 'a-claude', name: 'Claude Code' }];
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['Codex智能体已成功接入daxe', 'Claude Code智能体已成功接入daxe']);
+
+  watcher.stop();
+});
+
+test('方案 A：第 2 步仅在检测到本机 WorkBuddy 未登录时显示授权入口，支持一键拉起终端并完成检测', async () => {
+  const jsdom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1:5181/',
+    pretendToBeVisual: true,
+  });
+  const { window } = jsdom;
+  globalThis.window = window as unknown as Window & typeof globalThis;
+  globalThis.document = window.document as unknown as Document;
+  globalThis.HTMLElement = window.HTMLElement as unknown as typeof HTMLElement;
+  globalThis.Event = window.Event as unknown as typeof Event;
+  globalThis.Node = window.Node as unknown as typeof Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+
+  const { createRoot } = await import('react-dom/client');
+  const { AgentPromptStep } = await import('../src/features/onboarding/AgentPromptStep.tsx');
+
+  // 场景 1：未安装 WorkBuddy 时，不显示任何额外提示
+  const hostMissing = window.document.createElement('div');
+  window.document.body.append(hostMissing);
+  const rootMissing = createRoot(hostMissing);
+  rootMissing.render(
+    createElement(AgentPromptStep, {
+      teamId: 'team-1',
+      client: {
+        get: async (url: string) => (url === '/api/chat/workbuddy-cli' ? { state: 'missing' } : { items: [] }),
+        post: async () => ({}),
+      } as never,
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(hostMissing.querySelector('[data-testid="onboarding-workbuddy-callout"]'), null);
+  rootMissing.unmount();
+
+  // 场景 2：已安装但未登录 -> 出现按需授权条 -> 打开弹窗 -> 拉起终端 -> 登录后自动闭环
+  let wbState: 'signed-out' | 'signed-in' = 'signed-out';
+  const postCalls: Array<{ url: string; body: unknown }> = [];
+  const hostSignedOut = window.document.createElement('div');
+  window.document.body.append(hostSignedOut);
+  const rootSignedOut = createRoot(hostSignedOut);
+  rootSignedOut.render(
+    createElement(AgentPromptStep, {
+      teamId: 'team-1',
+      client: {
+        get: async (url: string) => (url === '/api/chat/workbuddy-cli' ? { state: wbState } : { items: [] }),
+        post: async (url: string, body: unknown) => {
+          postCalls.push({ url, body });
+          return { state: wbState };
+        },
+      } as never,
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const authBtn = hostSignedOut.querySelector<HTMLButtonElement>('[data-testid="onboarding-workbuddy-auth-btn"]');
+  assert.ok(authBtn, '本机已安装 WorkBuddy 且未登录时应显示按需授权入口');
+  authBtn!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const modal = hostSignedOut.querySelector('[data-testid="workbuddy-auth-modal"]');
+  assert.ok(modal, '点击立即授权应打开 WorkBuddy 3 步授权弹窗');
+  const openTermBtn = modal!.querySelector<HTMLButtonElement>('[data-testid="wb-auth-open-terminal"]')!;
+  assert.ok(openTermBtn);
+  openTermBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(postCalls, [{ url: '/api/chat/workbuddy-cli', body: { action: 'terminal' } }]);
+
+  // 模拟用户扫码完成登录并切回重新检查
+  wbState = 'signed-in';
+  const recheckBtn = modal!.querySelector<HTMLButtonElement>('[data-testid="wb-auth-recheck"]')!;
+  recheckBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(hostSignedOut.querySelector('[data-testid="wb-auth-signed-in"]'), '弹窗应展示已完成授权状态');
+  assert.ok(hostSignedOut.querySelector('[data-testid="onboarding-workbuddy-done"]'), '引导页应更新为已完成授权');
+
+  rootSignedOut.unmount();
+  jsdom.window.close();
+});
+
+test('智能体接入监听：新接入 WorkBuddy 未登录时触发授权引导，已登录时正常弹出成功提示', async () => {
+  const { createAgentConnectWatcher } = await import('../src/features/agents/agent-connect-watcher.ts');
+  let items: Array<{ id: string; name: string; platformId?: string }> = [];
+  let wbCliState = 'signed-out';
+  const notices: string[] = [];
+  const authPrompts: string[] = [];
+
+  const watcher = createAgentConnectWatcher({
+    client: {
+      get: async () => ({ items }),
+    } as never,
+    intervalMs: 60_000,
+    getScopeKey: () => 'u1:t1',
+    isActive: () => true,
+    onNotify: (msg) => notices.push(msg),
+    onAgentsDiscovered: () => undefined,
+    checkWorkBuddyCli: async () => ({ state: wbCliState }),
+    onWorkBuddyAuthNeeded: (agent) => authPrompts.push(agent.name),
+  });
+
+  watcher.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  items = [{ id: 'wb-1', name: 'WorkBuddy', platformId: 'workbuddy' }];
+  await watcher.checkOnce();
+  assert.deepEqual(authPrompts, ['WorkBuddy'], '未登录的 WorkBuddy 应触发「立即授权」提示');
+  assert.deepEqual(notices, [], '未登录时不应提前弹出已成功接入');
+
+  wbCliState = 'signed-in';
+  items = [...items, { id: 'wb-2', name: 'WorkBuddy 2', platformId: 'workbuddy' }];
+  await watcher.checkOnce();
+  assert.deepEqual(notices, ['WorkBuddy 2智能体已成功接入daxe']);
+
+  watcher.stop();
 });

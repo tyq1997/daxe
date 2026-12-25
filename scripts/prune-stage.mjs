@@ -12,10 +12,22 @@ const dropFile = (name) =>
   /^SECURITY\.md$/i.test(name) ||
   /^(\.deploy-|tsconfig|\.eslintrc|\.prettierrc)/i.test(name);
 
+const isPreservedRuntimeAssetDir = (dirPath) => {
+  const normalized = dirPath.replace(/\\/g, '/');
+  return (
+    normalized.endsWith('/@daex/studio-templates/templates') ||
+    normalized.endsWith('/@daex/studio-templates/design-presets')
+  );
+};
+
 function walk(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, entry.name);
     if (entry.isDirectory()) {
+      // @daex/studio-templates 的 templates/ 与 design-presets/ 是运行时脚手架资产（含 README.md / tsconfig.json / DESIGN.md），严禁裁剪。
+      if (isPreservedRuntimeAssetDir(p)) {
+        continue;
+      }
       if (
         entry.name === 'test' ||
         entry.name === 'tests' ||

@@ -67,6 +67,7 @@ const eslint = bin('node_modules/.bin/eslint');
 const typecheckWaves = [
   [
     { config: 'packages/protocol/tsconfig.json', build: true },
+    { config: 'packages/studio-core/tsconfig.json', build: true },
     { config: 'packages/device-agent/tsconfig.json', build: true },
     { config: 'packages/installer/tsconfig.json', build: true },
     { config: 'packages/mcp-server/tsconfig.json', build: true },
@@ -74,9 +75,12 @@ const typecheckWaves = [
   ],
   [
     { config: 'packages/core/tsconfig.json', build: true },
+    { config: 'packages/studio-core/tsconfig.test.json', build: false, noEmit: true },
+    { config: 'packages/studio-templates/tsconfig.json', build: true },
   ],
   [
     { config: 'packages/adapters/tsconfig.json', build: true },
+    { config: 'packages/studio-templates/tsconfig.test.json', build: false, noEmit: true },
     { config: 'apps/web/tsconfig.json', build: false, noEmit: true },
   ],
   [

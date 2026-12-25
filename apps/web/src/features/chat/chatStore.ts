@@ -127,41 +127,68 @@ function updateSession(
   updater: (session: ChatSession) => ChatSession,
 ): ChatState {
   if (!sessionId) return state;
-  return {
-    ...state,
-    sessions: state.sessions.map((session) => (session.id === sessionId ? updater(session) : session)),
-  };
+  let changed = false;
+  const sessions = state.sessions.map((session) => {
+    if (session.id !== sessionId) return session;
+    const updated = updater(session);
+    if (updated !== session) changed = true;
+    return updated;
+  });
+  return changed ? { ...state, sessions } : state;
 }
 
-export function appendUserMessageInSession(state: ChatState, sessionId: string | null, content: string): ChatState {
+export function appendUserMessageInSession(
+  state: ChatState,
+  sessionId: string | null,
+  content: string,
+  attachments?: ChatAttachment[],
+): ChatState {
   return updateSession(state, sessionId, (session) => ({
     ...session,
     updatedAt: new Date().toISOString(),
     messages: [
       ...session.messages,
-      { id: nextId('m'), role: 'user', content, status: 'done', createdAt: new Date().toISOString() },
+      {
+        id: nextId('m'),
+        role: 'user',
+        content,
+        status: 'done',
+        createdAt: new Date().toISOString(),
+        ...(attachments?.length ? { attachments } : {}),
+      },
     ],
   }));
 }
 
-export function appendUserMessage(state: ChatState, content: string): ChatState {
-  return appendUserMessageInSession(state, state.activeId, content);
+export function appendUserMessage(
+  state: ChatState,
+  content: string,
+  attachments?: ChatAttachment[],
+): ChatState {
+  return appendUserMessageInSession(state, state.activeId, content, attachments);
 }
 
-/** 一轮提问：追加用户消息 + 打开 assistant 流式消息，返回新状态与消息 id。 */
+/** 一轮提问：追加用户消息 + 打开 assistant 流式消息，返回新状态、助手消息 id 与用户消息 id。 */
 export function beginExchangeInSession(
   state: ChatState,
   sessionId: string | null,
   prompt: string,
-): { state: ChatState; messageId: string } {
-  return startAssistantMessageInSession(appendUserMessageInSession(state, sessionId, prompt), sessionId);
+): { state: ChatState; messageId: string; userMessageId: string } {
+  const withUser = appendUserMessageInSession(state, sessionId, prompt);
+  const target = withUser.sessions.find((s) => s.id === sessionId);
+  const userMessageId = target?.messages.at(-1)?.id ?? '';
+  const started = startAssistantMessageInSession(withUser, sessionId);
+  return { ...started, userMessageId };
 }
 
-export function beginExchange(state: ChatState, prompt: string): { state: ChatState; messageId: string } {
+export function beginExchange(
+  state: ChatState,
+  prompt: string,
+): { state: ChatState; messageId: string; userMessageId: string } {
   return beginExchangeInSession(state, state.activeId, prompt);
 }
 
-/** 开始一条 assistant 流式消息，返回新状态与该消息 id（供增量追加）。 */
+/** 开始一条 assistant 流式消息，返回新状态与该消息 id（先自动收口历史残留 streaming 消息，杜绝同一会话出现多个「正在思考中」）。 */
 export function startAssistantMessageInSession(
   state: ChatState,
   sessionId: string | null,
@@ -171,7 +198,15 @@ export function startAssistantMessageInSession(
     ...session,
     updatedAt: new Date().toISOString(),
     messages: [
-      ...session.messages,
+      ...session.messages.map((message) =>
+        message.status === 'streaming'
+          ? {
+              ...message,
+              status: 'canceled' as const,
+              ...(message.content ? {} : { error: message.error || '上次回复已中断' }),
+            }
+          : message,
+      ),
       {
         id: messageId,
         role: 'assistant',
@@ -215,6 +250,73 @@ export function appendDeltaInSession(
 
 export function appendDelta(state: ChatState, messageId: string, delta: string): ChatState {
   return appendDeltaInSession(state, state.activeId, messageId, delta);
+}
+
+/** 增量写入或更新助手消息的思考/工具执行轨迹步骤（供 Studio 与原生会话流复用）。 */
+export function applyTraceInSession(
+  state: ChatState,
+  sessionId: string | null,
+  messageId: string,
+  step: ChatTraceStep,
+  append = false,
+): ChatState {
+  return patchMessageInSession(state, sessionId, messageId, (message) => {
+    const prev = message.trace ?? [];
+    const idx = step.id ? prev.findIndex((item) => item.id === step.id) : -1;
+    let nextTrace: ChatTraceStep[];
+    if (idx >= 0) {
+      const existing = prev[idx]!;
+      const merged: ChatTraceStep = {
+        ...existing,
+        ...step,
+        detail:
+          append && existing.detail && step.detail
+            ? existing.detail + step.detail
+            : (step.detail ?? existing.detail),
+      };
+      nextTrace = prev.map((item, i) => (i === idx ? merged : item));
+    } else {
+      nextTrace = [...prev, step];
+    }
+    return { ...message, trace: nextTrace };
+  });
+}
+
+export function setMessageAttachmentsInSession(
+  state: ChatState,
+  sessionId: string | null,
+  messageId: string,
+  items: ChatAttachment[],
+): ChatState {
+  if (!messageId || !items.length) return state;
+  return patchMessageInSession(state, sessionId, messageId, (message) => ({
+    ...message,
+    attachments: [...items],
+  }));
+}
+
+export function appendMessageAttachmentsInSession(
+  state: ChatState,
+  sessionId: string | null,
+  messageId: string,
+  items: ChatAttachment[],
+): ChatState {
+  if (!messageId || !items.length) return state;
+  return patchMessageInSession(state, sessionId, messageId, (message) => {
+    const merged = [
+      ...new Map([...(message.attachments ?? []), ...items].map((item) => [item.url, item])).values(),
+    ];
+    return { ...message, attachments: merged };
+  });
+}
+
+export function applyTrace(
+  state: ChatState,
+  messageId: string,
+  step: ChatTraceStep,
+  append = false,
+): ChatState {
+  return applyTraceInSession(state, state.activeId, messageId, step, append);
 }
 
 export function finishMessageInSession(
@@ -264,6 +366,7 @@ export function retryMessageInSession(
     ...message,
     status: 'streaming',
     content: '',
+    trace: undefined,
     error: undefined,
   }));
 }
@@ -299,23 +402,97 @@ export function appendToolMessage(state: ChatState, tool: ToolPayload): ChatStat
   return appendToolMessageInSession(state, state.activeId, tool);
 }
 
+/**
+ * 将服务端已返回（或仍在生成中）的最新助手消息同步回本地对话坞会话：
+ * 解决用户切走页面后再切回工作台时，因本地未收到最终 SSE 帧而残留「正在思考中」的问题。
+ */
+export function syncAssistantMessageInSession(
+  state: ChatState,
+  sessionId: string | null,
+  content: string,
+  stillRunning: boolean,
+  extra?: { attachments?: ChatAttachment[]; trace?: ChatTraceStep[] },
+): ChatState {
+  const clean = content.trim();
+  const extraAttachments = extra?.attachments?.length ? extra.attachments : undefined;
+  const extraTrace = extra?.trace?.length ? extra.trace : undefined;
+  if (!sessionId || (!clean && !stillRunning && !extraAttachments)) return state;
+  return updateSession(state, sessionId, (session) => {
+    const messages = [...session.messages];
+    const last = messages.at(-1);
+    const nextStatus: ChatMessage['status'] = stillRunning ? 'streaming' : 'done';
+    if (last && last.role === 'assistant') {
+      const nextAttachments = extraAttachments
+        ? [...new Map([...(last.attachments ?? []), ...extraAttachments].map((i) => [i.url, i])).values()]
+        : last.attachments;
+      const nextTrace = extraTrace ?? last.trace;
+      const sameAttachments =
+        (nextAttachments?.length ?? 0) === (last.attachments?.length ?? 0) &&
+        (!nextAttachments || nextAttachments.every((item, idx) => item.url === last.attachments?.[idx]?.url));
+      const sameTrace = (nextTrace?.length ?? 0) === (last.trace?.length ?? 0);
+      if (
+        last.status === nextStatus &&
+        last.content === clean &&
+        sameAttachments &&
+        sameTrace &&
+        (!last.error || stillRunning)
+      ) {
+        return session;
+      }
+      messages[messages.length - 1] = {
+        ...last,
+        content: clean || last.content,
+        status: nextStatus,
+        error: undefined,
+        ...(nextAttachments?.length ? { attachments: nextAttachments } : {}),
+        ...(nextTrace?.length ? { trace: nextTrace } : {}),
+      };
+      return { ...session, updatedAt: new Date().toISOString(), messages };
+    }
+    if (!clean && !extraAttachments) return session;
+    messages.push({
+      id: nextId('m'),
+      role: 'assistant',
+      content: clean,
+      status: nextStatus,
+      createdAt: new Date().toISOString(),
+      ...(extraAttachments ? { attachments: extraAttachments } : {}),
+      ...(extraTrace ? { trace: extraTrace } : {}),
+    });
+    return { ...session, updatedAt: new Date().toISOString(), messages };
+  });
+}
+
 export function activeSession(state: ChatState): ChatSession | null {
   return state.sessions.find((session) => session.id === state.activeId) ?? null;
 }
 
-/** 刷新恢复：坏数据直接丢弃，避免整页崩。 */
+/** 刷新恢复：坏数据直接丢弃，并自动收口上次未完成/重启遗留的 streaming 消息。 */
 export function loadChatState(storage: ChatStorage): ChatState {
   try {
     const raw = storage.getItem(CHAT_STORAGE_KEY);
     if (!raw) return emptyChatState();
     const parsed = JSON.parse(raw) as Partial<ChatState>;
     if (!Array.isArray(parsed.sessions)) return emptyChatState();
-    const sessions = parsed.sessions.filter(
-      (session): session is ChatSession =>
-        typeof session?.id === 'string' &&
-        typeof session?.title === 'string' &&
-        Array.isArray(session?.messages),
-    );
+    const sessions = parsed.sessions
+      .filter(
+        (session): session is ChatSession =>
+          typeof session?.id === 'string' &&
+          typeof session?.title === 'string' &&
+          Array.isArray(session?.messages),
+      )
+      .map((session) => ({
+        ...session,
+        messages: session.messages.map((message) =>
+          message.status === 'streaming'
+            ? {
+                ...message,
+                status: 'canceled' as const,
+                ...(message.content ? {} : { error: message.error || '上次回复已中断' }),
+              }
+            : message,
+        ),
+      }));
     const activeId =
       typeof parsed.activeId === 'string' && sessions.some((s) => s.id === parsed.activeId)
         ? parsed.activeId

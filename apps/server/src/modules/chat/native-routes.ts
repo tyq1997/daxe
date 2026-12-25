@@ -1,8 +1,11 @@
+import { startDesktopStream } from './desktop-stream.ts';
+import { submitAntigravitySteer } from './antigravity-chat.ts';
+import { findPhoneLiveSteer, getPhoneLiveTurn, listPhoneLiveSessionIds, registerDesktopSteer } from './live-bridge-turns.ts';
 import { homedir } from 'node:os';
 import { deleteCodexHistory, saveCodexMessages } from './codex-history.ts';
 import { deleteQuotaTurns, quotaNotice, recoverQuotaTurns, saveQuotaTurn } from './quota-turns.ts';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
@@ -19,6 +22,7 @@ import { WorkBuddyDesktopChat } from './workbuddy-desktop.ts';
 import { launchWorkBuddyDesktopTask } from './workbuddy-desktop-launch.ts';
 import { detectWorkBuddyDesktop } from '../agents/workbuddy-detection.ts';
 import { chatAccounts, chatAccountScope, requireChatAccount, codexProfileForThread, codexHistoryForTurn, historyAgent, profileThreads, rememberCodexProfile } from './chat-accounts.ts';
+import { markProfileUsageStale } from '../agents/account-usage.ts';
 import type { SecretVault } from '../secrets/vault.ts';
 import { ChatAttachments, outputRevision, Upload } from './attachments.ts';
 import { remoteSteerToken, sendRemoteSteer } from './remote-steering.ts';
@@ -28,6 +32,7 @@ import { submitRemoteAnswer } from './remote-questions.ts';
 import { SwrCache } from './model-catalog-cache.ts';
 
 const INJECTED_MEMORY_TAIL = /\n*<project-memory\b[\s\S]*?<\/project-memory>\s*$/i;
+const profileStaleMarks = new Map<string, number>();
 const PATROL_SESSION_TITLE_PATTERN =
   /^(?:Daxe\s*(?:事项|自动解阻塞)|按事项难度(?:选择|和指令备注)|复核\s*Daxe\s*阻塞恢复|审核\s*Daxe\s*事项|修复\s*Daxe\s*事项|仓库当前\s*dev\s*基线|只读分析轮巡\s*Git\s*故障)/i;
 
@@ -164,6 +169,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   const active = new Set<string>();
   const steering = new Map<string, {
     agentId: string; sessionId: string; steer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1];
+    reportSteerFailure(messageId: string): void;
   }>();
   const activeTurnCwds = new Map<string, string>();
   const isGrokAgent = (agent: Pick<AgentRecord, 'platformId' | 'adapterType'>) =>
@@ -370,9 +376,10 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         : '此智能体目前没有可用的会话接入。',
     };
     try {
+      const phoneLiveIds = listPhoneLiveSessionIds(deps.db(), agent.id);
       const listKey = `${agent.id}|${query.data.groupId ?? ''}|${query.data.includeArchived ?? ''}|${query.data.currentSessionId ?? ''}`
         + `|${provider.listRevision?.() ?? ''}|${agent.version ?? ''}|${agent.updatedAt ?? ''}|${agent.enabled}|${agent.health ?? ''}`
-        + `|${agent.command ?? ''}|${agent.args ?? ''}|${agent.cwd ?? ''}`;
+        + `|${agent.command ?? ''}|${agent.args ?? ''}|${agent.cwd ?? ''}|${[...phoneLiveIds].sort().join(',')}`;
       const cached = listCache.get(listKey);
       if (cached && Date.now() - cached.at < LIST_CACHE_TTL_MS) {
         return cached.value;
@@ -393,7 +400,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         const boundThreads = profileThreads(deps.db(), agent);
         const boundProfiles = new Map(boundThreads.map((thread) => [thread.id, thread.accountProfileId]));
         const rawList = [...nativeList, ...boundThreads].map((session) =>
-          active.has(`${agent.adapterType}:${session.id}`) ? { ...session, busy: true } : session);
+          active.has(`${agent.adapterType}:${session.id}`) || phoneLiveIds.has(session.id)
+            ? { ...session, busy: true }
+            : session);
         const dedupedMap = new Map<string, (typeof rawList)[number]>();
         for (const session of rawList) {
           const existing = dedupedMap.get(session.id);
@@ -539,7 +548,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     const body = z.object({ accountProfileId: Id.optional(), cwd: z.string().trim().min(1).max(1024).optional() }).strict().safeParse(request.body ?? {});
     if (!body.success) throw appError('VALIDATION_ERROR', '无效的新建会话参数');
     const requestedCwd = body.data.cwd;
-    if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path)) {
+    if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path, deps.db())) {
       throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     }
     const scoped = await requireChatAccount(deps, agent, body.data.accountProfileId);
@@ -572,7 +581,9 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     // A warm catalog must be answered before constructing the provider:
     // nativeChatProvider({ forceDshProbe }) runs synchronous CLI probes that
     // would otherwise defeat the sub-10ms cache-hit path.
-    const candidateKeys = sessionId ? [`${agent.id}|${sessionId}`, `${agent.id}|*`] : [`${agent.id}|*`];
+    const candidateKeys = sessionId
+      ? [`${agent.id}|${sessionId}`, `${agent.id}|`, `${agent.id}|*`]
+      : [`${agent.id}|`, `${agent.id}|*`];
     let cachedKey: string | undefined;
     // TAN-11232：远端 external 的模型目录随桥接心跳实时入库，设置读取只是本地
     // SQLite 查询；跳过 5 分钟缓存，避免刚同步的远程 WorkBuddy 模型在会话页不可见。
@@ -614,6 +625,12 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       const settings = cacheable
         ? (await settingsCache.get(key, () => provider.settings!(sessionId))).value
         : await provider.settings!(sessionId);
+      if (cacheable && provider.settingsScope === 'session' && sessionId && settings.models.length > 0) {
+        const catalogKey = settingsCacheKey(agent, provider, undefined);
+        if (!settingsCache.peek(catalogKey)) {
+          settingsCache.set(catalogKey, { ...settings, modelOverride: undefined });
+        }
+      }
       return reply.header('cache-control', 'no-store').send(settings);
     } catch (error) {
       if (error instanceof DshWriterBusyError) return reply.status(409).send({ error: { code: error.code, message: error.message } });
@@ -688,12 +705,13 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     reply.header('cache-control', 'no-store');
     try {
       const compact = request.headers['x-daex-chat-page'] === 'recent';
+      const phoneLive = !query.data.cursor ? getPhoneLiveTurn(deps.db(), agent.id, id) : undefined;
       const ownerHome = parseJson<Record<string, string>>(agent.env, {})['CODEX_HOME'] || deps.env['CODEX_HOME'];
       const readKey = !query.data.cursor ? `${agent.id}|${id}|${compact ? '1' : '0'}|${ownerHome ?? ''}` : '';
       let snapshot;
       if (readKey) {
         const cachedRead = readCache.get(readKey);
-        if (cachedRead && Date.now() - cachedRead.at < READ_CACHE_TTL_MS && !active.has(`${agent.adapterType}:${id}`)) {
+        if (cachedRead && Date.now() - cachedRead.at < READ_CACHE_TTL_MS && !active.has(`${agent.adapterType}:${id}`) && !phoneLive) {
           snapshot = cachedRead.snapshot;
         } else {
           let inflightRead = readInflight.get(readKey);
@@ -718,8 +736,63 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       let snapshotInterrupted = Boolean(snapshot.interrupted);
       let interruptedReason: string | undefined;
       let mergedSnapshotMessages = snapshot.messages;
-      const isServerActive = active.has(`${agent.adapterType}:${id}`);
+      const isServerActive = active.has(`${agent.adapterType}:${id}`) || Boolean(phoneLive);
       if (isServerActive || snapshot.busy) snapshotInterrupted = false;
+      if (phoneLive) {
+        const appended = [...mergedSnapshotMessages];
+        const cleanUser = stripInjectedProjectMemory(phoneLive.userText).trim();
+        const startedMs = Date.parse(phoneLive.startedAt) || 0;
+        const lastMsg = appended.at(-1);
+        const lastUser = [...appended].reverse().find((m) => m.role === 'user');
+        const hasUserAlready =
+          (lastMsg?.role === 'user' && stripInjectedProjectMemory(lastMsg.content).trim() === cleanUser) ||
+          (lastUser &&
+            stripInjectedProjectMemory(lastUser.content).trim() === cleanUser &&
+            (Date.parse(lastUser.createdAt) || 0) >= startedMs - 15_000);
+        if (cleanUser && !hasUserAlready) {
+          appended.push({
+            id: `phone-live-user-${phoneLive.cloudTurnId}`,
+            role: 'user',
+            content: cleanUser,
+            status: 'done',
+            createdAt: phoneLive.startedAt,
+          });
+        }
+        for (const steered of phoneLive.steers) {
+          const cleanSteer = stripInjectedProjectMemory(steered.text).trim();
+          const alreadyPresent = appended.some(
+            (m) => m.role === 'user' && (m.id === steered.id || (cleanSteer && stripInjectedProjectMemory(m.content).trim() === cleanSteer && (Date.parse(m.createdAt) || 0) >= startedMs - 15_000)),
+          );
+          if (cleanSteer && !alreadyPresent) {
+            appended.push({
+              id: steered.id,
+              role: 'user',
+              content: cleanSteer,
+              status: 'done',
+              createdAt: steered.createdAt,
+            });
+          }
+        }
+        const tailAfterUser = appended.at(-1);
+        if (tailAfterUser?.role === 'assistant' && tailAfterUser.status === 'streaming') {
+          if (phoneLive.assistantText.length > tailAfterUser.content.length) {
+            appended[appended.length - 1] = {
+              ...tailAfterUser,
+              content: phoneLive.assistantText,
+              createdAt: phoneLive.updatedAt,
+            };
+          }
+        } else if (phoneLive.assistantText) {
+          appended.push({
+            id: `phone-live-assistant-${phoneLive.cloudTurnId}`,
+            role: 'assistant',
+            content: phoneLive.assistantText,
+            status: 'streaming',
+            createdAt: phoneLive.updatedAt,
+          });
+        }
+        mergedSnapshotMessages = appended;
+      }
       if (!query.data.cursor && !isServerActive && !snapshot.busy && !snapshot.indexing) {
         const checkpoint = readInflightTurn(agent.id, id);
         if (checkpoint) {
@@ -793,7 +866,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       // Revisions include a server-specific value because generated file URLs are signed for this server lifetime.
       const revision = !query.data.cursor
         ? createHash('sha256').update(JSON.stringify([snapshot, mergedSnapshotMessages, snapshotInterrupted, interruptedReason,
-          busy, isServerActive, outputRevision])).digest('hex')
+          busy, isServerActive, phoneLive?.steerTurnId ?? '', phoneLive?.assistantText ?? '', phoneLive?.steers.length ?? 0, outputRevision])).digest('hex')
         : undefined;
       if (revision && revision === query.data.revision) return reply.code(204).send();
       const home = ownerHome;
@@ -817,6 +890,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         messages,
         busy,
         ...(isServerActive ? { serverActive: true } : {}),
+        ...(phoneLive?.steerTurnId ? { activeSteerTurnId: phoneLive.steerTurnId } : {}),
         interrupted: snapshotInterrupted,
         ...(interruptedReason ? { interruptedReason } : {}),
         revision,
@@ -856,6 +930,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
   app.post(`${prefix}/sessions/:id/steer`, { bodyLimit: 120 * 1024 * 1024 }, async request => {
     const { agent, id, attachments } = source(request);
     const parsed = z.object({
+      submissionId: z.string().uuid().optional(),
       turnId: Id.optional(), remoteToken: z.string().uuid().optional(), external: z.literal(true).optional(), text: z.string().trim().max(40_000), attachments: z.array(Upload).max(20).default([]),
     }).strict().refine(value => (value.turnId || value.external) && (value.text || value.attachments.length)).safeParse(request.body);
     if (!parsed.success) throw appError('VALIDATION_ERROR', '无效的插话内容或附件');
@@ -867,7 +942,21 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       if (!messageId) await attachments.discard(prepared.attached);
       return messageId ? { accepted: true, messageId, items: prepared.attached } : { accepted: false };
     }
-    const target = turnId ? steering.get(turnId) : undefined;
+    const localTarget = turnId ? steering.get(turnId) : undefined;
+    const phoneLiveTarget = !localTarget && turnId && id ? findPhoneLiveSteer(deps.db(), agent.id, id, turnId) : undefined;
+    const target = localTarget ?? (phoneLiveTarget?.steer ? {
+      agentId: agent.id,
+      sessionId: id!,
+      steer: phoneLiveTarget.steer,
+      reportSteerFailure: () => undefined,
+    } : undefined);
+    const isTargetLive = () => Boolean(
+      target && turnId && (
+        localTarget
+          ? steering.get(turnId) === localTarget
+          : Boolean(id && findPhoneLiveSteer(deps.db(), agent.id, id, turnId)?.steer === target.steer)
+      ),
+    );
     const externalProvider = external && !turnId && id && !active.has(`${agent.adapterType}:${id}`)
       ? nativeChatProvider(deps.db(), historyAgent(deps, agent, id), deps.env) : undefined;
     if (!agent.enabled || (!externalProvider?.steerExternal &&
@@ -878,10 +967,37 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       if (agent.scope === 'remote' || agent.deviceId || agent.adapterType === 'external') throw appError('FORBIDDEN', '远程智能体无法读取本机视频路径');
     }
     const prepared = uploads.length ? await attachments.prepare(text, uploads, true, localReferences) : undefined;
+    const recordPhoneSteer = (messageId?: string) => {
+      if (!phoneLiveTarget) return;
+      phoneLiveTarget.steers.push({
+        id: messageId ?? randomUUID(),
+        text: prepared?.text ?? text,
+        createdAt: new Date().toISOString(),
+      });
+      phoneLiveTarget.updatedAt = new Date().toISOString();
+    };
     try {
+      const submissionId = parsed.data.submissionId;
+      if (submissionId && agent.adapterType === 'antigravity' && target && isTargetLive()) {
+        const outcome = await submitAntigravitySteer(
+          written => target.steer(prepared?.text ?? text, prepared, written),
+          reason => {
+            target.reportSteerFailure(submissionId);
+            if (reason === 'rejected' && prepared) void attachments.discard(prepared.attached);
+          },
+        );
+        if (outcome === 'submitted') {
+          recordPhoneSteer(submissionId);
+          return { submitted: true, messageId: submissionId, ...(prepared ? { items: prepared.attached } : {}) };
+        }
+        if (outcome) recordPhoneSteer(submissionId);
+        if (!outcome && prepared) await attachments.discard(prepared.attached);
+        return { accepted: outcome, ...(outcome && prepared ? { items: prepared.attached } : {}) };
+      }
       const accepted = externalProvider?.steerExternal && id
         ? await externalProvider.steerExternal(id, prepared?.text ?? text, prepared)
-        : Boolean(target && turnId && steering.get(turnId) === target && await target.steer(prepared?.text ?? text, prepared));
+        : Boolean(target && isTargetLive() && await target.steer(prepared?.text ?? text, prepared));
+      if (accepted) recordPhoneSteer(submissionId);
       if (!accepted && prepared) await attachments.discard(prepared.attached);
       return { accepted, ...(accepted && prepared ? { items: prepared.attached } : {}) };
     } catch {
@@ -894,7 +1010,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
     const parsed = Turn.safeParse(request.body);
     if (!parsed.success) throw appError('VALIDATION_ERROR', '消息为空、过长或参数不合法');
     const { sessionId, cwd: requestedCwd, prompt, fork, model, effort, permission, accountProfileId } = parsed.data;
-    if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path)) {
+    if (requestedCwd && !isAuthorizedChatCwd(requestedCwd, agent, deps.db().path, deps.db())) {
       throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
     }
     const agentForTurn = await requireChatAccount(deps, agent, accountProfileId ?? codexProfileForThread(deps.db(), agent, sessionId));
@@ -967,9 +1083,16 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       if (!raw.destroyed && !raw.writableEnded) raw.write(': keepalive\n\n');
     }, 15_000);
     let steerId: string | undefined;
+    let unregisterDesktopSteer: (() => void) | undefined;
     let completedSessionId = fork ? undefined : sessionId;
     const turnStartedAt = new Date().toISOString();
     let streamedText = '';
+    // Remote (external) agents finish asynchronously via remote_chat_outbox; opening a live
+    // desktop stream here would immediately mark the turn failed when send() returns empty.
+    const live = agent.adapterType === 'external'
+      ? undefined
+      : startDesktopStream(deps.db(), agent.id, completedSessionId,
+          stripInjectedProjectMemory(prompt).trim(), turnStartedAt, model);
     const prompts = [{ text: prepared.text, offset: 0 }];
     const outputWrites: Promise<void>[] = [];
     const sentOutputs = new Set<string>();
@@ -1078,14 +1201,27 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         onSteerReady: (turnId, steer) => {
           if (!completedSessionId || controller.signal.aborted) return;
           if (steerId) steering.delete(steerId);
+          unregisterDesktopSteer?.();
           steerId = turnId;
           if (persistCodex('streaming')) clearInflightTurn(agent.id, completedSessionId);
-          steering.set(turnId, { agentId: agent.id, sessionId: completedSessionId, steer: async (text, media) => {
+          const wrappedSteer: Parameters<NonNullable<NativeChatTurn['onSteerReady']>>[1] = async (text, media, onSubmitted) => {
             const offset = streamedText.length;
-            const accepted = await steer(text, media);
+            const accepted = await steer(text, media, onSubmitted);
             if (accepted) { prompts.push({ text, offset }); persistCheckpoint(true); }
             return accepted;
-          } });
+          };
+          steering.set(turnId, {
+            agentId: agent.id, sessionId: completedSessionId,
+            reportSteerFailure: messageId => write({ type: 'steerFailed', turnId, messageId }),
+            steer: wrappedSteer,
+          });
+          unregisterDesktopSteer = registerDesktopSteer(deps.db(), {
+            agentId: agent.id,
+            sessionId: completedSessionId,
+            turnId,
+            adapterType: agent.adapterType,
+            steer: wrappedSteer,
+          });
           write({ type: 'steerReady', turnId });
         },
         ...(fork ? { forkFromSessionId: sessionId } : { sessionId }), prompt: prepared.text + context, imagePaths: prepared.imagePaths, images: prepared.images,
@@ -1094,6 +1230,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           const previousBound = completedSessionId ? `${agent.adapterType}:${completedSessionId}` : undefined;
           const previousCheckpointId = checkpointSessionId;
           completedSessionId = session.id;
+          live?.session(session.id, session.title);
           checkpointSessionId = session.id;
           const bound = `${agent.adapterType}:${session.id}`;
           if (previousBound && previousBound !== bound && !fork) {
@@ -1124,6 +1261,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
           if (text.trim()) receivedReply = true;
           const isFirst = streamedText.length === 0;
           streamedText += text;
+          live?.update(streamedText);
           persistCheckpoint(isFirst);
           write({ type: 'delta', text });
         },
@@ -1156,12 +1294,26 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
         void provider.read(completedSessionId).then(snapshot => deps.archiveMemory?.(request, agent, snapshot))
           .catch(() => request.log.debug('会话快照尚未就绪，打开会话时会重新同步记忆'));
       }
+      live?.finish(controller.signal.aborted ? 'cancelled' : 'completed');
+      if (agentForTurn.chatProfileId && !controller.signal.aborted) {
+        const nowMs = Date.now();
+        const prevMark = profileStaleMarks.get(agentForTurn.chatProfileId) ?? 0;
+        if (nowMs - prevMark >= 60_000) {
+          profileStaleMarks.set(agentForTurn.chatProfileId, nowMs);
+          markProfileUsageStale(agentForTurn.chatProfileId);
+        }
+      }
       write({ type: 'done' });
     } catch (error) {
+      live?.finish(controller.signal.aborted ? 'cancelled' : 'failed');
       const targetCheckpointId = checkpointSessionId ?? completedSessionId ?? (fork ? undefined : sessionId);
       const persisted = persistCodex(controller.signal.aborted ? 'canceled' : 'error',
         controller.signal.aborted ? '本轮回复已中断，可发送「继续」。' : errorMessage(error));
       const quota = error instanceof Error && !controller.signal.aborted ? quotaNotice(error.message) : undefined;
+      if (quota && agentForTurn.chatProfileId) {
+        profileStaleMarks.set(agentForTurn.chatProfileId, Date.now());
+        markProfileUsageStale(agentForTurn.chatProfileId);
+      }
       // Codex publishes its turn id only after turn/start succeeds. Rejected drafts
       // must not be recorded as messages or replace a previous failed turn.
       if (!persisted && quota && steerId && targetCheckpointId && agent.adapterType === 'codex') {
@@ -1185,11 +1337,13 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
       } else {
         clearInflightTurn(agent.id, targetCheckpointId);
       }
-      if (!controller.signal.aborted) request.log.info({ adapter: agent.adapterType, errorType: error instanceof Error ? error.name : typeof error }, 'native chat failed');
+      if (!controller.signal.aborted) request.log.info({ adapter: agent.adapterType, errorType: error instanceof Error ? error.name : typeof error, errorMessage: errorMessage(error).slice(0, 300) }, 'native chat failed');
       if (!controller.signal.aborted) write({ type: 'error', message: errorMessage(error),
         ...(error instanceof CodexWriterBusyError || error instanceof DshWriterBusyError ? { code: error.code } : {}) });
     } finally {
       if (steerId) steering.delete(steerId);
+      unregisterDesktopSteer?.();
+      unregisterDesktopSteer = undefined;
       clearTimeout(checkpointTimer);
       clearInterval(heartbeat);
       memory?.close();
@@ -1213,7 +1367,7 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
                     team_id AS teamId, env, enabled, version, updated_at AS updatedAt, model_ref AS modelRef
              FROM agents WHERE enabled = 1 AND (scope IS NULL OR scope = '' OR scope = 'local')
                AND (device_id IS NULL OR device_id = '')
-               AND adapter_type IN ('codex','dsh','antigravity','acp')
+               AND adapter_type IN ('codex','dsh','antigravity','acp','workbuddy')
              ORDER BY updated_at DESC LIMIT 32`).all() as AgentRecord[];
           for (const agent of rows) {
             if (agent.health === 'missing' || agent.health === 'unauthenticated') continue;
@@ -1223,8 +1377,23 @@ export function registerNativeChatRoutes(app: FastifyInstance, deps: {
               if (provider.settingsScope === 'session') {
                 const sessions = await provider.list(false).catch(() => []);
                 const target = [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-                if (!target) continue;
-                await settingsCache.get(settingsCacheKey(agent, provider, target.id), () => provider.settings!(target.id));
+                if (target) {
+                  const warmed = await settingsCache.get(
+                    settingsCacheKey(agent, provider, target.id),
+                    () => provider.settings!(target.id),
+                  );
+                  if (warmed.value.models.length > 0) {
+                    settingsCache.set(settingsCacheKey(agent, provider, undefined), {
+                      ...warmed.value,
+                      modelOverride: undefined,
+                    });
+                  }
+                } else {
+                  await settingsCache.get(
+                    settingsCacheKey(agent, provider, undefined),
+                    () => provider.settings!(undefined),
+                  );
+                }
               } else {
                 await settingsCache.get(settingsCacheKey(agent, provider), () => provider.settings!(undefined));
               }

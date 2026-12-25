@@ -29,6 +29,8 @@ export const DEPENDENCY_MANIFEST_FIELDS = [
 
 const WORKSPACE_PACKAGE_DIRS = {
   '@daex/protocol': ['packages/protocol/'],
+  '@daex/studio-core': ['packages/studio-core/'],
+  '@daex/studio-templates': ['packages/studio-templates/', 'packages/studio-core/'],
   '@daex/core': ['packages/core/', 'packages/protocol/'],
   '@daex/adapters': ['packages/adapters/', 'packages/core/', 'packages/protocol/'],
   '@daex/device-agent': ['packages/device-agent/', 'packages/protocol/'],
@@ -62,6 +64,7 @@ const MODELED_ASSET_READERS = new Map([
   ['packages/core/src/provider/registry.ts', ['packages/core/src/provider/catalog.json']],
   ['packages/adapters/src/codex.ts', []],
   ['packages/adapters/src/codex-app-server.ts', []],
+  ['packages/studio-templates/src/loader.ts', ['packages/studio-templates/templates/', 'packages/studio-templates/design-presets/']],
 ]);
 
 const LOCKFILE_RE = /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-workspace\.yaml|\.npmrc|pnpmfile\.cjs|\.pnpmfile\.cjs)$|^patches\//;
@@ -206,7 +209,8 @@ export function retryableFailure(output) {
 
 export function sensitive(file) {
   // TAN-11195：delivery 集成测试会创建真实 Git 仓库并执行 revert/push，独占执行避免与批次抢磁盘。
-  return /\/(?:sync|tan11178-auto-sync|chat-page|chat-split-page|issue-board-dom|indexes|delivery)\.test\.ts$/.test(file) ||
+  // TAN-11264：templates-build 集成测试会对 3 套模板执行真实依赖安装与 vite build，独占执行避免争抢 IO。
+  return /\/(?:sync|tan11178-auto-sync|chat-page|chat-split-page|issue-board-dom|indexes|delivery|templates-build)\.test\.ts$/.test(file) ||
     /\/automation-patrol\/(?:wake-integration|capacity|line-health|unattended-soak|patrol|patrol-priority|patrol-selection|handoff|stuck|recovery|overlap|merge-diagnosis|verification-cache|merge-repair)\.test\.ts$/.test(file);
 }
 

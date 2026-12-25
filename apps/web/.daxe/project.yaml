@@ -1,0 +1,48 @@
+# Daxe Studio Project Configuration (schemaVersion: 1)
+# 密钥仅允许使用 secret:// 引用，严禁写入明文。
+schemaVersion: 1
+project:
+  name: Daxe 管理后台 (admin.daxe.online)
+  slug: admin-daxe-online
+  type: web
+platforms:
+  - id: web
+    target: web
+    enabled: true
+    entryServiceId: web
+services:
+  - id: web
+    role: frontend
+    adapter: generic-web
+    cwd: .
+    packageManager: npm
+    commands:
+      install: npm install
+      dev: npm run dev
+      build: npm run build
+      typecheck: npm run typecheck
+    host: 127.0.0.1
+    healthcheckPath: /
+    autoStart: true
+    dependsOn: []
+design:
+  systemFile: .daxe/DESIGN.md
+  themeMode: system
+preview:
+  kind: web
+  defaultServiceId: web
+  defaultRoute: /?admin=1#/admin/home
+  defaultViewport: desktop
+  autoOpen: true
+  injectBridge: true
+  idleTimeoutSec: 900
+git:
+  autoInit: true
+  snapshotBeforeAiEdit: true
+  defaultBranch: main
+  ignorePatterns: []
+agents:
+  rulesFile: .daxe/rules.md
+  autoVerifyAfterEdit: true
+  capturePreviewOnVerify: true
+  allowAutoInstallDeps: false

@@ -1293,6 +1293,10 @@ export class AccountRelayScheduler {
       label: input.label !== undefined ? input.label : previous?.label ?? null,
     };
     this.profiles.set(input.id, profile);
+    if (previous?.enabled && !profile.enabled) {
+      this.clearRiskBlocksForProfile(input.id);
+      this.dropLeasesForProfile(input.id, this.now());
+    }
     if (!this.lifecycles.has(input.id)) {
       const now = this.now();
       if (input.state === 'cooling' && (input.cooldownUntil || input.resetAt)) {
@@ -1319,8 +1323,9 @@ export class AccountRelayScheduler {
           suggestion: PROFILE_FAULT_SUGGESTIONS[fault],
           circuitReason: isProfileRiskFault(fault) ? 'risk' : 'probe-exhausted',
         });
-        // 从持久化记录恢复出的风控熔断同样要拦住同设备换号硬撞，直到人工重置/重登探测。
-        if (isProfileRiskFault(fault)) {
+        // 从持久化记录恢复出的风控熔断同样要拦住同设备换号硬撞，直到人工重置/重登探测；
+        // 但已停用的账号不再参与接力，不得锁死同设备其他正常账号或默认账号。
+        if (profile.enabled && isProfileRiskFault(fault)) {
           this.addRiskBlocks(null, profile.deviceId, input.id, fault, now);
         }
       } else {
@@ -1333,6 +1338,43 @@ export class AccountRelayScheduler {
   getProfile(profileId: string): AccountRelayProfile | undefined {
     const profile = this.profiles.get(profileId);
     return profile ? { ...profile } : undefined;
+  }
+
+  listProfileIds(): string[] {
+    return [...this.profiles.keys()];
+  }
+
+  /** 移除已删除的账号 Profile，并清理其残留租约、粘性、唤醒与风控熔断锁。 */
+  removeProfile(profileId: string, now: Date = this.now()): boolean {
+    const existed = this.profiles.delete(profileId);
+    this.lifecycles.delete(profileId);
+    this.dropLeasesForProfile(profileId, now);
+    this.clearRiskBlocksForProfile(profileId);
+    for (const [scope, stickyId] of this.stickies) {
+      if (stickyId === profileId) this.stickies.delete(scope);
+    }
+    let wakesChanged = false;
+    for (const [key, entry] of this.wakes) {
+      if (!entry.wake.profileIds.includes(profileId)) continue;
+      const remaining = entry.wake.profileIds.filter((id) => id !== profileId);
+      wakesChanged = true;
+      if (remaining.length === 0) this.wakes.delete(key);
+      else entry.wake.profileIds = remaining;
+    }
+    if (wakesChanged) this.armTimer();
+    return existed;
+  }
+
+  /** 清理指向已删除或已停用账号的孤儿风控熔断锁，避免删号/停用后永久阻断同设备派单。 */
+  pruneOrphanRiskBlocks(activeEnabledProfileIds: ReadonlySet<string>): number {
+    let removed = 0;
+    for (const [key, block] of this.riskBlocks) {
+      if (!activeEnabledProfileIds.has(block.profileId)) {
+        this.riskBlocks.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   lifecycle(profileId: string): ProfileLifecycle | null {

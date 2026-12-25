@@ -7,7 +7,32 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { closeDatabase, openDatabase } from '../../db/client.ts';
 import { migrateDatabase } from '../../db/migrate.ts';
-import { AntigravityChat, antigravityWorktreeBusy } from './antigravity-chat.ts';
+import { AntigravityChat, antigravityWorktreeBusy, submitAntigravitySteer } from './antigravity-chat.ts';
+
+test('AntiGravity 插话仅在写入成功后返回，区分延迟拒绝和连接中断', async () => {
+  const failures: string[] = [];
+  const report = (reason: string) => failures.push(reason);
+  let finish!: (ok: boolean) => void;
+  let disconnect!: (error: Error) => void;
+  const first = submitAntigravitySteer(written => new Promise(resolve => {
+    finish = resolve;
+    written();
+  }), report);
+  const second = submitAntigravitySteer(written => new Promise((_, reject) => {
+    disconnect = reject;
+    written();
+  }), report);
+  assert.deepEqual(await Promise.all([first, second]), ['submitted', 'submitted']);
+  assert.deepEqual(failures, []);
+  disconnect(new Error('closed'));
+  finish(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(failures, ['unconfirmed', 'rejected']);
+  assert.equal(await submitAntigravitySteer(async () => false, report), false);
+  await assert.rejects(submitAntigravitySteer(async () => { throw new Error('write failed'); }, report), /write failed/);
+  assert.equal(await submitAntigravitySteer(async written => { written(); return true; }, report), 'submitted');
+  assert.deepEqual(failures, ['unconfirmed', 'rejected']);
+});
 
 test('Antigravity 在首条消息前登记会话，工具上报进展，子进程关闭后才允许接力', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-activity-'));

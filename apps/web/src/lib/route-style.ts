@@ -28,6 +28,7 @@ export const ROUTE_STYLE_NAMES = [
   'runs',
   'settings',
   'smart-issues',
+  'studio',
   'teams',
   'workbench',
   'workflow',
@@ -55,10 +56,10 @@ export interface RouteStyleLoader {
 const DEFAULT_TIMEOUT_MS = 15_000;
 const STYLE_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 const CORE_LINK_SELECTOR =
-  'link[data-daex-core-style], link[rel="stylesheet"][href$="/styles.css"], link[rel="stylesheet"][href="styles.css"]';
+  'link[data-daex-core-style], link[rel="stylesheet"][href*="/styles.css"], link[rel="stylesheet"][href^="styles.css"]';
 const ROUTE_LINK_SELECTOR = 'link[data-daex-route-style]';
 
-/** 按核心样式表所在目录解析同级的 styles/<name>.css（保留相对路径形态）。 */
+/** 按核心样式表所在目录解析同级的 styles/<name>.css（并继承 ?v= 构建版本参数）。 */
 export function resolveRouteStyleHref(name: string, doc: Document): string | null {
   if (!STYLE_NAME_RE.test(name)) return null;
   const baseURI = doc.baseURI && doc.baseURI !== 'about:blank' ? doc.baseURI : doc.location?.href;
@@ -67,7 +68,10 @@ export function resolveRouteStyleHref(name: string, doc: Document): string | nul
   try {
     if (coreHref && baseURI) {
       const coreUrl = new URL(coreHref, baseURI);
-      return new URL(`styles/${name}.css`, coreUrl).href;
+      const version = coreUrl.searchParams.get('v');
+      const target = new URL(`styles/${name}.css`, coreUrl);
+      if (version) target.searchParams.set('v', version);
+      return target.href;
     }
     if (baseURI && baseURI !== 'about:blank') {
       return new URL(`styles/${name}.css`, baseURI).href;

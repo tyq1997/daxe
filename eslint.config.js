@@ -16,6 +16,8 @@ export default tseslint.config(
       // 聊天页测试的临时编译目录，可能被并行测试留在工作树里。
       '**/.tmp-chat-page-*/**',
       'apps/web/.tmp-{assignee,detail-team,properties}-*/**',
+      // 官方模板骨架（含 {{var}} 占位符与独立 Vite 工程源码）不参与根仓 ESLint。
+      'packages/studio-templates/templates/**',
     ],
   },
   js.configs.recommended,

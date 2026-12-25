@@ -6,6 +6,8 @@ import { writeCurrentTeam } from '../teams/team-context.ts';
 
 export interface AuthPageProps {
   mode: 'login' | 'register';
+  /** 是否允许注册（admin.daxe.online 仅保留登录，关闭注册画面与入口）。 */
+  allowRegister?: boolean;
   session?: SessionClient;
   onSuccess?: () => void;
   onSwitchMode?: (mode: 'login' | 'register') => void;
@@ -54,7 +56,15 @@ function AuthIdentity(): JSX.Element {
   );
 }
 
-export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, onSkip }: AuthPageProps): JSX.Element {
+export function AuthPage({
+  mode,
+  allowRegister = true,
+  session: sessionProp,
+  onSuccess,
+  onSwitchMode,
+  onSkip,
+}: AuthPageProps): JSX.Element {
+  const activeMode: 'login' | 'register' = allowRegister ? mode : 'login';
   const [remember, setRemember] = useState(true);
   const [agreedTerms, setAgreedTerms] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
@@ -138,7 +148,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
       setSentEmail(address);
       setVerificationCode('');
     } catch (cause) {
-      setError(friendlyError((cause as { status?: number }).status ?? 0, cause instanceof Error ? cause.message : '', mode));
+      setError(friendlyError((cause as { status?: number }).status ?? 0, cause instanceof Error ? cause.message : '', activeMode));
     } finally {
       inFlight.current = false;
       setAction(null);
@@ -154,7 +164,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
     try {
       if (!emailFormatValid) throw new Error('请输入有效的邮箱地址');
       try { globalThis.localStorage?.setItem(REMEMBER_SESSION_KEY, String(remember)); } catch { /* ignore */ }
-      if (mode === 'register' && !completed) {
+      if (activeMode === 'register' && !completed) {
         if (!name.trim()) throw new Error('请填写显示名称');
         if (password.length < 8) throw new Error('密码至少 8 位');
         if (!passwordHasLettersAndDigits) throw new Error('密码需同时包含字母和数字');
@@ -176,7 +186,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
       }
       setError(accountReady
         ? '邮箱已验证，暂时无法自动登录。请点击重试登录，或前往登录页。'
-        : friendlyError(status, cause instanceof Error ? cause.message : '', mode));
+        : friendlyError(status, cause instanceof Error ? cause.message : '', activeMode));
     } finally {
       inFlight.current = false;
       setAction(null);
@@ -202,8 +212,12 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
           <div className="auth-panel__inner">
             <AuthIdentity />
             <h1>已登录</h1>
-            <p className="auth-sub">你可以继续使用工作区。</p>
-            {onSuccess && <button type="button" className="auth-submit" onClick={onSuccess}>进入工作区 <span aria-hidden="true">→</span></button>}
+            <p className="auth-sub">{allowRegister ? '你可以继续使用工作区。' : '你可以继续访问管理后台。'}</p>
+            {onSuccess && (
+              <button type="button" className="auth-submit" onClick={onSuccess}>
+                {allowRegister ? '进入工作区' : '进入管理后台'} <span aria-hidden="true">→</span>
+              </button>
+            )}
             <p className="auth-switch">
               <button type="button" data-testid="auth-logout" disabled={busy} onClick={() => void logout()}>退出登录</button>
             </p>
@@ -218,9 +232,15 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
       <section className="auth-panel" aria-labelledby="auth-title">
         <div className="auth-panel__inner">
           <AuthIdentity />
-          <h1 id="auth-title">{mode === 'register' ? '创建你的账号' : '登录工作区'}</h1>
+          <h1 id="auth-title">
+            {activeMode === 'register' ? '创建你的账号' : allowRegister ? '登录工作区' : '登录管理后台'}
+          </h1>
           <p className="auth-sub">
-            {mode === 'register' ? '使用邮箱验证码完成注册。' : '使用你的 daxe 账号继续。'}
+            {activeMode === 'register'
+              ? '使用邮箱验证码完成注册。'
+              : allowRegister
+                ? '使用你的 daxe 账号继续。'
+                : '仅限管理员账号登录。'}
           </p>
 
           <form
@@ -230,7 +250,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
             }}
           >
             <fieldset className="auth-fields" disabled={busy}>
-              {mode === 'register' && (
+              {activeMode === 'register' && (
                 <label className="auth-field">
                   <span>姓名</span>
                   <input
@@ -272,7 +292,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
                       }
                     }}
                   />
-                  {mode === 'register' && !completed && (
+                  {activeMode === 'register' && !completed && (
                     <button type="button" className="auth-send-code" data-testid="auth-send-code" disabled={!emailFormatValid} onClick={() => void sendCode()}>
                       {action === 'send' ? '发送中…' : codeSent ? '重新发送' : '发送验证码'}
                     </button>
@@ -288,7 +308,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
                   </small>
                 )}
               </div>
-              {mode === 'register' && !completed && (
+              {activeMode === 'register' && !completed && (
                 <label className="auth-field">
                   <span>邮箱验证码</span>
                   <input
@@ -319,13 +339,13 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
                   required
                   value={password}
                   data-testid="auth-password"
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder={mode === 'register' ? '至少 8 位，含字母和数字' : '输入密码'}
+                  autoComplete={activeMode === 'register' ? 'new-password' : 'current-password'}
+                  placeholder={activeMode === 'register' ? '至少 8 位，含字母和数字' : '输入密码'}
                   readOnly={completed}
                   onChange={(event) => setPassword(event.target.value)}
                 />
               </label>
-              {mode === 'register' && !completed && (
+              {activeMode === 'register' && !completed && (
                 <label className="auth-field">
                   <span>确认密码</span>
                   <input
@@ -353,7 +373,7 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
                 保持登录状态
               </label>
 
-              {mode === 'register' && !completed && (
+              {activeMode === 'register' && !completed && (
                 <div className="auth-terms">
                   <label className="auth-remember auth-terms__check">
                     <input
@@ -386,8 +406,8 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
                 </div>
               )}
 
-              <button type="submit" className="auth-submit" data-testid="auth-submit" disabled={mode === 'register' && !completed && !agreedTerms}>
-                {action === 'submit' ? '处理中…' : mode === 'register' ? (completed ? '重试登录' : '注册并登录') : '登录'}
+              <button type="submit" className="auth-submit" data-testid="auth-submit" disabled={activeMode === 'register' && !completed && !agreedTerms}>
+                {action === 'submit' ? '处理中…' : activeMode === 'register' ? (completed ? '重试登录' : '注册并登录') : '登录'}
                 <span aria-hidden="true">→</span>
               </button>
             </fieldset>
@@ -399,24 +419,28 @@ export function AuthPage({ mode, session: sessionProp, onSuccess, onSwitchMode, 
             </p>
           )}
 
-          <div className="auth-footer">
-            <p className="auth-switch">
-              {mode === 'register' ? (
-                <>
-                  已有账号？
-                  <button type="button" onClick={() => onSwitchMode?.('login')} data-testid="auth-to-login">去登录</button>
-                </>
-              ) : (
-                <>
-                  没有账号？
-                  <button type="button" onClick={() => onSwitchMode?.('register')} data-testid="auth-to-register">注册</button>
-                </>
+          {(allowRegister || onSkip) && (
+            <div className="auth-footer">
+              {allowRegister && (
+                <p className="auth-switch">
+                  {activeMode === 'register' ? (
+                    <>
+                      已有账号？
+                      <button type="button" onClick={() => onSwitchMode?.('login')} data-testid="auth-to-login">去登录</button>
+                    </>
+                  ) : (
+                    <>
+                      没有账号？
+                      <button type="button" onClick={() => onSwitchMode?.('register')} data-testid="auth-to-register">注册</button>
+                    </>
+                  )}
+                </p>
               )}
-            </p>
-            {onSkip && (
-              <button type="button" className="auth-skip" onClick={onSkip} data-testid="auth-skip">先浏览工作区</button>
-            )}
-          </div>
+              {onSkip && (
+                <button type="button" className="auth-skip" onClick={onSkip} data-testid="auth-skip">先浏览工作区</button>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

@@ -488,7 +488,7 @@ export function nativeChatProvider(
     profile?: { env?: Record<string, string>; home?: string | null };
   } = {},
 ): ChatProvider | null {
-  const acceptCwd = (cwd: string) => isAuthorizedChatCwd(cwd, agent, db.path);
+  const acceptCwd = (cwd: string) => isAuthorizedChatCwd(cwd, agent, db.path, db);
   if (agent.adapterType === 'workbuddy') {
     const baseUrl = env['DAEX_WORKBUDDY_GATEWAY_URL']?.trim() || env['WB_GATEWAY_BASE']?.trim();
     const token = env['CODEBUDDY_GATEWAY_PASSWORD']?.trim() || env['DAEX_WORKBUDDY_GATEWAY_TOKEN']?.trim();

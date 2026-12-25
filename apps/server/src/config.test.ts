@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { isAbsolute, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { ConfigError, loadConfig } from './config.ts';
+import { resolveDbPath } from './db/client.ts';
 
 test('默认拒绝：无 AUTH_TOKEN 且未显式允许 → ConfigError', () => {
   assert.throws(() => loadConfig({}), ConfigError);
@@ -70,4 +73,17 @@ test('内置测试团队默认关闭，显式 DAEX_BOOTSTRAP_DEFAULT_TEAM=1 才�
     loadConfig({ AUTH_TOKEN: 'x', DAEX_BOOTSTRAP_DEFAULT_TEAM: '0' }).bootstrapDefaultTeam,
     false,
   );
+});
+
+test('dbPath 始终与 resolveDbPath 一致且为绝对路径，避免不同 cwd 分库', () => {
+  const defaultCfg = loadConfig({ AUTH_TOKEN: 'x' });
+  assert.equal(isAbsolute(defaultCfg.dbPath), true);
+  assert.equal(defaultCfg.dbPath, resolveDbPath({ AUTH_TOKEN: 'x' }));
+
+  const custom = join(tmpdir(), 'daex-custom-config.db');
+  const daexCfg = loadConfig({ AUTH_TOKEN: 'x', DAEX_DB_PATH: custom });
+  assert.equal(daexCfg.dbPath, resolveDbPath({ DAEX_DB_PATH: custom }));
+
+  const dbPathCfg = loadConfig({ AUTH_TOKEN: 'x', DB_PATH: custom });
+  assert.equal(dbPathCfg.dbPath, resolveDbPath({ DB_PATH: custom }));
 });

@@ -13,10 +13,14 @@ const configs = [
   // 库先编译，app 层才能对 @daex/* 做类型解析。
   { config: 'packages/protocol/tsconfig.json', noEmit: false },
   { config: 'packages/core/tsconfig.json', noEmit: false },
+  { config: 'packages/studio-core/tsconfig.json', noEmit: false },
+  { config: 'packages/studio-templates/tsconfig.json', noEmit: false },
   { config: 'packages/adapters/tsconfig.json', noEmit: false },
   { config: 'packages/installer/tsconfig.json', noEmit: false },
   { config: 'packages/device-agent/tsconfig.json', noEmit: false },
-  // 适配器测试的契约（TAN-9949：测试也必须过类型检查）。
+  // 适配器与核心包测试的契约（TAN-9949：测试也必须过类型检查）。
+  { config: 'packages/studio-core/tsconfig.test.json', noEmit: true },
+  { config: 'packages/studio-templates/tsconfig.test.json', noEmit: true },
   { config: 'packages/adapters/tsconfig.test.json', noEmit: true },
   { config: 'packages/device-agent/tsconfig.test.json', noEmit: true },
   { config: 'apps/server/tsconfig.json', noEmit: true },

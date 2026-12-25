@@ -54,6 +54,32 @@ DAEX_API_URL=http://127.0.0.1:5181 DAEX_TOKEN=dev-token node packages/mcp-server
 | `add_comment` | `POST /api/issues/:id/comments` | 作者类型固定 agent |
 | `list_projects` | `GET /api/projects` | 含进度 |
 
+## Daxe Studio 工具（TAN-11269，13 个）
+
+Studio 工具全部只通过 REST 控制面访问 Studio（不直接读写本机文件或启动进程），并接入 `mcp-policy` 风险分级：查询类自动放行，建站/预览启停/核销/构建等写操作需要确认或在已授权会话内放行。
+
+| 工具 | REST | 说明 |
+| --- | --- | --- |
+| `studio_list_templates` | `GET /api/studio/templates` | 按项目类型、来源（官方 `builtin` / 自定义 / 外部市场 `registry_remote`）、可见范围、标签、关键字检索 |
+| `studio_create_project` | `POST /api/studio/projects/from-template` + `POST /api/studio/projects` | 基于模板与可选 `designMarkdown`（写入 `.daxe/DESIGN.md`）建站并自动注册 Studio 项目 |
+| `studio_get_project` | `GET /api/studio/projects/:id` + `/files/content` | 读取 `.daxe/project.yaml`、`DESIGN.md`/`rules.md` 摘要与脚本 |
+| `studio_save_project_as_template` | `POST /api/studio/templates/from-project` | 复用 S9 接口将项目沉淀为可复用模板 |
+| `studio_check_env` | `POST /api/studio/env/check` | Node、包管理器、Git 环境检查 |
+| `studio_start_preview` | `POST /api/studio/projects/:id/sessions/start` | 启动/复用预览会话与隔离代理 |
+| `studio_stop_preview` | `POST /api/studio/sessions/:sessionId/stop` | 按 `sessionId` 停止单个，或按 `projectId` 停止全部活跃预览 |
+| `studio_get_status` | `GET /api/studio/projects/:id` / `GET /api/studio/sessions/:sessionId` | 返回 phase、`ready`、`hmrReady`、`previewTarget` 与错误数 |
+| `studio_get_errors` | `GET /api/studio/sessions/:sessionId/diagnostics` | 用 `sessionId` 或 `projectId` 聚合编译/类型/运行时/控制台/网络/构建诊断 |
+| `studio_capture_preview` | `POST /api/studio/sessions/:sessionId/screenshots/capture` + `GET` 资产 | 桌面原生或 Playwright 截图；默认同时返回可直接查看的 PNG image content 做视觉自检 |
+| `studio_list_annotations` | `GET /api/studio/projects/:id/annotations` | 拉取页面元素批注队列（可按状态/路由/会话过滤） |
+| `studio_resolve_annotation` | `PATCH /api/studio/annotations/:annotationId` | 核销批注（默认 `resolved`，可写核销说明） |
+| `studio_build_project` | `POST /api/studio/projects/:id/build` | 执行生产构建，返回 `ok`/产物清单/诊断日志 |
+
+**标准 AI 自主验证闭环**（同时写入 Studio 默认 `.daxe/rules.md` 与内置 MCP 引导）：
+
+`修改代码 → studio_get_status 等 HMR 就绪 → studio_get_errors 确认 0 错误 → studio_capture_preview 截图肉眼自检排版/白屏 → 如有用户批注则调 studio_resolve_annotation 核销`
+
+HMR `updated` / `full-reload` 成功后会清理旧页面实例的编译、运行时、控制台与网络诊断，确保修复后 `studio_get_errors` 能归零；若新页面仍出错，桥接脚本会重新上报。
+
 ## 错误约定（验收 2）
 
 `tools/call` 永远返回 MCP 结果而不是 JSON-RPC 崩溃：

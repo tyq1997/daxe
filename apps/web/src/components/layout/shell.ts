@@ -88,8 +88,13 @@ function teamMenuAttributes(team: SidebarTeamItem): string {
     ? `aria-keyshortcuts="Shift+F10" data-team-menu-id="${escapeHtml(team.id)}"` : '';
 }
 
-/** 无团队时只显示新建入口，不显示占位团队。 */
-export function SidebarTeamSection(teams: SidebarTeamItem[], currentTeamId: string | null): string {
+/** 无团队时只显示新建入口，不显示占位团队；默认折叠团队子菜单，点击团队行展开/收起。 */
+export function SidebarTeamSection(
+  teams: SidebarTeamItem[],
+  currentTeamId: string | null,
+  options: { expanded?: boolean } = {},
+): string {
+  const expanded = options.expanded === true;
   const team = teams.find((item) => item.id === currentTeamId) ?? teams[0];
   if (!team) return `
     <div class="sidebar-team" data-sidebar-team-root>
@@ -104,9 +109,10 @@ export function SidebarTeamSection(teams: SidebarTeamItem[], currentTeamId: stri
   const nav = (navKey: 'home' | 'triage' | 'issues' | 'projects', label: string, iconName: ShellIcon): string => `
         <a class="nav-item" href="${teamHref(team.id, navKey)}" data-nav="${label}" data-nav-scope="team" data-nav-key="${navKey}" title="${label}">${icon(iconName, 'h-3.5 w-3.5')}<span class="nav-label">${label}</span></a>`;
   const expandedTeam = `
-      <a class="sidebar-team__row" href="${teamHref(team.id, 'home')}" ${teamMenuAttributes(team)}>
+      <a class="sidebar-team__row" href="${teamHref(team.id, 'home')}" data-sidebar-team-toggle aria-expanded="${expanded ? 'true' : 'false'}" ${teamMenuAttributes(team)}>
         <span class="sidebar-team__avatar" data-sidebar-team-key>${key}</span>
         <span class="sidebar-team__name" data-sidebar-team-name>${name}</span>
+        <span class="sidebar-team__caret" aria-hidden="true">▸</span>
       </a>
       <nav class="sidebar-team__nav" aria-label="${name} 团队导航">
         ${nav('home', '主页', 'home')}
@@ -115,7 +121,7 @@ export function SidebarTeamSection(teams: SidebarTeamItem[], currentTeamId: stri
         ${nav('projects', '项目', 'projects')}
       </nav>`;
   return `
-    <div class="sidebar-team" data-sidebar-team-root>
+    <div class="sidebar-team" data-sidebar-team-root data-team-collapsed="${expanded ? '0' : '1'}">
       <div class="sidebar-section-label sidebar-team__label">
         <span>你的团队</span>
         <button id="team-add" type="button" class="sidebar-team__add" title="新建团队" aria-label="新建团队">${icon('plus')}</button>
@@ -179,6 +185,7 @@ export function Sidebar(state: SidebarState): string {
 
       <div class="sidebar-section-label">工作区</div>
       <nav class="sidebar-nav" aria-label="工作区导航">
+        ${navItem('studio', '开发工作台', null, '#/studio')}
         ${navItem('automation', '自动化', null, '#/automation')}
         ${navItem('agents', '智能体', null, '#/agents')}
         ${navItem('kb', '记忆库', null, '#/kb')}

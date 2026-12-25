@@ -355,6 +355,11 @@
   font-weight: 600;
 }
 
+.chat-pane__agent-select:disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
 .chat-pane__model-badge {
   font-size: 11px;
   color: var(--muted);

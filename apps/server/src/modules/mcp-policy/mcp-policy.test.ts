@@ -30,6 +30,75 @@ test('风险分级：只读自动放行；写入需确认；未知/危险工具�
   assert.equal(unknown.needsSecondConfirm, true);
 });
 
+test('Studio MCP 权限门禁：查询/截图/诊断/连通测试自动放行，建站/导入/预览/核销/构建/部署/仓库写入需要确认', () => {
+  for (const name of [
+    'studio_list_templates',
+    'studio_list_projects',
+    'studio_get_project',
+    'studio_check_env',
+    'studio_get_status',
+    'studio_get_errors',
+    'studio_capture_preview',
+    'studio_list_annotations',
+    'studio_get_deploy_config',
+    'studio_test_deploy',
+    'studio_get_repo_status',
+    'studio_get_database_config',
+    'studio_test_database',
+    'studio_list_database_tables',
+    'studio_list_database_backups',
+    'studio_prepare_database_confirm',
+  ]) {
+    const assessment = assessToolCall(name, {});
+    assert.equal(assessment.risk, 'read', `${name} 应为只读`);
+    assert.equal(assessment.needsConfirmation, false, `${name} 不应要求确认`);
+  }
+  for (const name of [
+    'studio_create_project',
+    'studio_import_project',
+    'studio_delete_project',
+    'studio_save_project_as_template',
+    'studio_start_preview',
+    'studio_stop_preview',
+    'studio_resolve_annotation',
+    'studio_build_project',
+    'studio_configure_deploy',
+    'studio_run_deploy',
+    'studio_stop_deploy',
+    'studio_configure_repo',
+    'studio_push_repo',
+    'studio_configure_database',
+    'studio_init_test_database',
+    'studio_query_database_rows',
+    'studio_backup_database',
+  ]) {
+    const assessment = assessToolCall(name, { projectId: 'p1' });
+    assert.equal(assessment.risk, 'write', `${name} 应为写操作`);
+    assert.equal(assessment.needsConfirmation, true, `${name} 必须经过确认门禁`);
+    assert.ok(
+      assessment.reason.includes('Studio') ||
+        assessment.reason.includes('预览') ||
+        assessment.reason.includes('构建') ||
+        assessment.reason.includes('核销') ||
+        assessment.reason.includes('项目') ||
+        assessment.reason.includes('模板') ||
+        assessment.reason.includes('部署') ||
+        assessment.reason.includes('仓库') ||
+        assessment.reason.includes('数据库'),
+    );
+  }
+  for (const name of ['studio_insert_database_row', 'studio_update_database_row']) {
+    const assessment = assessToolCall(name, { projectId: 'p1' });
+    assert.equal(assessment.risk, 'write');
+    assert.equal(assessment.needsSecondConfirm, true, `${name} 必须二次确认`);
+  }
+  for (const name of ['studio_delete_database_row', 'studio_execute_database_sql', 'studio_delete_database_backup']) {
+    const assessment = assessToolCall(name, { projectId: 'p1' });
+    assert.equal(assessment.risk, 'danger');
+    assert.equal(assessment.needsSecondConfirm, true, `${name} 必须二次确认`);
+  }
+});
+
 test('批量阈值：影响 10 条不触发，11 条触发二次确认', () => {
   assert.equal(
     assessToolCall('set_state', {

@@ -187,7 +187,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): 
   };
 
   const centralUser = (body: unknown) => z.object({
-    user: z.object({ id: z.string().min(1), email: z.email(), name: z.string().min(1), emailVerified: z.literal(true) }),
+    user: z.object({
+      id: z.string().min(1),
+      email: z.email(),
+      name: z.string().min(1),
+      emailVerified: z.literal(true),
+      role: z.enum(['user', 'admin']).optional(),
+    }),
   }).safeParse(body);
 
   const guard = (request: FastifyRequest, reply: FastifyReply, bucket: string): boolean => {

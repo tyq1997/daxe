@@ -177,4 +177,36 @@ export class DaexClient {
     }
     return payload as T;
   }
+
+  /** GET 二进制资产（如 Studio 截图 PNG）；沿用同一 baseUrl / token，不把二进制当 JSON 解析。 */
+  async requestBinary(
+    path: string,
+    options: Pick<RequestOptions, 'headers'> = {},
+  ): Promise<{ data: Uint8Array; mimeType: string | null }> {
+    const url = new URL(`${this.baseUrl}${path}`);
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
+    if (this.token) headers['x-daex-token'] = this.token;
+    const response = await this.fetchImpl(url.toString(), { method: 'GET', headers });
+    if (!response.ok) {
+      const text = await response.text();
+      let payload: unknown;
+      try {
+        payload = text ? JSON.parse(text) : undefined;
+      } catch {
+        payload = text;
+      }
+      const error = (payload as { error?: { code?: string; message?: string; details?: unknown } })
+        ?.error;
+      throw new DaexApiError(
+        response.status,
+        error?.code ?? `HTTP_${response.status}`,
+        error?.message ?? `Daex API 返回 HTTP ${response.status}`,
+        error?.details,
+      );
+    }
+    return {
+      data: new Uint8Array(await response.arrayBuffer()),
+      mimeType: response.headers.get('content-type')?.split(';')[0]?.trim() ?? null,
+    };
+  }
 }

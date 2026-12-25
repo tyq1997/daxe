@@ -1,3 +1,4 @@
+import { desktopStreams, type DesktopStream } from './desktop-stream.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DbHandle } from '../../db/client.ts';
 import type { ChatProvider } from './native-sessions.ts';
@@ -5,7 +6,7 @@ import { collectPatrolSessionIds, isPatrolSessionTitle, stripInjectedProjectMemo
 import { type CloudChatBridgeClient, type CloudBridgeSyncTurn } from './cloud-bridge-client.ts';
 
 const digest = (id: string) => createHash('sha256').update(id).digest('hex');
-type MirrorClient = Pick<CloudChatBridgeClient, 'agentId' | 'bindThread' | 'sync' | 'syncVisibility'>;
+type MirrorClient = Pick<CloudChatBridgeClient, 'agentId' | 'bindThread' | 'sync' | 'syncVisibility' | 'delta' | 'final' | 'failed'>;
 
 // Keep an exact association between mobile prompts and their local echo, including
 // when the native adapter assigns a new message ID. Never persist the prompt here.
@@ -25,9 +26,92 @@ export class ManualDirectory {
       CREATE TABLE IF NOT EXISTS desktop_chat_sent (
         agent TEXT, session TEXT, target TEXT, message TEXT, digest TEXT NOT NULL,
         PRIMARY KEY(agent,session,target,message)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS desktop_chat_live (
+        agent TEXT, session TEXT, target TEXT, turn TEXT, prompt_hash TEXT, started INTEGER,
+        message TEXT, finished INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(agent,session,target,turn)) WITHOUT ROWID;
       CREATE TEMP TABLE IF NOT EXISTS desktop_chat_stage (
-        run TEXT, n INTEGER, message TEXT, prompt_hash TEXT, prompt TEXT, reply TEXT, stamp TEXT,
+        run TEXT, n INTEGER, message TEXT, prompt_hash TEXT, prompt TEXT, reply TEXT, stamp TEXT, asked TEXT,
         PRIMARY KEY(run,n)) WITHOUT ROWID;`);
+  }
+
+  async flushLive(now = Date.now()) {
+    const active = desktopStreams(this.db, this.localAgent);
+    if (!active?.size || this.signal.aborted) return;
+    const sessions = new Set<string>();
+    await Promise.all([...active].map(async turn => {
+      const id = turn.sessionId;
+      if (!id || sessions.has(id)) return;
+      sessions.add(id);
+      if (turn.flushing || turn.retryAt > now ||
+          (turn.binding && turn.text.length === turn.offset && !turn.end)) return;
+      turn.flushing = true;
+      try {
+        if (await this.pushLive(id, turn)) {
+          active.delete(turn);
+          this.seen.delete(id);
+        }
+      } catch (error) {
+        const response = error as { retryAfterMs?: number; status?: number };
+        turn.retryAt = now + Math.max(1_500, response?.retryAfterMs ?? 0);
+        if (response?.status === 409 && turn.binding) {
+          // Recheck whether the phone has already closed this turn.
+          delete turn.binding;
+        }
+      } finally { turn.flushing = false; }
+    }));
+  }
+
+  private async pushLive(id: string, turn: DesktopStream) {
+    const db = this.db.sqlite;
+    const target = digest(JSON.stringify([this.team, this.client.agentId]));
+    if (!turn.binding) {
+      if (isPatrolSessionTitle(turn.prompt) || isPatrolSessionTitle(turn.title) ||
+          collectPatrolSessionIds(db, this.localAgent).has(id)) return true;
+      const hasPrefs = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_chat_preferences'").get();
+      const pref = !hasPrefs ? undefined : db.prepare("SELECT custom_title AS title, archived_at AS archived, deleted_at AS deleted FROM native_chat_preferences WHERE agent_id=? AND session_id=?")
+        .get(this.localAgent, id) as { title?: string; archived?: string; deleted?: string } | undefined;
+      if (pref?.archived || pref?.deleted || isPatrolSessionTitle(pref?.title)) return true;
+      const bound = await this.client.bindThread({ teamId: this.team, nativeThreadId: id,
+        title: (pref?.title || turn.title || turn.prompt).slice(0, 200),
+        ...(turn.model ? { model: turn.model } : {}) });
+      this.signal.throwIfAborted();
+      if (bound.thread.teamId !== this.team || bound.native.agentId !== this.client.agentId ||
+          bound.native.nativeThreadId !== id || bound.native.threadId !== bound.thread.id ||
+          turn.sessionId !== id) return false;
+      const result = await this.client.sync(bound.thread.id, id, [{ live: true,
+        clientMessageId: turn.clientMessageId, prompt: turn.prompt, createdAt: turn.startedAt }]);
+      this.signal.throwIfAborted();
+      if (!result.liveTurnId) return true;
+      db.prepare("INSERT OR IGNORE INTO desktop_chat_live(agent,session,target,turn,prompt_hash,started) VALUES(?,?,?,?,?,?)")
+        .run(this.localAgent, id, target, turn.clientMessageId, digest(turn.prompt), Date.parse(turn.startedAt));
+      turn.binding = { target, session: id, turn: result.liveTurnId };
+    }
+    if (turn.binding.target !== target) return true;
+    const { session, turn: cloudId } = turn.binding;
+    if (session !== id || turn.end === 'failed' || (turn.end && !turn.text.trim()) || turn.text.length > 200_000) {
+      await this.client.failed(cloudId, session, 'DESKTOP_INTERRUPTED',
+        turn.end === 'cancelled' ? '电脑端已停止回复' : '电脑端回复未完成或超过同步长度限制');
+    } else if (turn.end) {
+      await this.client.final(cloudId, session, turn.text, turn.end === 'cancelled' ? 'cancelled' : 'stop');
+    } else {
+      // Freeze an unacknowledged chunk. A lost HTTP response must replay exactly
+      // the same bytes at the same index, even if more tokens have since arrived.
+      if (!turn.pending) {
+        let end = Math.min(turn.offset + 40_000, turn.text.length);
+        if (/[\uD800-\uDBFF]/.test(turn.text.charAt(end - 1))) end--;
+        if (end <= turn.offset) return false;
+        turn.pending = turn.text.slice(turn.offset, end);
+      }
+      await this.client.delta(cloudId, session, turn.pending, turn.index);
+      turn.offset += turn.pending.length;
+      turn.index++;
+      delete turn.pending;
+      return false;
+    }
+    db.prepare('UPDATE desktop_chat_live SET finished=1 WHERE agent=? AND session=? AND target=? AND turn=?')
+      .run(this.localAgent, session, target, turn.clientMessageId);
+    return true;
   }
 
   rememberPhone(session: string, turn: string, prompt: string) {
@@ -124,7 +208,7 @@ export class ManualDirectory {
     // for patrol origin before sending anything, even across a page boundary.
     const run = randomUUID();
     const db = this.db.sqlite;
-    const stage = db.prepare('INSERT INTO desktop_chat_stage VALUES(?,?,?,?,?,?,?)');
+    const stage = db.prepare('INSERT INTO desktop_chat_stage VALUES(?,?,?,?,?,?,?,?)');
     const cursors = new Set<string>();
     let cursor: string | undefined;
     let first: string | undefined;
@@ -152,7 +236,7 @@ export class ManualDirectory {
               first = text;
               if (text && reply.trim() && !('cloudTurnId' in m && m.cloudTurnId)) {
                 if (text.length > 40_000 || reply.length > 200_000) complete = false;
-                else stage.run(run, ++n, m.id, digest(text), text, reply, stamp || entry.updatedAt);
+                else stage.run(run, ++n, m.id, digest(text), text, reply, stamp || entry.updatedAt, m.createdAt);
               }
               reply = stamp = '';
             }
@@ -163,7 +247,7 @@ export class ManualDirectory {
         if (cursor) cursors.add(cursor);
       } while (cursor);
       if (first === undefined || isPatrolSessionTitle(first) || collectPatrolSessionIds(db, this.localAgent).has(id)) return true;
-      if (!n) return false;
+      if (!n || [...(desktopStreams(this.db, this.localAgent) ?? [])].some(t => t.sessionId === id)) return false;
       const echoes = db.prepare('SELECT turn,prompt_hash,message FROM desktop_chat_echoes WHERE agent=? AND session=? ORDER BY rowid')
         .all(this.localAgent, id) as Array<{turn: string; prompt_hash: string; message: string | null}>;
       const skip = new Set(echoes.map(e => e.message).filter(Boolean));
@@ -182,6 +266,28 @@ export class ManualDirectory {
       if (bound.thread.teamId !== this.team || bound.native.agentId !== this.client.agentId ||
           bound.native.nativeThreadId !== id || bound.native.threadId !== bound.thread.id) return false;
       const target = digest(JSON.stringify([this.team, this.client.agentId, bound.thread.id]));
+      // Native adapters assign their own message IDs after the turn is durable.
+      // Reconcile by prompt + timestamp once, then keep the exact native ID.
+      const liveTarget = digest(JSON.stringify([this.team, this.client.agentId]));
+      const live = db.prepare('SELECT turn,prompt_hash,started,message,finished FROM desktop_chat_live WHERE agent=? AND session=? AND target=? ORDER BY started DESC')
+        .all(this.localAgent, id, liveTarget) as Array<{turn: string; prompt_hash: string; started: number; message: string | null; finished: number}>;
+      const resume = new Map<string, string>();
+      const used = new Set(live.map(t => t.message).filter(Boolean));
+      const byPrompt = db.prepare('SELECT message,asked FROM desktop_chat_stage WHERE run=? AND prompt_hash=? ORDER BY n');
+      for (const t of live) {
+        if (!t.message) {
+          const match = (byPrompt.all(run, t.prompt_hash) as {message: string; asked: string}[])
+            .filter(row => !used.has(row.message) && !skip.has(row.message) && Date.parse(row.asked) >= t.started - 2000)
+            .sort((a, b) => Math.abs(Date.parse(a.asked) - t.started) - Math.abs(Date.parse(b.asked) - t.started))[0];
+          if (!match) continue;
+          t.message = match.message;
+          used.add(t.message);
+          db.prepare('UPDATE desktop_chat_live SET message=? WHERE agent=? AND session=? AND target=? AND turn=?')
+            .run(t.message, this.localAgent, id, liveTarget, t.turn);
+        }
+        if (t.finished) skip.add(t.message);
+        else resume.set(t.message, t.turn);
+      }
       const sent = db.prepare('SELECT 1 FROM desktop_chat_sent WHERE agent=? AND session=? AND target=? AND message=? AND digest=?');
       const mark = db.prepare('INSERT OR REPLACE INTO desktop_chat_sent VALUES(?,?,?,?,?)');
       const signature = (item: CloudBridgeSyncTurn) => digest(JSON.stringify([item.prompt, item.reply]));
@@ -204,7 +310,7 @@ export class ManualDirectory {
         if (skip.has(row.message)) continue;
         const time = Date.parse(row.stamp);
         const item = { ...(Number.isFinite(time) ? { createdAt: new Date(time).toISOString() } : {}),
-          clientMessageId: 'pc-' + digest(row.message), prompt: row.prompt, reply: row.reply };
+          clientMessageId: resume.get(row.message) ?? 'pc-' + digest(row.message), prompt: row.prompt, reply: row.reply };
         if (sent.get(this.localAgent, id, target, item.clientMessageId, signature(item))) continue;
         const size = Buffer.byteLength(JSON.stringify(item));
         if (size > 1_000_000) { complete = false; continue; }

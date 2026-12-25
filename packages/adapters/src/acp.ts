@@ -175,7 +175,7 @@ export class AcpAdapter implements AgentAdapter {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       timeout: 5_000,
-      windowsVerbatimArguments: plan.command !== resolved,
+      windowsVerbatimArguments: Boolean(plan.windowsVerbatimArguments),
     });
     this.detectResult = !result.error && result.status === 0;
     return Promise.resolve(this.detectResult);
@@ -209,7 +209,7 @@ export class AcpAdapter implements AgentAdapter {
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: process.platform !== 'win32',
           windowsHide: true,
-          windowsVerbatimArguments: launch.command !== resolvedCommand,
+          windowsVerbatimArguments: Boolean(launch.windowsVerbatimArguments),
         });
 
     const pending = new Map<number, PendingRequest>();

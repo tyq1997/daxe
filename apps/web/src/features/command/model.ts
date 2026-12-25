@@ -86,6 +86,7 @@ export function buildCommands(context: CommandContext): CommandSpec[] {
     { id: 'inbox', label: '收件箱', group: '导航', keywords: 'inbox 未读', run: () => navigate(workspaceHref('inbox')) },
     { id: 'my-issues', label: '我的事项', group: '导航', keywords: 'my issues 分配', run: () => navigate(workspaceHref('my-issues')) },
     { id: 'workbench', label: '执行工作台', group: '导航', keywords: 'workbench execution 工作台', run: () => navigate(workspaceHref('workbench')) },
+    { id: 'studio', label: '开发工作台', group: '导航', keywords: 'studio web preview 开发 工作台 建站', run: () => navigate('#/studio') },
     { id: 'projects', label: '项目（工作区）', group: '导航', keywords: 'projects', run: () => navigate(workspaceHref('projects')) },
     { id: 'views', label: '视图（工作区）', group: '视图', keywords: 'views filter', run: () => navigate(workspaceHref('views')) },
     { id: 'search-page', label: '打开搜索页', group: '导航', keywords: 'search page 查询', run: () => navigate(workspaceHref('search')) },

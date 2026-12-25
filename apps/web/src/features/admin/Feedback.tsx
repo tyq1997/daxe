@@ -83,6 +83,7 @@ export function FeedbackInbox() {
   const options = Object.entries(labels).map(([key, label]) => <option key={key} value={key}>{t(label)}</option>);
   return <section className="admin-page">
     <nav className="settings-subnav">
+      <a className="settings-subnav__tab" href="#/admin/home">{t('首页')}</a>
       <a className="settings-subnav__tab" href="#/admin/users">{t('用户管理')}</a>
       <a className="settings-subnav__tab" href="#/admin/messages">{t('消息发送')}</a>
       <a className="settings-subnav__tab is-active" href="#/admin/feedback">{t('用户反馈')}</a>

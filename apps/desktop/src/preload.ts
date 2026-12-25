@@ -11,6 +11,11 @@ import {
   type WindowActivityPayload,
   type WindowActivityState,
 } from './window-activity.ts';
+import {
+  STUDIO_CAPTURE_CHANNEL,
+  type StudioCaptureRectInput,
+  type StudioCaptureRectResult,
+} from './studio-capture.ts';
 
 const session = ipcRenderer.sendSync('daex:session-sync') as DesktopSession;
 // web 的 api client 默认读 localStorage['daex.token']；同源托管后 baseUrl 也可用。
@@ -47,11 +52,22 @@ const api = {
   openExternal: (url: string): Promise<boolean> => ipcRenderer.invoke('daex:open-external', url),
   /** 通过 Electron 主进程原生剪贴板写入文本，避免 HTTP 页面 clipboard API 受限。 */
   copyText: (text: string): Promise<boolean> => ipcRenderer.invoke('daex:clipboard-write', text),
+  /** 同步写入系统剪贴板：保留渲染进程用户点击手势，失败时仍可无损回退。 */
+  copyTextSync: (text: string): boolean => Boolean(ipcRenderer.sendSync('daex:clipboard-write-sync', text)),
   /** 从用户选择的真实 File 对象解析本机路径。 */
   localFilePath: (file: File): string => webUtils.getPathForFile(file),
   copyImage: (bytes: Uint8Array): Promise<boolean> => ipcRenderer.invoke('daex:clipboard-write-image', bytes),
+  /**
+   * TAN-11267：截取当前主窗口视口内的预览区或元素 boundingBox（PNG Base64）。
+   * 纯浏览器模式不存在此 API；越界/负数/超大矩形会被主进程拒绝。
+   */
+  studioCaptureRect: (rect: StudioCaptureRectInput): Promise<StudioCaptureRectResult> =>
+    ipcRenderer.invoke(STUDIO_CAPTURE_CHANNEL, rect),
   appInfo: (): Promise<{ version: string; platform: string; secureStorageAvailable: boolean }> =>
     ipcRenderer.invoke('daex:app-info'),
+  /** 同步应用深浅色主题到主进程（nativeTheme.themeSource + 窗口背景色），让系统标题栏随主题切换。 */
+  setTheme: (theme: 'light' | 'dark'): Promise<void> =>
+    ipcRenderer.invoke('daex:theme-set', theme),
   /** MCP 凭据由主进程通过 OS 安全存储加密保存，不写入 localStorage。 */
   getMcpCredential: (connectionId: string): Promise<string | null> =>
     ipcRenderer.invoke('daex:mcp-credential-get', connectionId),

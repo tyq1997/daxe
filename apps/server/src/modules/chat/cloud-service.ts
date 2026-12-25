@@ -28,6 +28,18 @@ import {
   CLOUD_NATIVE_AGENT_KIND_TEXT,
   type CloudNativeAgentKind,
 } from './cloud-agent-kinds.ts';
+import type { CloudAttachmentMeta } from './cloud-uploads.ts';
+
+function parseAttachmentsJson(raw: string | null | undefined): CloudAttachmentMeta[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+    return parsed as CloudAttachmentMeta[];
+  } catch {
+    return undefined;
+  }
+}
 
 export { CLOUD_NATIVE_AGENT_KINDS } from './cloud-agent-kinds.ts';
 export type { CloudNativeAgentKind } from './cloud-agent-kinds.ts';
@@ -85,6 +97,7 @@ export interface ChatMessageView {
   content: string;
   seq: number;
   status: 'streaming' | 'final' | 'failed';
+  attachments?: CloudAttachmentMeta[];
   createdAt: string;
 }
 
@@ -147,6 +160,7 @@ export interface ChatNativeBindResult {
 
 /** 一条本机回合：prompt 为用户可见提问，reply 为智能体最终可见回复。 */
 export interface ChatBridgeSyncTurn {
+  live?: boolean;
   createdAt?: string;
   clientMessageId: string;
   prompt: string;
@@ -160,6 +174,7 @@ export interface ChatBridgeSyncTurn {
 }
 
 export interface ChatBridgeSyncResult {
+  liveTurnId?: string;
   accepted: number;
   duplicates: number;
   skipped: number;
@@ -179,7 +194,9 @@ export interface ChatBridgeClaimItem {
   threadId: string;
   clientMessageId: string;
   prompt: string;
+  attachments?: CloudAttachmentMeta[];
   effort?: string;
+  permission?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model: string | null;
   agentId: string;
   /** 已绑定的本机原生线程；null 表示 PC 桥需先绑定再执行。 */
@@ -232,6 +249,7 @@ export interface ChatTurnInput {
   model?: string;
   effort?: string;
   permission?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  attachments?: CloudAttachmentMeta[];
 }
 
 interface ThreadRow {
@@ -531,22 +549,27 @@ export class CloudChatService {
       .prepare(
         `SELECT id, thread_id AS threadId, turn_id AS turnId, role,
                 origin_device_id AS originDeviceId, content, seq, status,
-                created_at AS createdAt
+                attachments_json AS attachmentsJson, created_at AS createdAt
            FROM chat_cloud_messages
           WHERE thread_id = ? AND seq > ?
           ORDER BY seq ASC
           LIMIT ?`,
       )
-      .all(threadId, query.afterSeq, query.limit) as ChatMessageView[];
+      .all(threadId, query.afterSeq, query.limit) as Array<
+        ChatMessageView & { attachmentsJson: string | null }
+      >;
+    // Do not let the independent turn limit advance the shared cursor
+    // past unread messages in a full history page.
+    const through = messages.length === query.limit ? messages.at(-1)!.seq : lastSeq;
     const turns = this.handle.sqlite
       .prepare(
         `SELECT ${TURN_COLUMNS}
            FROM chat_cloud_turns
-          WHERE thread_id = ? AND seq > ?
+          WHERE thread_id = ? AND seq > ? AND seq <= ?
           ORDER BY seq ASC
           LIMIT ?`,
       )
-      .all(threadId, query.afterSeq, query.limit) as TurnRow[];
+      .all(threadId, query.afterSeq, through, query.limit) as TurnRow[];
     // cursor 是“下一次读取起点”，取本次实际返回的最大消息/回合 seq；
     // 空页保持原游标，避免客户端因为 accepted 事件 seq 跳过尚未读到的消息。
     const cursor = Math.max(
@@ -556,7 +579,14 @@ export class CloudChatService {
     );
     return {
       thread: toThread(row),
-      messages: messages.map((message) => ({ ...message, seq: Number(message.seq) })),
+      messages: messages.map(({ attachmentsJson, ...message }) => {
+        const attachments = parseAttachmentsJson(attachmentsJson);
+        return {
+          ...message,
+          seq: Number(message.seq),
+          ...(attachments ? { attachments } : {}),
+        };
+      }),
       turns: turns.map(toTurn),
       cursor,
     };
@@ -878,6 +908,7 @@ export class CloudChatService {
       let accepted = 0;
       let duplicates = 0;
       let skipped = 0;
+      let liveTurnId: string | undefined;
       for (const input of turns) {
         const thread = this.requireThreadRow(threadId);
         const existing = this.findTurnByClientMessageId(threadId, input.clientMessageId);
@@ -892,6 +923,7 @@ export class CloudChatService {
             skipped += 1;
             continue;
           }
+          if (input.live && turns.length === 1 && existing.status === 'running') liveTurnId = existing.id;
           if (input.reply) {
             if (this.finishLocalTurn(threadId, existing, input.reply, iso(this.now()))) {
               accepted += 1;
@@ -972,6 +1004,7 @@ export class CloudChatService {
         if (input.reply) {
           this.finishLocalTurn(threadId, this.requireTurn(turnId), input.reply, nowIso);
         } else {
+          if (input.live && turns.length === 1) liveTurnId = turnId;
           const runningSeq = this.allocateSeq(threadId);
           this.insertEvent({
             threadId,
@@ -1002,6 +1035,7 @@ export class CloudChatService {
         accepted,
         duplicates,
         skipped,
+        ...(liveTurnId ? { liveTurnId } : {}),
         cursor: Number(latest?.lastSeq ?? 0),
       };
     });
@@ -1107,11 +1141,11 @@ export class CloudChatService {
 
         const promptRow = this.handle.sqlite
           .prepare(
-            `SELECT content FROM chat_cloud_messages
+            `SELECT content, attachments_json AS attachmentsJson FROM chat_cloud_messages
               WHERE turn_id = ? AND role = 'user'
               ORDER BY seq ASC LIMIT 1`,
           )
-          .get(turn.id) as { content: string } | undefined;
+          .get(turn.id) as { content: string; attachmentsJson: string | null } | undefined;
         // An older bridge bound an empty Codex draft before the first turn.
         // Only repair a new, explicit retry from its originating phone, where
         // every prior turn failed at resume and no reply ever existed.
@@ -1137,10 +1171,13 @@ export class CloudChatService {
           .prepare('SELECT team_id AS teamId FROM chat_cloud_threads WHERE id = ?')
           .get(turn.threadId) as { teamId: string } | undefined;
         const options = this.handle.sqlite.prepare(
-          "SELECT json_extract(options_json, '$.effort') AS effort FROM chat_cloud_turns WHERE id=?"
-        ).get(turn.id) as { effort?: string };
+          "SELECT json_extract(options_json, '$.effort') AS effort, json_extract(options_json, '$.permission') AS permission FROM chat_cloud_turns WHERE id=?"
+        ).get(turn.id) as { effort?: string; permission?: 'read-only' | 'workspace-write' | 'danger-full-access' };
+        const attachments = parseAttachmentsJson(promptRow?.attachmentsJson);
         items.push({
           ...(options.effort ? { effort: options.effort } : {}),
+          ...(options.permission ? { permission: options.permission } : {}),
+          ...(attachments ? { attachments } : {}),
           turn: toTurn(turn),
           teamId: threadTeam?.teamId ?? agent.teamId ?? '',
           threadId: turn.threadId,
@@ -1380,14 +1417,27 @@ export class CloudChatService {
           optionsJson,
         );
 
+      const attachmentsJson =
+        input.attachments && input.attachments.length > 0
+          ? JSON.stringify(input.attachments)
+          : null;
       this.handle.sqlite
         .prepare(
           `INSERT INTO chat_cloud_messages
              (id, thread_id, turn_id, role, origin_device_id, content, seq, status,
               attachments_json, created_at)
-           VALUES (?, ?, ?, 'user', ?, ?, ?, 'final', NULL, ?)`,
+           VALUES (?, ?, ?, 'user', ?, ?, ?, 'final', ?, ?)`,
         )
-        .run(messageId, threadId, turnId, identity.originDeviceId, input.prompt, seq, nowIso);
+        .run(
+          messageId,
+          threadId,
+          turnId,
+          identity.originDeviceId,
+          input.prompt,
+          seq,
+          attachmentsJson,
+          nowIso,
+        );
 
       const payload = {
         threadId,

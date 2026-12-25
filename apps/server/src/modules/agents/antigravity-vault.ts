@@ -84,21 +84,46 @@ async function runPowerShellJson(script: string, extraEnv?: Record<string, strin
   return JSON.parse(trimmed) as Record<string, unknown>;
 }
 
-/** 查询当前本机 agy 激活的 Google 账号邮箱。 */
-export async function getActiveAntigravityEmail(): Promise<string | null> {
-  const bin = resolveBinPath('agy', process.env);
-  try {
-    const { stdout, stderr } = await execFileAsync(bin, ['login', '--status'], {
-      timeout: 5_000,
-      windowsHide: true,
-      encoding: 'utf8',
-    });
-    const out = `${stdout} ${stderr}`;
-    const match = /Signed in as\s+([^\s(]+)/i.exec(out);
-    return match?.[1] ?? null;
-  } catch {
-    return null;
+const ACTIVE_EMAIL_TTL_MS = 5 * 60_000;
+let activeEmailCache: { value: string | null; expiresAt: number } | null = null;
+let activeEmailPending: Promise<string | null> | null = null;
+
+export function clearActiveAntigravityEmailCache(): void {
+  activeEmailCache = null;
+}
+
+/** 查询当前本机 agy 激活的 Google 账号邮箱（带 5 分钟内存缓存与并发去重）。 */
+export async function getActiveAntigravityEmail(options?: { force?: boolean }): Promise<string | null> {
+  const force = Boolean(options?.force);
+  if (!force && activeEmailCache && activeEmailCache.expiresAt > Date.now()) {
+    return activeEmailCache.value;
   }
+  if (!force && activeEmailPending) {
+    return activeEmailPending;
+  }
+  const bin = resolveBinPath('agy', process.env);
+  let task: Promise<string | null> | undefined;
+  task = (async () => {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, ['login', '--status'], {
+        timeout: 5_000,
+        windowsHide: true,
+        encoding: 'utf8',
+      });
+      const out = `${stdout} ${stderr}`;
+      const match = /Signed in as\s+([^\s(]+)/i.exec(out);
+      const email = match?.[1] ?? null;
+      activeEmailCache = { value: email, expiresAt: Date.now() + ACTIVE_EMAIL_TTL_MS };
+      return email;
+    } catch {
+      activeEmailCache = { value: null, expiresAt: Date.now() + 30_000 };
+      return null;
+    } finally {
+      if (activeEmailPending === task) activeEmailPending = null;
+    }
+  })();
+  activeEmailPending = task;
+  return task;
 }
 
 /** 仅读取当前 Profile 已保存的账号元数据（不碰密文，毫秒级返回）。 */
@@ -124,7 +149,7 @@ export async function snapshotCurrentAntigravityAccount(resolvedDir: string): Pr
   if (process.platform !== 'win32') {
     throw new Error('当前仅支持在 Windows 桌面端保存 Antigravity 系统凭据快照');
   }
-  const email = await getActiveAntigravityEmail();
+  const email = await getActiveAntigravityEmail({ force: true });
   if (!email) {
     throw new Error('本机 Antigravity 尚未登录，请先完成网页登录后再保存');
   }
@@ -163,6 +188,7 @@ try {
   };
   mkdirSync(resolvedDir, { recursive: true });
   writeFileSync(join(resolvedDir, VAULT_FILE), JSON.stringify(record, null, 2), 'utf8');
+  activeEmailCache = { value: email, expiresAt: Date.now() + ACTIVE_EMAIL_TTL_MS };
   return { email, savedAt };
 }
 
@@ -217,5 +243,6 @@ try {
     if (!existsSync(marker)) writeFileSync(marker, '', 'utf8');
   } catch { /* ignore */ }
 
+  activeEmailCache = { value: record.email, expiresAt: Date.now() + ACTIVE_EMAIL_TTL_MS };
   return { email: record.email, savedAt: record.savedAt ?? new Date().toISOString() };
 }

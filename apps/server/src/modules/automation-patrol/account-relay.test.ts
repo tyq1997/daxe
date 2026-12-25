@@ -414,3 +414,167 @@ test('TAN-11216 Patrol 同工具原生 resume：Codex A → Codex B，resume 失
     await service.close();
   }
 });
+
+test('删号或停用已熔断账号后，立即清除设备级风控熔断锁与任务悬空 accountProfileId，且不被无关策略劫持', { timeout: 90_000 }, async (t) => {
+  const fixture = setup(t);
+  // 团队存在仅含 Codex 的接力策略；而本轮巡明确指向 agy-worker。
+  configureRelay(fixture.db, ['codex-a']);
+  let workTurns = 0;
+  const seen: Array<{ agent: string; profile?: string }> = [];
+  const execution: Pick<PatrolExecution, 'agent' | 'models' | 'list' | 'turn' | 'archive' | 'sessionBusy'> = {
+    agent: fakeAgent,
+    models: async () => ({ models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', efforts: [] }] }),
+    list: async () => [],
+    sessionBusy: async () => false,
+    archive: async () => undefined,
+    turn: async (input) => {
+      if (input.mode !== 'work') {
+        return {
+          session: input.session ?? { id: 'other-' + seen.length, agentId: input.runner.agentId, directory: input.directory },
+          runner: input.runner,
+          output: 'ok',
+        };
+      }
+      workTurns += 1;
+      seen.push({ agent: input.runner.agentId, profile: input.runner.accountProfileId });
+      if (workTurns === 1) {
+        // 首次使用 agy-a（隔离账号未登录），触发 credentials-missing + 401 熔断。
+        throw new Error('Error: Please sign in to view available models. Launch the CLI without arguments to sign in.');
+      }
+      // 删号后第二次执行：必须走 agy-worker 默认已登录态（无悬空 accountProfileId），且不被 codex-a 策略劫持。
+      assert.equal(input.runner.agentId, 'agy-worker');
+      assert.equal(input.runner.accountProfileId, undefined);
+      const session = { id: 'agy-default-session', agentId: 'agy-worker', directory: input.directory };
+      input.onSession(session, input.runner);
+      input.onStarted(input.runner);
+      writeFileSync(join(input.directory, 'studio-core.txt'), 'clean default account\n', 'utf8');
+      git(input.directory, 'add', '-A');
+      commit(input.directory, 'fix default account execution');
+      return { session, runner: input.runner, output: 'done' };
+    },
+  };
+
+  const service = new PatrolService({
+    metrics: fixtureMetrics,
+    db: fixture.db,
+    env: {},
+    issues: () => fixture.issues,
+    eligible: () => true,
+    authorizeOwner: () => undefined,
+    workspace: () => fixture.root,
+    now: () => NOW,
+    random: () => 0,
+    execution,
+  });
+  service.save('team', 'owner', Settings.parse({
+    enabled: true,
+    dispatch: { agentId: 'dispatcher' },
+    executor: { agentId: 'agy-worker', model: 'gemini-4-neon-high' },
+    reviewer: null,
+    projects: ['project'],
+    repositories: [{ projectId: 'project', address: fixture.repo }],
+    syncLinear: false,
+  }));
+  // 先给 agy-a 加进策略，让首次命中 agy-a 并触发 401 熔断与 device:local 锁。
+  configureRelay(fixture.db, ['agy-a', 'codex-a']);
+  try {
+    await service.tick('team', true);
+    await waitIdle(service, fixture.issue.id);
+    assert.equal(workTurns, 1);
+    const blocked = taskRow(fixture);
+    assert.equal(blocked.phase, 'blocked');
+    assert.equal(blocked.accountProfileId, 'agy-a');
+
+    // 模拟用户在「账号管理」删除失效的 agy-a（策略中仅剩无关的 codex-a）。
+    fixture.db.sqlite.prepare("DELETE FROM agent_account_profiles WHERE id = 'agy-a'").run();
+    configureRelay(fixture.db, ['codex-a']);
+
+    // 点击「已重新登录，重试」：必须清除旧 credentials-missing 线路冷却、清掉悬空 agy-a 与 device:local 熔断锁。
+    const retried = await service.runBlockerAction('team', fixture.issue.id, 'owner', 'retry');
+    assert.equal('waiting' in retried ? retried.waiting : undefined, false);
+    const afterRetry = taskRow(fixture);
+    assert.equal(afterRetry.accountProfileId, undefined, '已删除的 accountProfileId 必须从任务记录移除');
+
+    await service.tick('team', true);
+    await waitIdle(service, fixture.issue.id);
+    assert.equal(workTurns, 2, '重试应真正拉起执行而不是被旧熔断/旧线路冷却拦截');
+    assert.deepEqual(seen, [
+      { agent: 'agy-worker', profile: 'agy-a' },
+      { agent: 'agy-worker', profile: undefined },
+    ]);
+    assert.equal(taskRow(fixture).phase, 'done');
+  } finally {
+    await service.close();
+  }
+});
+
+test('provider 与执行器不匹配的 api_key Profile 自动跳过，不触发账号风控熔断，直接走默认账号执行', { timeout: 60_000 }, async (t) => {
+  const fixture = setup(t);
+  // 移除默认 agy-a，仅挂一个 provider=api_key 的不兼容账号 agy49 到 agy-worker。
+  fixture.db.sqlite.prepare("DELETE FROM agent_account_profiles WHERE id = 'agy-a'").run();
+  fixture.db.sqlite
+    .prepare(
+      `INSERT INTO agent_account_profiles
+         (id,team_id,agent_id,provider,label,profile_dir,session_share_mode,billing_type,priority,enabled,state)
+       VALUES ('agy49','team','agy-worker','api_key','agy49','agy49','shared','api_key',1,1,'healthy')`,
+    )
+    .run();
+  let seenProfile: string | undefined = 'unset';
+  const execution: Pick<PatrolExecution, 'agent' | 'models' | 'list' | 'turn' | 'archive' | 'sessionBusy'> = {
+    agent: fakeAgent,
+    models: async () => ({ models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', efforts: [] }] }),
+    list: async () => [],
+    sessionBusy: async () => false,
+    archive: async () => undefined,
+    turn: async (input) => {
+      if (input.mode === 'work') {
+        seenProfile = input.runner.accountProfileId;
+        const session = { id: 'agy-clean-default', agentId: 'agy-worker', directory: input.directory };
+        input.onSession(session, input.runner);
+        input.onStarted(input.runner);
+        writeFileSync(join(input.directory, 'ok.txt'), 'ok\n', 'utf8');
+        git(input.directory, 'add', '-A');
+        commit(input.directory, 'skip mismatched api_key profile');
+        return { session, runner: input.runner, output: 'done' };
+      }
+      return {
+        session: input.session ?? { id: 'other', agentId: input.runner.agentId, directory: input.directory },
+        runner: input.runner,
+        output: 'ok',
+      };
+    },
+  };
+  const service = new PatrolService({
+    metrics: fixtureMetrics,
+    db: fixture.db,
+    env: {},
+    issues: () => fixture.issues,
+    eligible: () => true,
+    authorizeOwner: () => undefined,
+    workspace: () => fixture.root,
+    now: () => NOW,
+    random: () => 0,
+    execution,
+  });
+  service.save('team', 'owner', Settings.parse({
+    enabled: true,
+    dispatch: { agentId: 'dispatcher' },
+    executor: { agentId: 'agy-worker', model: 'gemini-4-neon-high' },
+    reviewer: null,
+    projects: ['project'],
+    repositories: [{ projectId: 'project', address: fixture.repo }],
+    syncLinear: false,
+  }));
+  try {
+    await service.tick('team', true);
+    await waitIdle(service, fixture.issue.id);
+    assert.equal(seenProfile, undefined, 'provider=api_key 的不兼容账号不得绑定到 antigravity 执行器');
+    assert.equal(taskRow(fixture).phase, 'done');
+    const riskLogs = fixture.db.sqlite
+      .prepare("SELECT COUNT(*) AS n FROM automation_patrol_log WHERE action = '账号风控熔断'")
+      .get() as { n: number };
+    assert.equal(riskLogs.n, 0, '不应触发账号风控熔断');
+  } finally {
+    await service.close();
+  }
+});

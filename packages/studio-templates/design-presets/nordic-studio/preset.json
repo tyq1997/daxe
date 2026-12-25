@@ -1,0 +1,30 @@
+{
+  "id": "nordic-studio",
+  "name": "北欧清新创意",
+  "description": "浅灰绿自然画布搭配森林青主色与暖琥珀点缀，舒朗圆角，适合设计工作室、生活方式与创意工具。",
+  "category": "creative",
+  "tags": ["nordic", "creative", "teal", "fresh", "minimal"],
+  "themeMode": "light",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "palette": {
+    "background": "#f6f8f7",
+    "foreground": "#132a23",
+    "primary": "#0f766e",
+    "primaryForeground": "#ffffff",
+    "secondary": "#e6efec",
+    "muted": "#e6efec",
+    "accent": "#d97706",
+    "border": "#d1dfda",
+    "destructive": "#be123c"
+  },
+  "typography": {
+    "fontSans": "Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif",
+    "fontMono": "\"JetBrains Mono\", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    "baseSizePx": 14,
+    "radius": "0.75rem"
+  },
+  "previewSwatches": ["#f6f8f7", "#132a23", "#0f766e", "#e6efec", "#d97706", "#d1dfda"],
+  "author": "Daxe Studio",
+  "version": "1.0.0"
+}

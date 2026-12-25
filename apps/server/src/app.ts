@@ -200,6 +200,16 @@ import { canAccessProject } from './modules/projects/teams.ts';
 import { ProjectMemberService } from './modules/projects/members.ts';
 import { registerProjectRoutes } from './modules/projects/routes.ts';
 import { ProjectService } from './modules/projects/service.ts';
+import {
+  registerStudioScaffolderRoutes,
+  StudioScaffolderService,
+  type StudioScaffolderServiceDeps,
+} from './modules/studio/scaffolder/index.ts';
+import {
+  registerStudioTemplateRoutes,
+  StudioTemplateMarketService,
+  type StudioTemplateMarketServiceDeps,
+} from './modules/studio/templates/index.ts';
 import { registerInitiativeRoutes } from './modules/initiatives/routes.ts';
 import { InitiativeService } from './modules/initiatives/service.ts';
 import { ProjectLabelService } from './modules/project-labels/service.ts';
@@ -219,6 +229,19 @@ import { registerIssueDeliveryRoutes } from './modules/issues/delivery-routes.ts
 import { verifyMergedProject } from './modules/automation-patrol/repository.ts';
 import { readDefaultWorkspace, writeDefaultWorkspace } from './modules/runs/workspace.ts';
 import { AttachmentStore, registerAttachmentRoutes } from './modules/issues/attachments.ts';
+import { registerStudioScreenshotRoutes } from './modules/studio/screenshot-routes.ts';
+import { StudioScreenshotService } from './modules/studio/screenshot.ts';
+import {
+  StudioScreenshotAssetStore,
+  defaultStudioScreenshotTtlMs,
+  studioScreenshotRoot,
+} from './modules/studio/screenshot-assets.ts';
+import { registerStudioRoutes } from './modules/studio/routes.ts';
+import { StudioDeployRepoService } from './modules/studio/deploy-repo.ts';
+import {
+  StudioRuntimeManager,
+  type StudioRuntimeManagerOptions,
+} from './modules/studio/runtime-manager.ts';
 import { registerRoutingRoutes } from './modules/routing/routes.ts';
 import { RoutingStore, routingConfigPath } from './modules/routing/store.ts';
 import { createRegistryLookup, ModelRouter } from './modules/routing/router.ts';
@@ -325,6 +348,21 @@ export interface BuildAppOptions {
       | { ownerId: string; teamId: string | null; teamIds?: readonly string[] }
       | null;
   };
+  /** Studio 脚手架与导入探测（测试可注入模拟执行器/自定义源解析器/探测器）。 */
+  studioScaffolder?: Pick<
+    StudioScaffolderServiceDeps,
+    | 'resolverRegistry'
+    | 'detectorRegistry'
+    | 'allowedRoots'
+    | 'envExecTool'
+    | 'gitRunner'
+    | 'installRunner'
+  >;
+  /** TAN-11271：用户模板市场（测试可注入存储目录 / fetch / git 克隆执行器）。 */
+  studioTemplates?: Pick<
+    StudioTemplateMarketServiceDeps,
+    'storageDir' | 'fetchImpl' | 'gitCloneRunner' | 'limits'
+  >;
   /** TAN-11085 WorkBuddy 云 Open API：配置/传输/凭据存储均可注入，缺省从 env 读取非敏感项。 */
   workbuddyCloud?: {
     config?: WorkBuddyCloudConfig;
@@ -381,6 +419,10 @@ export interface BuildAppOptions {
     validateMs?: number;
     bridgePollMs?: number;
     now?: () => number;
+  };
+  /** TAN-11265：Studio 运行时注入（测试可配置并发上限、空闲超时与时钟）。 */
+  studio?: Partial<Omit<StudioRuntimeManagerOptions, 'handle'>> & {
+    manager?: StudioRuntimeManager;
   };
 }
 
@@ -510,6 +552,53 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     dbPath: env['DAEX_DB_PATH']?.trim() || resolveDbPath(env),
     auth: () => authService(),
     allowGlobal: env['DAEX_KB_ALLOW_GLOBAL'] === '1',
+  });
+  // TAN-11267：Studio 预览截图（临时资产 + Playwright 无头降级）。
+  // TAN-11270：同一实例也注入 StudioRuntimeManager，用于每轮 AI 修改前自动留存基线截图。
+  const studioScreenshotService = new StudioScreenshotService(
+    new StudioScreenshotAssetStore(studioScreenshotRoot(env), {
+      ttlMs: defaultStudioScreenshotTtlMs(env),
+    }),
+  );
+  registerStudioScreenshotRoutes(app, {
+    env,
+    store: studioScreenshotService.assets,
+    service: studioScreenshotService,
+    startSweeper: env['NODE_ENV'] === 'production' || env['DAEX_STUDIO_SCREENSHOTS_SWEEP'] === '1',
+  });
+  // TAN-11265：Studio 运行时、Web 适配器与隔离预览代理（懒初始化，不干扰无 Studio 请求）。
+  let studioHandle: DbHandle | undefined;
+  let studioManager: StudioRuntimeManager | undefined = options.studio?.manager;
+  const getStudioManager = (): StudioRuntimeManager => {
+    if (!studioManager) {
+      if (options.dbHandle) {
+        studioHandle = options.dbHandle;
+      } else {
+        studioHandle = openDatabase(env['DAEX_DB_PATH']?.trim() || resolveDbPath(env));
+        migrateDatabase(studioHandle);
+      }
+      const studioOpts = { ...(options.studio ?? {}) };
+      delete studioOpts.manager;
+      studioManager = new StudioRuntimeManager({
+        handle: studioHandle,
+        screenshotService: studioScreenshotService,
+        ...studioOpts,
+      });
+    }
+    return studioManager;
+  };
+  const studioDeployRepo = new StudioDeployRepoService();
+  registerStudioRoutes(app, { runtime: getStudioManager, deployRepo: () => studioDeployRepo });
+  app.addHook('onClose', async () => {
+    await studioDeployRepo.disposeAll();
+    if (studioManager && studioManager !== options.studio?.manager) {
+      await studioManager.close();
+    }
+    studioManager = undefined;
+    if (studioHandle && studioHandle !== options.dbHandle) {
+      closeDatabase(studioHandle);
+    }
+    studioHandle = undefined;
   });
   registerViewRoutes(app, {
     ...(options.dbHandle ? { handle: options.dbHandle } : {}),
@@ -1030,10 +1119,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const getDesktopCloudManager = (): DesktopCloudManager => {
     if (!desktopCloudManager) {
       desktopCloudManager = new DesktopCloudManager({
-        execution: (team, action) => desktopExecution(team, action, {
-          db: getRunHandle(), patrol: getPatrol(), delivery: getDeliveryService(), issues: getIssueServices().service,
-          authorize: permission => new TeamsService(getDemoHandle()).requirePermission(team, 'local-user', permission),
-        }),
+        execution: (team, action) => {
+          const demo = getDemoHandle();
+          const teams = new TeamsService(demo);
+          const localMember = demo.sqlite
+            .prepare('SELECT user_id AS userId FROM memberships WHERE team_id = ? AND user_id = ?')
+            .get(team, 'local-user') as { userId: string } | undefined;
+          const ownerRow = demo.sqlite
+            .prepare(`SELECT user_id AS userId FROM memberships WHERE team_id = ? ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at LIMIT 1`)
+            .get(team) as { userId: string } | undefined;
+          const memberId = localMember?.userId ?? ownerRow?.userId;
+          const actorId = memberId ?? 'local-user';
+          return desktopExecution(team, action, {
+            db: getRunHandle(), patrol: getPatrol(), delivery: getDeliveryService(), issues: getIssueServices().service,
+            actorId,
+            authorize: permission => {
+              if (memberId) {
+                teams.requirePermission(team, memberId, permission);
+                return;
+              }
+              const exists = demo.sqlite.prepare('SELECT 1 FROM teams WHERE id = ?').get(team);
+              if (!exists) throw appError('NOT_FOUND', '本地团队不存在');
+            },
+          });
+        },
         desktopAccounts: { env, vault: getSecretVault },
         desktopDevices: team => listMyDevices(getIssueHandle(), getAgentService().list({})
           .filter(agent => !agent.teamId || agent.teamId === team)),
@@ -2049,6 +2158,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       runs: () => getRunService(),
       patrol: () => getPatrol(),
       delegation: getMcpDelegation,
+      studio: {
+        runtime: getStudioManager,
+        scaffolder: () => getStudioScaffolderService(),
+        templates: () => getStudioTemplateMarketService(),
+        screenshots: () => studioScreenshotService,
+        deployRepo: () => studioDeployRepo,
+      },
       onConnect: seedMcpDelegationMemory,
       commonMemory: env['ELECTRON_RUN_AS_NODE'] === '1',
       db: getMcpAuthHandle,
@@ -2496,7 +2612,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   let labelGroupService: LabelGroupService | undefined;
   const getLabelService = (): LabelService => {
     if (!labelService) {
-      const dbPath = env['DAEX_DB_PATH']?.trim() || config.dbPath;
+      const dbPath = resolveDbPath(env);
       labelHandle = openDatabase(dbPath);
       migrateDatabase(labelHandle);
       labelService = new LabelService(labelHandle);
@@ -2649,7 +2765,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   let capabilities: AgentCapabilityChecks | undefined;
   const getAgentService = (): AgentService => {
     if (!agentService) {
-      const dbPath = env['DAEX_DB_PATH']?.trim() || config.dbPath;
+      const dbPath = resolveDbPath(env);
       agentHandle = openDatabase(dbPath);
       migrateDatabase(agentHandle);
       const localBuddy = env['ELECTRON_RUN_AS_NODE'] === '1' && env['LOCALAPPDATA'] && process.platform === 'win32';
@@ -3253,7 +3369,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   let projectService: ProjectService | undefined;
   const getProjectService = (): ProjectService => {
     if (!projectService) {
-      const dbPath = env['DAEX_DB_PATH']?.trim() || config.dbPath;
+      const dbPath = resolveDbPath(env);
       projectHandle = openDatabase(dbPath);
       migrateDatabase(projectHandle);
       projectService = new ProjectService(projectHandle);
@@ -3362,7 +3478,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const getRunHandle = (): DbHandle => {
     if (options.runs?.db) return options.runs.db;
     if (!runHandle) {
-      const dbPath = env['DAEX_DB_PATH']?.trim() || config.dbPath;
+      const dbPath = resolveDbPath(env);
       runHandle = openDatabase(dbPath);
       migrateDatabase(runHandle);
     }
@@ -4106,6 +4222,73 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   app.addHook('onClose', async () => {
     dispatcherService?.stopLoop();
     dispatcherService = undefined;
+  });
+
+  // Daxe Studio 模板库、DESIGN.md 风格库、服务端脚手架/导入探测引擎（TAN-11264）
+  // 与用户模板市场 / 版本历史 / registry.json 源 / 自定义视觉风格（TAN-11271）。
+  const studioTemplateStoreDir =
+    options.studioTemplates?.storageDir ??
+    env['DAEX_STUDIO_TEMPLATE_DIR']?.trim() ??
+    join(dirname(resolveDbPath(env)), 'studio-template-store');
+  let studioTemplateMarketService: StudioTemplateMarketService | undefined;
+  const getStudioTemplateMarketService = (): StudioTemplateMarketService => {
+    if (!studioTemplateMarketService) {
+      getProjectService();
+      if (!projectHandle) throw new Error('project db 未就绪');
+      studioTemplateMarketService = new StudioTemplateMarketService({
+        sqlite: projectHandle.sqlite,
+        storageDir: studioTemplateStoreDir,
+        ...(options.studioTemplates ?? {}),
+      });
+    }
+    return studioTemplateMarketService;
+  };
+
+  let studioScaffolderService: StudioScaffolderService | undefined;
+  const getStudioScaffolderService = (): StudioScaffolderService => {
+    if (!studioScaffolderService) {
+      const market = getStudioTemplateMarketService();
+      studioScaffolderService = new StudioScaffolderService({
+        projects: getProjectService,
+        sqlite: () => {
+          getProjectService();
+          if (!projectHandle) throw new Error('project db 未就绪');
+          return projectHandle.sqlite;
+        },
+        memory: agentMemory,
+        templateLibrary: {
+          resolveForScaffold: (templateId, version, actor) =>
+            market.resolveForScaffold(templateId, version, actor),
+          recordUsage: (templateId) => market.recordUsage(templateId),
+        },
+        designPresetLibrary: {
+          list: (filter, actor) => market.listDesignPresetsForScaffold(filter, actor),
+          get: (id, actor) => market.getCustomDesignPreset(id, actor),
+        },
+        ...(options.studioScaffolder ?? {}),
+      });
+      for (const resolver of market.createSourceResolvers()) {
+        if (!studioScaffolderService.resolverRegistry.has(resolver.sourceType)) {
+          studioScaffolderService.registerTemplateSourceResolver(resolver);
+        }
+      }
+    }
+    return studioScaffolderService;
+  };
+  registerStudioScaffolderRoutes(app, {
+    service: getStudioScaffolderService,
+    authorize: projectAuthorize,
+    allowAnonymous: !config.authEnabled,
+  });
+  registerStudioTemplateRoutes(app, {
+    service: getStudioTemplateMarketService,
+    authorize: projectAuthorize,
+    allowAnonymous: !config.authEnabled,
+  });
+  app.addHook('onClose', async () => {
+    studioScaffolderService?.close();
+    studioScaffolderService = undefined;
+    studioTemplateMarketService = undefined;
   });
 
   // 首次启动引导的示例数据（TAN-9868）：逻辑在 scripts/demo.ts，这里只做懒初始化接线。

@@ -919,3 +919,100 @@ test('云端会话状态只读；refreshToken 撤销后返回 REAUTH_REQUIRED �
     reauthRequired: true,
   });
 });
+
+test('中央认证同步 role=admin：新建、升权、降权均正确落库并放行管理接口', async (t) => {
+  const originalFetch = globalThis.fetch;
+  let currentCloudRole: 'user' | 'admin' = 'admin';
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/api/auth/login')) {
+      return Response.json({
+        user: {
+          id: 'central-admin-1',
+          email: 'daxe-admin-test@daxe.online',
+          name: '测试管理员',
+          emailVerified: true,
+          role: currentCloudRole,
+        },
+        tokens: {
+          accessToken: 'cloud-admin-access-token',
+          refreshToken: 'cloud-admin-refresh-token',
+          tokenType: 'Bearer',
+          expiresIn: 900,
+        },
+      });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const app = appWith(t, {
+    env: {
+      AUTH_TOKEN: AUTH,
+      DAEX_DB_PATH: tempDb(t),
+      LOG_LEVEL: 'silent',
+      DAEX_AUTH_SECRET: SECRET,
+      DAEX_AUTH_API_BASE_URL: 'https://www.daxe.online',
+    },
+    auth: { cloudSessionBridge: new MemoryCloudSessionBridge() },
+  });
+  t.after(async () => app.close());
+
+  // 1. 首次中央登录带 role=admin -> 本地影子用户即为 admin，可访问 /api/admin/users
+  const firstLogin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    headers: { 'content-type': 'application/json' },
+    payload: { email: 'daxe-admin-test@daxe.online', password: creds.password },
+  });
+  assert.equal(firstLogin.statusCode, 200, firstLogin.body);
+  assert.equal(firstLogin.json().user.role, 'admin');
+  const token1 = firstLogin.json().tokens.accessToken as string;
+
+  const adminUsers1 = await app.inject({
+    method: 'GET',
+    url: '/api/admin/users',
+    headers: { authorization: `Bearer ${token1}` },
+  });
+  assert.equal(adminUsers1.statusCode, 200, adminUsers1.body);
+
+  // 2. 云端降权为 user -> 重新登录后同步降权，管理接口返回 403
+  currentCloudRole = 'user';
+  const demotedLogin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    headers: { 'content-type': 'application/json' },
+    payload: { email: 'daxe-admin-test@daxe.online', password: creds.password },
+  });
+  assert.equal(demotedLogin.statusCode, 200, demotedLogin.body);
+  assert.equal(demotedLogin.json().user.role, 'user');
+  const token2 = demotedLogin.json().tokens.accessToken as string;
+
+  const adminUsers2 = await app.inject({
+    method: 'GET',
+    url: '/api/admin/users',
+    headers: { authorization: `Bearer ${token2}` },
+  });
+  assert.equal(adminUsers2.statusCode, 403, adminUsers2.body);
+
+  // 3. 云端再次升权为 admin -> 已有 user 升权为 admin，管理接口恢复 200
+  currentCloudRole = 'admin';
+  const promotedLogin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    headers: { 'content-type': 'application/json' },
+    payload: { email: 'daxe-admin-test@daxe.online', password: creds.password },
+  });
+  assert.equal(promotedLogin.statusCode, 200, promotedLogin.body);
+  assert.equal(promotedLogin.json().user.role, 'admin');
+  const token3 = promotedLogin.json().tokens.accessToken as string;
+
+  const adminUsers3 = await app.inject({
+    method: 'GET',
+    url: '/api/admin/users',
+    headers: { authorization: `Bearer ${token3}` },
+  });
+  assert.equal(adminUsers3.statusCode, 200, adminUsers3.body);
+});

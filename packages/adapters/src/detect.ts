@@ -156,7 +156,7 @@ function runAsync(
         timeout: timeoutMs,
         env,
         windowsHide: true,
-        windowsVerbatimArguments: spec.command !== command,
+        windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
         maxBuffer: 1024 * 1024,
       },
       (error, stdout, stderr) => {

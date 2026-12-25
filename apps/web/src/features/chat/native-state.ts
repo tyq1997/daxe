@@ -132,6 +132,7 @@ export function reconcileTurns(saved: ChatMessage[], turns: UnconfirmedTurn[]) {
 
 export interface NativeActiveTurnRecord {
   steerId?: string;
+  submissions?: Map<string, { item: QueuedTurn; failed: boolean }>;
   additions?: ChatMessage[];
   controller: AbortController;
   user: ChatMessage;
@@ -181,6 +182,7 @@ export function formatThinkingElapsed(ms: number): string {
  */
 export class NativeStateRegistry {
   private buckets = new Map<string, NativeScopeBucket>();
+  private touchedSessionTimestamps = new Map<string, string>();
   private generation = 0;
   private globalVersion = 0;
   private slotVersions = new Map<string, number>();
@@ -383,11 +385,42 @@ export class NativeStateRegistry {
     this.notifySlot(scopeKey, slot);
   }
 
+  touchSessionTimestamp(agentId: string, sessionId: string, updatedAt: string): void {
+    if (!agentId || !sessionId || !updatedAt) return;
+    const key = `${agentId}\0${sessionId}`;
+    const prev = this.touchedSessionTimestamps.get(key);
+    const prevMs = prev ? Date.parse(prev) : NaN;
+    const nextMs = Date.parse(updatedAt);
+    if (!prev || (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs >= prevMs))) {
+      this.touchedSessionTimestamps.set(key, updatedAt);
+    }
+  }
+
+  reconcileSessionTimestamps<T extends { id: string; updatedAt: string }>(
+    agentId: string,
+    items: readonly T[],
+  ): T[] {
+    if (!this.touchedSessionTimestamps.size) return [...items];
+    return items.map((item) => {
+      const key = `${agentId}\0${item.id}`;
+      const touched = this.touchedSessionTimestamps.get(key);
+      if (!touched) return item;
+      const serverMs = Date.parse(item.updatedAt);
+      const touchedMs = Date.parse(touched);
+      if (Number.isFinite(touchedMs) && (!Number.isFinite(serverMs) || touchedMs > serverMs)) {
+        return { ...item, updatedAt: touched };
+      }
+      this.touchedSessionTimestamps.delete(key);
+      return item;
+    });
+  }
+
   reset(): void {
     for (const entry of this.buckets.values()) {
       for (const turn of entry.runningTurns.values()) turn.controller.abort();
     }
     this.buckets = new Map();
+    this.touchedSessionTimestamps.clear();
     this.slotVersions.clear();
     this.generation += 1;
     this.globalVersion += 1;
@@ -397,6 +430,27 @@ export class NativeStateRegistry {
     }
     for (const listener of this.globalListeners) listener();
   }
+}
+
+export function touchSessionInList<
+  T extends { id: string; updatedAt: string; pinned?: boolean; pinnedAt?: string },
+>(items: readonly T[], sessionId: string, updatedAt: string): T[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.id !== sessionId) return item;
+    const prevMs = Date.parse(item.updatedAt);
+    const nextMs = Date.parse(updatedAt);
+    if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs <= prevMs) return item;
+    changed = true;
+    return { ...item, updatedAt };
+  });
+  if (!changed) return [...items];
+  return next.sort((a, b) => {
+    const ap = a.pinned ? a.pinnedAt || a.updatedAt : '';
+    const bp = b.pinned ? b.pinnedAt || b.updatedAt : '';
+    if (ap || bp) return bp.localeCompare(ap);
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
 }
 
 export const defaultNativeRegistry = new NativeStateRegistry();

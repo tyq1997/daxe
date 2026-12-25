@@ -86,7 +86,11 @@ export interface NativeChatTurn {
   onFinalText?(text: string): void;
   /** Trusted server-side binding for a single explicitly selected local thread. */
   codexHistory?: { home: string; fallbackOnly: boolean; onResumed(): void };
-  onSteerReady?(turnId: string, steer: (text: string, media?: Pick<NativeChatTurn, 'images' | 'imagePaths'>) => Promise<boolean>): void;
+  onSteerReady?(turnId: string, steer: (
+    text: string, media?: Pick<NativeChatTurn, 'images' | 'imagePaths'>,
+    /** Transport submission only. The returned promise still reports the native result. */
+    onSubmitted?: () => void,
+  ) => Promise<boolean>): void;
   onAccepted?(): void;
   onQueued?(): void;
   /** 可选：流式思考/工具调用步骤，供会话面板实时展示执行细节。 */
@@ -511,8 +515,13 @@ export class CodexChat {
       );
     }
     if (memory?.tools || memory?.writable) {
-      for (const tool of memory.tools ?? ['save_team_memory']) {
-        args.unshift('-c', `mcp_servers.daxe_team_memory.tools.${tool}.approval_mode='approve'`);
+      const approvedTools = memory.tools ?? ['save_team_memory'];
+      if (approvedTools.length > 0) {
+        // 用 TOML inline table 一次声明全部工具放行，大幅缩短命令行长度（避免在工具数增长后触发命令行上限）。
+        args.unshift(
+          '-c',
+          `mcp_servers.daxe_team_memory.tools={${approvedTools.map((tool) => `${tool}={approval_mode='approve'}`).join(',')}}`,
+        );
       }
     }
     const spec = buildSpawnSpec(binary, args);
@@ -521,7 +530,7 @@ export class CodexChat {
       env: memory ? { ...this.options.env, DAEX_NATIVE_MEMORY_TOKEN: memory.token } : this.options.env,
       stdio: 'pipe',
       windowsHide: true,
-      windowsVerbatimArguments: spec.command !== binary,
+      windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
       detached: process.platform !== 'win32',
     });
     const channel = new CodexAppServerChannel({
@@ -531,13 +540,23 @@ export class CodexChat {
       onServerRequest: ({ method }) => codexAppServerApprovalResult(method ?? '', 'reject'),
     });
     const close = (error: Error) => { channel.close(error); onClosed?.(error); };
+    let stderrTail = '';
     child.stdin.on('error', close);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => channel.feed(chunk));
-    child.stderr.resume();
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-1024);
+    });
     child.once('error', close);
-    child.once('close', () => {
+    child.once('close', (code) => {
       channel.flush();
-      close(new Error('Codex 会话进程已退出'));
+      const detail = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
+      close(
+        new Error(
+          detail
+            ? `Codex 会话进程已退出（code=${code ?? 'null'}）：${detail}`
+            : 'Codex 会话进程已退出',
+        ),
+      );
     });
     try {
       await channel.request('initialize', {

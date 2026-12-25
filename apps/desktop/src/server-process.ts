@@ -37,10 +37,21 @@ export interface ServerLaunchOptions {
   env?: NodeJS.ProcessEnv;
   /** 优先尝试的固定端口（例如桌面端 5181）；被占用时回退到随机空闲端口。 */
   preferredPort?: number;
+  /** 复用指定会话 token（自动重启时保持与前端一致，无需刷新页面）。 */
+  token?: string;
+  /** 是否开启 Node `--report-on-fatalerror`（用于捕获 V8 原生崩溃原因）。 */
+  enableFatalReport?: boolean;
+  /** 崩溃报告输出目录；指定后默认同时开启 `--report-on-fatalerror`。 */
+  reportDirectory?: string;
   /** 桌面端把云端会话读写接到 DesktopCredentialStore；不传则不开放该通道。 */
   cloudSession?: CloudSessionBridge;
   /** TAN-11183：设备配对凭据同样只经主进程加密存储。 */
   deviceCredentials?: DeviceCredentialBridge;
+  /**
+   * TAN-11267：内置 server 需要后台/工具触发桌面原生截图时，经主进程当前
+   * mainWindow.webContents 截取（主进程仍做视口边界校验）。不传则不开放。
+   */
+  studioCapture?: StudioCaptureHost;
   /**
    * TAN-11191：启动前完整性预检。
    * - `auto`（默认）：校验入口；若 server 根目录有 package.json 再校验运行时依赖。
@@ -56,6 +67,60 @@ export interface RunningServer {
   token: string;
   baseUrl: string;
   stop(): Promise<void>;
+}
+
+export interface ServerUnexpectedExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  pid: number | undefined;
+  willRestart: boolean;
+  attempt: number;
+  delayMs: number;
+}
+
+export interface ServerRestartedInfo {
+  port: number;
+  previousPort: number;
+  portChanged: boolean;
+  attempt: number;
+  pid: number | undefined;
+}
+
+export interface ServerRestartFailedInfo {
+  error: Error;
+  attempt: number;
+  exhausted: boolean;
+}
+
+export interface SupervisedServerOptions extends ServerLaunchOptions {
+  /** 时间窗口内允许的最大自动重启次数（默认 5）。 */
+  maxRestartsInWindow?: number;
+  /** 自动重启计数时间窗口（默认 5 分钟）。 */
+  restartWindowMs?: number;
+  /** 基础退避延迟，按 attempt 线性递增并封顶 10s（默认 1000ms）。 */
+  restartDelayMs?: number;
+  onUnexpectedExit?: (info: ServerUnexpectedExitInfo) => void;
+  onRestarted?: (info: ServerRestartedInfo) => void;
+  onRestartFailed?: (info: ServerRestartFailedInfo) => void;
+  /** 供单测注入启动实现。 */
+  startImpl?: (options: ServerLaunchOptions) => Promise<RunningServer>;
+}
+
+/** 生成 server 子进程启动参数（可选开启 Node fatal error 诊断报告）。 */
+export function buildServerSpawnArgs(
+  entry: string,
+  options?: { enableFatalReport?: boolean; reportDirectory?: string },
+): string[] {
+  const reportDirectory = options?.reportDirectory?.trim();
+  const shouldEnableReport =
+    options?.enableFatalReport === true ||
+    (Boolean(reportDirectory) && options?.enableFatalReport !== false);
+  if (!shouldEnableReport) return [entry];
+  return [
+    '--report-on-fatalerror',
+    ...(reportDirectory ? [`--report-directory=${reportDirectory}`] : []),
+    entry,
+  ];
 }
 
 /** 云端 JWT：只在内置 server 与 Electron 主进程之间通过 IPC 传递。 */
@@ -84,6 +149,11 @@ export interface DeviceCredentialBridge {
   load(): Promise<DeviceCredentialRecord | null>;
   save(record: DeviceCredentialRecord): Promise<void>;
   clear(): Promise<void>;
+}
+
+/** TAN-11267：主进程原生截帧（Buffer 只在本进程/子进程 IPC 间传递）。 */
+export interface StudioCaptureHost {
+  capture(rect: unknown): Promise<{ png: Buffer; width: number; height: number }>;
 }
 
 /**
@@ -405,7 +475,15 @@ export async function startServer(options: ServerLaunchOptions = {}): Promise<Ru
     }
   }
   const port = await pickPort('127.0.0.1', options.preferredPort);
-  const token = generateToken();
+  const token = options.token?.trim() || generateToken();
+  const reportDirectory = options.reportDirectory?.trim();
+  if (reportDirectory && options.enableFatalReport !== false) {
+    try {
+      mkdirSync(reportDirectory, { recursive: true });
+    } catch {
+      // 报告目录创建失败不应阻断服务启动。
+    }
+  }
   const env = {
     ...serverEnv({ port, token, dbPath, ...(options.env ? { base: options.env } : {}) }),
     ...(options.extraEnv ?? {}),
@@ -432,7 +510,11 @@ export async function startServer(options: ServerLaunchOptions = {}): Promise<Ru
       catch (error) { logError = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN'; }
     }
   };
-  const child = spawn(options.execPath ?? process.execPath, [entry], {
+  const spawnArgs = buildServerSpawnArgs(entry, {
+    ...(options.enableFatalReport !== undefined ? { enableFatalReport: options.enableFatalReport } : {}),
+    ...(reportDirectory ? { reportDirectory } : {}),
+  });
+  const child = spawn(options.execPath ?? process.execPath, spawnArgs, {
     env,
     cwd: dirname(entry),
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -443,6 +525,7 @@ export async function startServer(options: ServerLaunchOptions = {}): Promise<Ru
   if (options.deviceCredentials) {
     attachDeviceCredentialBridge(child, options.deviceCredentials);
   }
+  if (options.studioCapture) attachStudioCaptureBridge(child, options.studioCapture);
   for (const stream of [child.stdout, child.stderr]) {
     if (stream) createInterface({ input: stream }).on('line', (line) => record(`${line}\n`));
   }
@@ -488,6 +571,152 @@ export async function startServer(options: ServerLaunchOptions = {}): Promise<Ru
     token,
     baseUrl: `http://127.0.0.1:${port}`,
     stop: () => stopChild(child),
+  };
+}
+
+/**
+ * 带意外退出自动拉起守护的内置 server 启动器：
+ * - 运行中异常退出时，优先复用原端口与同一个会话 token 自动重启，前端无需刷新或重登；
+ * - 带滑动窗口熔断保护（默认 5 分钟内最多 5 次），避免崩溃循环耗尽资源。
+ */
+export async function startSupervisedServer(
+  options: SupervisedServerOptions = {},
+): Promise<RunningServer> {
+  const {
+    maxRestartsInWindow = 5,
+    restartWindowMs = 5 * 60_000,
+    restartDelayMs = 1_000,
+    onUnexpectedExit,
+    onRestarted,
+    onRestartFailed,
+    startImpl,
+    ...launchOptions
+  } = options;
+  const launch = startImpl ?? startServer;
+  const initial = await launch(launchOptions);
+
+  let current = initial;
+  const stableToken = initial.token;
+  let currentPort = initial.port;
+  let stopped = false;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+  let restartingPromise: Promise<void> | null = null;
+  const crashTimestamps: number[] = [];
+
+  const pruneCrashes = (now: number) => {
+    const cutoff = now - restartWindowMs;
+    while (crashTimestamps.length > 0 && crashTimestamps[0]! < cutoff) {
+      crashTimestamps.shift();
+    }
+  };
+
+  const scheduleRestart = (attempt: number, delayMs: number): void => {
+    if (stopped) return;
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (stopped) return;
+      restartingPromise = (async () => {
+        try {
+          const next = await launch({
+            ...launchOptions,
+            preferredPort: currentPort,
+            token: stableToken,
+          });
+          if (stopped) {
+            await next.stop();
+            return;
+          }
+          const previousPort = currentPort;
+          current = next;
+          currentPort = next.port;
+          watch(next);
+          onRestarted?.({
+            port: next.port,
+            previousPort,
+            portChanged: next.port !== previousPort,
+            attempt,
+            pid: next.child.pid,
+          });
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          pruneCrashes(Date.now());
+          const exhausted = stopped || crashTimestamps.length >= maxRestartsInWindow;
+          onRestartFailed?.({ error, attempt, exhausted });
+          if (!exhausted) {
+            crashTimestamps.push(Date.now());
+            const nextAttempt = crashTimestamps.length;
+            scheduleRestart(nextAttempt, Math.min(10_000, restartDelayMs * nextAttempt));
+          }
+        }
+      })().finally(() => {
+        restartingPromise = null;
+      });
+    }, delayMs);
+  };
+
+  const watch = (running: RunningServer): void => {
+    running.child.once('exit', (code, signal) => {
+      if (stopped || running !== current) return;
+      pruneCrashes(Date.now());
+      crashTimestamps.push(Date.now());
+      const attempt = crashTimestamps.length;
+      if (attempt > maxRestartsInWindow) {
+        onUnexpectedExit?.({
+          code,
+          signal,
+          pid: running.child.pid,
+          willRestart: false,
+          attempt,
+          delayMs: 0,
+        });
+        onRestartFailed?.({
+          error: new Error(
+            `内置服务在 ${Math.round(restartWindowMs / 1000)} 秒内异常退出超过 ${maxRestartsInWindow} 次，已停止自动重启`,
+          ),
+          attempt,
+          exhausted: true,
+        });
+        return;
+      }
+      const delayMs = Math.min(10_000, restartDelayMs * attempt);
+      onUnexpectedExit?.({
+        code,
+        signal,
+        pid: running.child.pid,
+        willRestart: true,
+        attempt,
+        delayMs,
+      });
+      scheduleRestart(attempt, delayMs);
+    });
+  };
+
+  watch(initial);
+
+  return {
+    get child() {
+      return current.child;
+    },
+    get port() {
+      return current.port;
+    },
+    get token() {
+      return current.token;
+    },
+    get baseUrl() {
+      return current.baseUrl;
+    },
+    async stop() {
+      stopped = true;
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      if (restartingPromise) {
+        await restartingPromise.catch(() => undefined);
+      }
+      await current.stop();
+    },
   };
 }
 
@@ -708,6 +937,54 @@ export function attachDeviceCredentialBridge(
       return;
     }
     reply(id, request.op, false, { error: 'INVALID_ARGUMENT' });
+  });
+}
+
+/** TAN-11267：内置 server → 主进程的原生截图请求（响应只回 PNG Base64 与错误码）。 */
+export function attachStudioCaptureBridge(child: ChildProcess, host: StudioCaptureHost): void {
+  if (typeof child.send !== 'function') return;
+  const reply = (
+    id: string,
+    ok: boolean,
+    payload: { pngBase64?: string; width?: number; height?: number; error?: string } = {},
+  ): void => {
+    if (!child.connected) return;
+    try {
+      child.send({ type: 'daex:studio-native-capture-result', id, ok, ...payload }, () => undefined);
+    } catch {
+      // 子进程已退出；丢弃回包。
+    }
+  };
+  child.on('message', (message: unknown) => {
+    if (!message || typeof message !== 'object') return;
+    const request = message as { type?: unknown; id?: unknown; rect?: unknown };
+    if (request.type !== 'daex:studio-native-capture') return;
+    if (typeof request.id !== 'string' || request.id.length > 128) return;
+    const id = request.id;
+    void host.capture(request.rect)
+      .then((frame) => {
+        if (!frame || !(frame.png instanceof Uint8Array) || !frame.png.byteLength) {
+          reply(id, false, { error: 'CAPTURE_FAILED' });
+          return;
+        }
+        // 防止超大图片塞爆 Node IPC / server 内存；正常窗口截图远小于此上限。
+        if (frame.png.byteLength > 32 * 1024 * 1024) {
+          reply(id, false, { error: 'CAPTURE_TOO_LARGE' });
+          return;
+        }
+        reply(id, true, {
+          pngBase64: Buffer.from(frame.png).toString('base64'),
+          width: Number.isInteger(frame.width) ? frame.width : 0,
+          height: Number.isInteger(frame.height) ? frame.height : 0,
+        });
+      })
+      .catch((error: unknown) => {
+        const raw = error && typeof error === 'object' && 'code' in error
+          ? String((error as { code?: unknown }).code ?? '')
+          : '';
+        const code = /^[A-Z][A-Z_]{0,63}$/.test(raw) ? raw : 'CAPTURE_FAILED';
+        reply(id, false, { error: code });
+      });
   });
 }
 

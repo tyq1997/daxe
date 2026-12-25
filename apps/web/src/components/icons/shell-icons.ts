@@ -6,6 +6,7 @@ const glyphs = {
   smartIssues: '<path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M7 12h6m-6 4h9M17 2l1.4 4.5L23 8l-4.6 1.5L17 14l-1.5-4.5L11 8l4.5-1.5z"/>',
   myIssues: '<rect x="5" y="4" width="14" height="16" rx="2"/><path d="m8 12 2.5 2.5L16 9"/>',
   workbench: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>',
+  studio: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M11 4v16M6.5 9.5 5 11l1.5 1.5M8.5 9.5 10 11l-1.5 1.5M14.5 9.5h4M14.5 13h3"/>',
   issues: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8m-8 5h5"/>',
   projects: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4.5 7.8 7.5 4.3 7.5-4.3M12 12v8"/>',
   views: '<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M10 4v16m0-8h10"/>',

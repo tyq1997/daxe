@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="{{projectDescription}}" />
+    <title>{{projectTitle}}</title>
+    <link rel="stylesheet" href="/src/styles/theme.css" />
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <main class="container">
+        <header>
+          <h1><span aria-hidden="true">{ }</span> {{projectTitle}}</h1>
+          <p class="subtitle">{{projectDescription}}</p>
+        </header>
+        <section class="tool-card" aria-label="文本工具">
+          <div class="tabs">
+            <button id="edit" aria-pressed="true" aria-controls="tool-input">编辑器</button>
+            <button id="preview" aria-pressed="false" aria-controls="output">预览</button>
+            <button id="sample">载入示例</button>
+          </div>
+          <textarea id="tool-input" aria-label="输入文本或 JSON" spellcheck="false"
+            placeholder="在此粘贴文本或 JSON…">{
+  "name": "Daxe",
+  "version": "1.0.0",
+  "tools": ["JSON", "Text"]
+}</textarea>
+          <pre id="output" aria-label="格式化结果" tabindex="0" hidden></pre>
+        </section>
+        <div class="actions">
+          <button id="run-btn" class="btn btn-primary">{{accentLabel}}</button>
+          <button id="clear-btn" class="btn">清空</button>
+          <span id="format" role="status"></span>
+        </div>
+        <div id="stats" class="stats"></div>
+      </main>
+      <footer class="footer">
+        <span>© {{year}} {{projectTitle}} · Powered by Daxe Studio</span>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

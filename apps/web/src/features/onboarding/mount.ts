@@ -1,10 +1,9 @@
-import { createElement, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createElement, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApiClient } from '../../lib/api.ts';
 import { OnboardingWizard } from './OnboardingWizard.ts';
 import { loadOnboardingState, shouldAutoOpen, type OnboardingStorage } from './steps.ts';
-import { WorkspaceStep, WORKSPACE_STORAGE_KEY } from './WizardStepForms.ts';
-import { AgentStep } from './AgentStep.tsx';
+import { AgentPromptStep } from './AgentPromptStep.tsx';
 import { TEAM_CHANGED_EVENT } from '../teams/team-context.ts';
 
 /**
@@ -96,7 +95,6 @@ export function mountOnboarding(host: HTMLElement, options: MountOnboardingOptio
   let openFn: () => void = () => undefined;
 
   function Root(): ReturnType<typeof createElement> {
-    const commitWorkspace = useRef<(() => Promise<void>) | null>(null);
     const teamId = useSyncExternalStore(subscribeToTeam, () => options.team?.()?.id ?? '');
     const [open, setOpen] = useState(Boolean(options.force));
     const [emptyVisible, setEmptyVisible] = useState(false);
@@ -124,30 +122,19 @@ export function mountOnboarding(host: HTMLElement, options: MountOnboardingOptio
     };
 
     if (open) {
-      const currentTeam = options.team?.();
       return createElement(OnboardingWizard, {
         hasTeam: Boolean(teamId),
         ...(storage ? { storage } : {}),
         onClose: close,
         // 引导只做配置，不再自动创建示例 issue/Agent（TAN-10086）。
-        // 需要演示数据时用空状态的「重置演示数据」或显式调用 /api/demo/seed。
-        onFinish: () => commitWorkspace.current?.(),
-        renderAgent: (navigation) => createElement(AgentStep, { key: teamId, client, teamId, navigation,
-          teams: options.teams?.() ?? (currentTeam ? [currentTeam] : []) }),
         renderStep: (stepId: string) => {
           if (stepId === 'team') {
             return teamId
               ? createElement('p', { className: 'workflow-notice', role: 'status' }, `当前团队：${options.team?.()?.name}`)
               : createElement('button', { type: 'button', className: 'wizard-button', onClick: options.createTeam }, '创建团队');
           }
-          if (stepId === 'workspace') {
-            let initial = '';
-            try {
-              initial = (storage ?? localStore())?.getItem(WORKSPACE_STORAGE_KEY) ?? '';
-            } catch {
-              initial = '';
-            }
-            return createElement(WorkspaceStep, { initial, client, loadInitial: true, commitRef: commitWorkspace });
+          if (stepId === 'agent') {
+            return createElement(AgentPromptStep, { key: teamId, client, teamId });
           }
           return null;
         },

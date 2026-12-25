@@ -81,6 +81,12 @@ const REQUIRED_TABLES = [
   'bug_feedback',
   'idempotency_keys',
   'runs',
+  'studio_projects',
+  'studio_sessions',
+  'studio_templates',
+  'studio_template_versions',
+  'studio_template_registries',
+  'studio_design_presets',
   'teams',
   'views',
   'view_favorites',
@@ -230,6 +236,9 @@ test('空库迁移成功、重复执行幂等、WAL 与全部表存在', (t) => 
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
       '0102_builtin_memory.sql',
+      '0103_studio_runtime.sql',
+      '0104_studio_annotations.sql',
+      '0105_studio_templates.sql',
     ]);
 
     const second = migrateDatabase(handle);
@@ -504,6 +513,9 @@ test('0032 放开状态 CHECK：旧库升级保留事项/关联/FTS，且可写�
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
       '0102_builtin_memory.sql',
+      '0103_studio_runtime.sql',
+      '0104_studio_annotations.sql',
+      '0105_studio_templates.sql',
     ]);
     assert.deepEqual(migrateDatabase(handle, fullDir), []);
     const platformColumns = (handle.sqlite.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>)
@@ -658,6 +670,9 @@ test('0038/0039 旧库升级：桥接凭据到期格式归一，到期前/到期
       '0100_memory_engine_config.sql',
       '0101_account_relay.sql',
       '0102_builtin_memory.sql',
+      '0103_studio_runtime.sql',
+      '0104_studio_annotations.sql',
+      '0105_studio_templates.sql',
     ]);
     const row = handle.sqlite.prepare(
       'SELECT expires_at AS expiresAt FROM mcp_worker_credentials WHERE id = ?',

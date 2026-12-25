@@ -21,6 +21,7 @@ export interface ApiErrorDetails {
   code: ApiErrorCode;
   message: string;
   retryable: boolean;
+  retryAfterSec?: number;
   body?: unknown;
 }
 
@@ -29,6 +30,7 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: ApiErrorCode;
   readonly retryable: boolean;
+  readonly retryAfterSec?: number;
   readonly body?: unknown;
 
   constructor(details: ApiErrorDetails) {
@@ -37,6 +39,7 @@ export class ApiError extends Error {
     this.status = details.status;
     this.code = details.code;
     this.retryable = details.retryable;
+    if (details.retryAfterSec !== undefined) this.retryAfterSec = details.retryAfterSec;
     this.body = details.body;
   }
 
@@ -95,7 +98,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_RETRIES = 2;
 
 /** 极简全局 toast；无 DOM 环境（Node 单测）自动跳过。 */
-export function toast(message: string, kind: 'error' | 'info' = 'error'): void {
+export function toast(message: string, kind: 'error' | 'info' = 'error', durationMs = 4_000): void {
   if (typeof document === 'undefined') return;
   const id = 'daex-toast';
   let host = document.getElementById(id);
@@ -113,7 +116,79 @@ export function toast(message: string, kind: 'error' | 'info' = 'error'): void {
   item.textContent = message;
   item.dataset.kind = kind;
   host.append(item);
-  setTimeout(() => item.remove(), 4_000);
+  setTimeout(() => item.remove(), durationMs);
+}
+
+export interface ActionToastOptions {
+  actionLabel: string;
+  onAction: () => void;
+  kind?: 'info' | 'error';
+  durationMs?: number;
+}
+
+/** 带操作按钮的右下角 toast（如 WorkBuddy 一键授权提示），点击按钮或关闭即消失。 */
+export function toastAction(message: string, options: ActionToastOptions): () => void {
+  if (typeof document === 'undefined') return () => undefined;
+  const kind = options.kind ?? 'info';
+  const durationMs = options.durationMs ?? 15_000;
+  const id = 'daex-toast';
+  let host = document.getElementById(id);
+  if (!host) {
+    host = document.createElement('div');
+    host.id = id;
+    host.setAttribute('role', 'status');
+    document.body.append(host);
+  }
+  const repeated = Array.from(host.children).some(
+    (item) => item.getAttribute('data-kind') === kind && item.getAttribute('data-message') === message,
+  );
+  if (repeated) return () => undefined;
+
+  const item = document.createElement('div');
+  item.className = 'daex-toast__item daex-toast__item--action';
+  item.dataset.kind = kind;
+  item.dataset.message = message;
+
+  const text = document.createElement('span');
+  text.className = 'daex-toast__text';
+  text.textContent = message;
+
+  const controls = document.createElement('span');
+  controls.className = 'daex-toast__controls';
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const dismiss = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    item.remove();
+  };
+
+  const actionBtn = document.createElement('button');
+  actionBtn.type = 'button';
+  actionBtn.className = 'daex-toast__action';
+  actionBtn.dataset.testid = 'toast-action-btn';
+  actionBtn.textContent = options.actionLabel;
+  actionBtn.addEventListener('click', () => {
+    dismiss();
+    options.onAction();
+  });
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'daex-toast__close';
+  closeBtn.setAttribute('aria-label', '关闭提示');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', dismiss);
+
+  controls.append(actionBtn, closeBtn);
+  item.append(text, controls);
+  host.append(item);
+  if (durationMs > 0) {
+    timer = setTimeout(dismiss, durationMs);
+  }
+  return dismiss;
 }
 
 /** 浏览器默认 token 位置；测试可注入 getToken。
@@ -169,11 +244,17 @@ export async function normalizeResponseError(response: Response): Promise<ApiErr
   const message =
     (nested?.['message'] as string | undefined) ??
     (typeof body === 'string' && body && !body.startsWith('<') ? body.slice(0, 300) : `HTTP ${status}`);
+  const retryAfterHeader = response.headers.get('retry-after');
+  const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader.trim(), 10) : NaN;
+  const retryAfterSec =
+    Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0 ? parsedRetryAfter : undefined;
   return new ApiError({
     status,
     code,
     message,
-    retryable: status === 429 || status >= 500,
+    // HTTP 429 不自动短间隔重试，避免进一步放大限流风暴；由上层按 retryAfterSec 退避。
+    retryable: status >= 500,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
     body,
   });
 }

@@ -48,6 +48,7 @@ export interface CloudBridgeBindOptions {
 }
 
 export interface CloudBridgeSyncTurn {
+  live?: boolean;
   createdAt?: string;
   clientMessageId: string;
   prompt: string;
@@ -57,6 +58,7 @@ export interface CloudBridgeSyncTurn {
 }
 
 export interface CloudBridgeSyncResult {
+  liveTurnId?: string;
   accepted: number;
   duplicates: number;
   skipped: number;
@@ -120,7 +122,9 @@ export interface CloudBridgeClaimItem {
   threadId: string;
   clientMessageId: string;
   prompt: string;
+  attachments?: Array<{ id: string; name: string; type: string; size: number; sha256: string }>;
   effort?: string;
+  permission?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model: string | null;
   agentId: string;
   nativeThreadId: string | null;
@@ -309,6 +313,44 @@ export class CloudChatBridgeClient {
     });
   }
 
+  private async get<T>(path: string): Promise<T> {
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        'x-daex-device-token': this.deviceToken,
+      },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const error = (
+        payload as { error?: { code?: unknown; message?: unknown; details?: unknown } }
+      )?.error;
+      throw new CloudBridgeHttpError(
+        response.status,
+        typeof error?.code === 'string' ? error.code : 'HTTP_ERROR',
+        typeof error?.message === 'string' ? error.message : `桥接请求失败：${response.status}`,
+        error?.details,
+        response.status === 429 ? Number(response.headers?.get?.('retry-after')) * 1000 : undefined,
+      );
+    }
+    return payload as T;
+  }
+
+  downloadUpload(
+    uploadId: string,
+    threadId: string,
+  ): Promise<{ file: { id: string; name: string; type: string; size: number; sha256: string; dataBase64: string } }> {
+    const query = new URLSearchParams({ threadId, agentId: this.agentId });
+    return this.get(`/api/chat/cloud/bridge/uploads/${encodeURIComponent(uploadId)}?${query.toString()}`);
+  }
+
   ack(turnId: string): Promise<{ turnId: string; acknowledged: true }> {
     return this.post(`/api/chat/cloud/bridge/turns/${encodeURIComponent(turnId)}/ack`, {
       agentId: this.agentId,
@@ -325,6 +367,8 @@ export interface CloudBridgeRunInput {
   signal: AbortSignal;
   /** 适配器在首个原生会话建立时回调；用于手机首发期间延迟绑定。 */
   onNativeThread?: (nativeThreadId: string) => Promise<void>;
+  /** 按需拉取手机端上传到云端的附件。 */
+  downloadAttachment?: (uploadId: string) => Promise<{ name: string; base64: string }>;
 }
 
 export interface CloudBridgeRunner {
@@ -531,6 +575,10 @@ export async function runClaimedTurns(
         signal: turnController.signal,
         onNativeThread: (nativeThreadId) => bindNative(nativeThreadId, item.teamId),
         onDelta: emitDelta,
+        downloadAttachment: async (uploadId) => {
+          const { file } = await client.downloadUpload(uploadId, item.threadId);
+          return { name: file.name, base64: file.dataBase64 };
+        },
       });
       if (!bound) {
         if (!answer.nativeThreadId) {

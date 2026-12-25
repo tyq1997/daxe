@@ -7,7 +7,7 @@
  * - 内置 60 秒内存缓存，防止频繁轮询触发上游限流。
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { resolveBinPath } from '@daex/adapters';
@@ -90,13 +90,91 @@ interface RawGoogleQuotaBucket {
   resetTime?: string;
 }
 
-const CACHE_TTL_MS = 60_000;
-type UsageEntry = { key: string; expiresAt: number; snapshot?: ProfileUsageSnapshot; pending?: Promise<ProfileUsageSnapshot> };
+const ERROR_COOLDOWN_MS = 60_000;
+const USAGE_CACHE_FILE = '.usage-cache.json';
+type DiskCacheRecord = { key: string; snapshot: ProfileUsageSnapshot; cachedAt: number; stale?: boolean };
+type UsageEntry = {
+  key: string;
+  profilesRoot: string;
+  cachedAt: number;
+  stale?: boolean;
+  snapshot?: ProfileUsageSnapshot;
+  pending?: Promise<ProfileUsageSnapshot>;
+};
 const usageCache = new Map<string, UsageEntry>();
+const loadedCacheRoots = new Set<string>();
 
-export function clearProfileUsageCache(profileId?: string): void {
-  if (profileId) usageCache.delete(profileId);
-  else usageCache.clear();
+function loadDiskCache(profilesRoot: string): void {
+  if (!profilesRoot || loadedCacheRoots.has(profilesRoot)) return;
+  loadedCacheRoots.add(profilesRoot);
+  const filePath = join(profilesRoot, USAGE_CACHE_FILE);
+  if (!existsSync(filePath)) return;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, DiskCacheRecord>;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [profileId, record] of Object.entries(raw)) {
+      if (!record || typeof record !== 'object' || !record.snapshot || typeof record.key !== 'string') continue;
+      if (!usageCache.has(profileId)) {
+        usageCache.set(profileId, {
+          key: record.key,
+          profilesRoot,
+          cachedAt: typeof record.cachedAt === 'number' ? record.cachedAt : 0,
+          ...(record.stale ? { stale: true } : {}),
+          snapshot: record.snapshot,
+        });
+      }
+    }
+  } catch {
+    // ignore corrupt disk cache
+  }
+}
+
+function saveDiskCache(profilesRoot: string): void {
+  if (!profilesRoot) return;
+  try {
+    mkdirSync(profilesRoot, { recursive: true });
+    const payload: Record<string, DiskCacheRecord> = {};
+    for (const [profileId, entry] of usageCache.entries()) {
+      if (entry.profilesRoot !== profilesRoot || !entry.snapshot) continue;
+      payload[profileId] = {
+        key: entry.key,
+        snapshot: entry.snapshot,
+        cachedAt: entry.cachedAt,
+        ...(entry.stale ? { stale: true } : {}),
+      };
+    }
+    const target = join(profilesRoot, USAGE_CACHE_FILE);
+    const tmp = `${target}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    renameSync(tmp, target);
+  } catch {
+    // 持久化缓存失败不影响主流程
+  }
+}
+
+export function clearProfileUsageCache(profileId?: string, profilesRoot?: string): void {
+  const roots = new Set<string>();
+  if (profilesRoot) roots.add(profilesRoot);
+  if (profileId) {
+    const existing = usageCache.get(profileId);
+    if (existing?.profilesRoot) roots.add(existing.profilesRoot);
+    usageCache.delete(profileId);
+  } else {
+    for (const entry of usageCache.values()) {
+      if (entry.profilesRoot) roots.add(entry.profilesRoot);
+    }
+    usageCache.clear();
+  }
+  for (const root of roots) saveDiskCache(root);
+}
+
+/** 标记指定账号的缓存已过期：不立刻发起上游请求，保留旧值直到下次主动读取或刷新时更新。 */
+export function markProfileUsageStale(profileId: string, profilesRoot?: string): void {
+  const entry = usageCache.get(profileId);
+  if (!entry) return;
+  if (profilesRoot && entry.profilesRoot !== profilesRoot) return;
+  entry.stale = true;
+  saveDiskCache(entry.profilesRoot);
 }
 
 function clampPercent(value: number): number {
@@ -413,25 +491,59 @@ export async function probeProfileUsage(
   adapterType?: string | null,
   options: { forceRefresh?: boolean; activeEmail?: string | null } = {},
 ): Promise<ProfileUsageSnapshot> {
+  loadDiskCache(profilesRoot);
   const platform = profilePlatform(profile.provider, adapterType);
   const login = options.activeEmail;
   const key = JSON.stringify([profilesRoot, profile.profileDir, profile.billingType, platform,
     login === undefined ? 'auto' : login?.toLowerCase()]);
   const cached = usageCache.get(profile.id);
+  const now = Date.now();
   if (cached?.key === key) {
     if (cached.pending) return cached.pending;
-    if (!options.forceRefresh && cached.snapshot && cached.expiresAt > Date.now()) return cached.snapshot;
+    if (!options.forceRefresh && cached.snapshot && !cached.stale) {
+      // 缓存优先策略：平时始终复用上次成功的额度缓存，避免空闲时频繁请求上游接口。
+      if (cached.snapshot.loggedIn && !cached.snapshot.error) {
+        return cached.snapshot;
+      }
+      // 上次查询出错：冷却 60 秒后再允许重试。
+      if (cached.snapshot.error && cached.cachedAt + ERROR_COOLDOWN_MS > now) {
+        return cached.snapshot;
+      }
+      // 上次未登录：仅做零开销的本地凭据文件存在性检查；仍无凭据则直接返回缓存。
+      if (!cached.snapshot.loggedIn && profile.billingType !== 'api_key') {
+        try {
+          const dir = resolveProfileDirectory(profilesRoot, profile.profileDir);
+          if (!hasProfileLogin(dir, platform)) return cached.snapshot;
+        } catch {
+          return cached.snapshot;
+        }
+      }
+    }
   }
   // Share probes across panes, the dashboard and sends. Invalidation detaches
   // the old entry, so a late response cannot populate a replacement profile.
-  const entry: UsageEntry = { key, expiresAt: 0 };
+  const entry: UsageEntry = { key, profilesRoot, cachedAt: 0 };
   usageCache.set(profile.id, entry);
   entry.pending = readProfileUsage(profilesRoot, profile, platform, login);
   try {
     const snapshot = await entry.pending;
-    entry.snapshot = snapshot;
-    entry.expiresAt = Date.now() + (snapshot.error ? 15_000 : snapshot.loggedIn ? CACHE_TTL_MS : 10_000);
+    // 若探测期间已被外部 clear/replace，避免旧结果覆盖新状态。
+    if (usageCache.get(profile.id) === entry) {
+      entry.snapshot = snapshot;
+      entry.cachedAt = Date.now();
+      delete entry.stale;
+      saveDiskCache(profilesRoot);
+    }
     return snapshot;
+  } catch (err) {
+    // 若有旧的已登录快照且这次只是瞬时异常，则回退保留上次快照。
+    if (cached?.key === key && cached.snapshot?.loggedIn && usageCache.get(profile.id) === entry) {
+      entry.snapshot = cached.snapshot;
+      entry.cachedAt = cached.cachedAt;
+      saveDiskCache(profilesRoot);
+      return cached.snapshot;
+    }
+    throw err;
   } finally {
     delete entry.pending;
   }

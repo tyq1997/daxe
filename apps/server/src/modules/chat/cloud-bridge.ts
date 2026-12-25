@@ -11,10 +11,14 @@ import { ManualDirectory } from './manual-directory.ts';
  * - 取消通过 observe 轮询转成 AbortSignal，单回合失败不影响其它回合接单。
  */
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { assertCwdAllowed, resolveAgentAccess } from '@daex/core';
 import type { DbHandle } from '../../db/client.ts';
 import { applyInheritedDshEnv } from '../agents/dsh-credential-env.ts';
+import { submitAntigravitySteer } from './antigravity-chat.ts';
+import { ChatAttachments } from './attachments.ts';
+import { findDesktopSteer, startPhoneLiveTurn } from './live-bridge-turns.ts';
 import { isCloudBridgeAgentKind, type CloudBridgeAgentKind } from './cloud-agent-kinds.ts';
 import {
   CloudChatBridgeClient,
@@ -266,16 +270,35 @@ const liveSteers = new WeakMap<DbHandle, Map<string, LiveSteer>>();
 export async function steerCloudTurn(db: DbHandle, teamId: string, request: {
   threadId: string; turnId: string; clientSteerId: string; text: string;
 }) {
-  const turn = liveSteers.get(db)?.get(request.turnId);
-  if (!turn || turn.teamId !== teamId || turn.threadId !== request.threadId || turn.signal.aborted ||
-      typeof request.text !== 'string' || !request.text.trim() || request.text.length > 8000 ||
+  if (typeof request.text !== 'string' || !request.text.trim() || request.text.length > 8000 ||
       typeof request.clientSteerId !== 'string' || !request.clientSteerId) return { inserted: false };
-  const prior = turn.attempts.get(request.clientSteerId);
-  if (prior) return { inserted: prior.text === request.text && await prior.result, duplicate: true };
-  if (turn.attempts.size >= 100) return { inserted: false };
-  const result = Promise.resolve().then(() => turn.send(request.text));
-  turn.attempts.set(request.clientSteerId, { text: request.text, result });
-  return { inserted: await result };
+  const turn = liveSteers.get(db)?.get(request.turnId);
+  if (turn && turn.teamId === teamId && turn.threadId === request.threadId && !turn.signal.aborted) {
+    const prior = turn.attempts.get(request.clientSteerId);
+    if (prior) return { inserted: prior.text === request.text && await prior.result, duplicate: true };
+    if (turn.attempts.size >= 100) return { inserted: false };
+    const result = Promise.resolve().then(() => turn.send(request.text));
+    turn.attempts.set(request.clientSteerId, { text: request.text, result });
+    return { inserted: await result };
+  }
+  // Fallback: if the active turn was initiated on desktop (native-routes), find its live steer handle.
+  try {
+    const row = db.sqlite
+      .prepare('SELECT session FROM desktop_chat_live WHERE finished = 0 ORDER BY started DESC LIMIT 1')
+      .get() as { session?: string } | undefined;
+    const desktop = row?.session ? findDesktopSteer(db, row.session) : undefined;
+    if (desktop) {
+      if (desktop.adapterType === 'antigravity') {
+        const outcome = await submitAntigravitySteer(
+          written => desktop.steer(request.text, undefined, written),
+          () => undefined,
+        );
+        return { inserted: outcome === 'submitted' || outcome === true };
+      }
+      return { inserted: await desktop.steer(request.text) };
+    }
+  } catch { /* ignore fallback errors */ }
+  return { inserted: false };
 }
 
 export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): CloudBridgeRunner {
@@ -326,7 +349,53 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
       if (kind === 'antigravity' && model && !/^[a-z\d][a-z\d._:/-]*$/i.test(model))
         model = undefined;
 
+      let sendPrompt = input.item.prompt;
+      let preparedImages: import('@daex/adapters').NativeChatImage[] | undefined;
+      let preparedImagePaths: string[] | undefined;
+      if (input.item.attachments?.length && input.downloadAttachment) {
+        const downloads = await Promise.all(
+          input.item.attachments.map(async (att) => {
+            const downloaded = await input.downloadAttachment!(att.id);
+            // Android/WeChat galleries sometimes save PNG/WebP images with a .jpg extension;
+            // align the extension to actual magic bytes so ChatAttachments.prepare accepts them.
+            const raw = Buffer.from(downloaded.base64, 'base64');
+            let actualExt: string | undefined;
+            if (raw.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) actualExt = '.png';
+            else if (raw.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) actualExt = '.jpg';
+            else if (/^GIF8[79]a$/.test(raw.toString('ascii', 0, 6))) actualExt = '.gif';
+            else if (raw.toString('ascii', 0, 4) === 'RIFF' && raw.toString('ascii', 8, 12) === 'WEBP') actualExt = '.webp';
+            let safeName = downloaded.name;
+            if (actualExt && /\.(png|jpe?g|webp|gif)$/i.test(safeName)) {
+              safeName = safeName.replace(/\.(png|jpe?g|webp|gif)$/i, actualExt);
+            }
+            return { name: safeName, base64: downloaded.base64 };
+          }),
+        );
+        const dbPath = (db as { path?: string }).path;
+        const storePath =
+          dbPath && dbPath !== ':memory:' && !dbPath.startsWith('file:')
+            ? dbPath
+            : join(tmpdir(), 'daex-cloud-bridge.db');
+        const prepared = await new ChatAttachments(storePath, agent.id).prepare(
+          input.item.prompt,
+          downloads,
+          true,
+          false,
+          false,
+        );
+        sendPrompt = prepared.text;
+        if (prepared.images.length) preparedImages = prepared.images;
+        if (prepared.imagePaths.length) preparedImagePaths = prepared.imagePaths;
+      }
+
       if (initialThreadId) options.onPhoneTurn?.(initialThreadId, input.item.turn.id, input.item.prompt);
+      const phoneLive = startPhoneLiveTurn(db, {
+        agentId: agent.id,
+        sessionId: initialThreadId,
+        cloudTurnId: input.item.turn.id,
+        userText: sendPrompt,
+        startedAt: new Date().toISOString(),
+      });
       let content = '';
       let finalText = '';
       let sessionId = initialThreadId;
@@ -342,15 +411,32 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
       try {
         await active.send({
           ...(initialThreadId ? { sessionId: initialThreadId } : {}),
-          prompt: input.item.prompt,
+          prompt: sendPrompt,
+          ...(preparedImages ? { images: preparedImages } : {}),
+          ...(preparedImagePaths ? { imagePaths: preparedImagePaths } : {}),
           ...(model ? { model } : {}),
           ...(input.item.effort ? { effort: input.item.effort } : {}),
-          permission: 'read-only',
+          ...(input.item.permission ? { permission: input.item.permission } : {}),
           signal: input.signal,
-          onSteerReady(_id, steer) {
+          onSteerReady(steerTurnId, steer) {
             if (finished || input.signal.aborted) return;
-            registration = { teamId, threadId: input.item.threadId, signal: input.signal,
-              send: text => steer(text), attempts: registration?.attempts ?? new Map() };
+            phoneLive.setSteer(steerTurnId, steer);
+            registration = {
+              teamId,
+              threadId: input.item.threadId,
+              signal: input.signal,
+              send: async (text) => {
+                if (kind === 'antigravity') {
+                  const outcome = await submitAntigravitySteer(
+                    written => steer(text, undefined, written),
+                    () => undefined,
+                  );
+                  return outcome === 'submitted' || outcome === true;
+                }
+                return steer(text);
+              },
+              attempts: registration?.attempts ?? new Map(),
+            };
             live.set(input.item.turn.id, registration);
           },
           onSession(session) {
@@ -362,6 +448,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
               return;
             }
             sessionId = session.id;
+            phoneLive.setSession(session.id);
             if (!initialThreadId) options.onPhoneTurn?.(sessionId, input.item.turn.id, input.item.prompt);
             if (!initialThreadId && input.onNativeThread) {
               pendingBind = pendingBind
@@ -373,6 +460,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
           },
           onDelta(text) {
             content += text;
+            phoneLive.appendDelta(text);
             pendingDelta = pendingDelta
               .then(() => input.onDelta(text))
               .catch((error: unknown) => {
@@ -389,6 +477,7 @@ export function createCloudBridgeRunner(options: CloudBridgeRunnerOptions): Clou
         sendError = error;
       } finally {
         finished = true;
+        phoneLive.finish();
         if (registration && live.get(input.item.turn.id) === registration) live.delete(input.item.turn.id);
       }
       await pendingDelta;
@@ -556,12 +645,17 @@ export function startCloudBridge(options: StartCloudBridgeOptions): () => void {
   };
   // Directory backfill is independent of claim traffic. A long-running mobile turn on
   // one thread must not starve updates for every other conversation on this agent.
+  // Independent of the potentially long daily history import.
+  const streamTimer = directory ? setInterval(() => {
+    void directory?.flushLive().catch(() => { if (!signal.aborted) options.warn('桌面会话增量同步失败，将重试'); });
+  }, 600) : undefined;
   const directoryTimer = directory ? setInterval(syncDirectory, 5_000) : undefined;
   syncDirectory();
   void refreshCatalog();
   void poll();
   return () => {
     clearInterval(directoryTimer);
+    clearInterval(streamTimer);
     clearTimeout(catalogTimer);
     clearTimeout(timer);
     controller.abort();

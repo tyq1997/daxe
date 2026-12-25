@@ -11,6 +11,7 @@ import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import type { AuthService } from '../auth/service.ts';
 import { hashPassword } from '../auth/password.ts';
+import { shanghaiDayKey, shanghaiDayStartUtcMs, toShanghaiDayKeyFromIso } from '../auth/activity.ts';
 import { writeAudit } from '../../lib/audit.ts';
 import { createNotification } from '../notifications/store.ts';
 import { redactSecrets } from '../secrets/crypto.ts';
@@ -87,6 +88,9 @@ interface Actor {
   id: string;
   admin: boolean;
 }
+
+const ONLINE_SESSION_WINDOW_MS = 15 * 60 * 1000;
+const ONLINE_DEVICE_WINDOW_MS = 5 * 60 * 1000;
 
 export function registerAdminUserRoutes(app: FastifyInstance, deps: AdminUserRoutesDeps): void {
   const authorize = async (request: FastifyRequest, reply: FastifyReply): Promise<Actor | null> => {
@@ -183,6 +187,243 @@ export function registerAdminUserRoutes(app: FastifyInstance, deps: AdminUserRou
     return { id: params.data.id, status: body.data.status };
   });
 
+  app.get('/api/admin/stats', async (request, reply) => {
+    const actor = await authorize(request, reply);
+    if (!actor) return;
+    const sqlite = deps.db().sqlite;
+    const now = new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const todayKey = shanghaiDayKey(now);
+    const todayStartMs = shanghaiDayStartUtcMs(todayKey);
+    const dayKeys: string[] = [];
+    for (let i = 6; i >= 0; i -= 1) {
+      dayKeys.push(shanghaiDayKey(new Date(todayStartMs - i * 86_400_000)));
+    }
+    const earliestDayStartIso = new Date(shanghaiDayStartUtcMs(dayKeys[0]!)).toISOString();
+    const sessionOnlineCutoffIso = new Date(nowMs - ONLINE_SESSION_WINDOW_MS).toISOString();
+    const deviceOnlineCutoffIso = new Date(nowMs - ONLINE_DEVICE_WINDOW_MS).toISOString();
+
+    const userCounts = sqlite
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN disabled_at IS NULL THEN 1 ELSE 0 END), 0) AS active,
+           COALESCE(SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END), 0) AS admins
+         FROM users`,
+      )
+      .get() as { total: number; active: number; admins: number };
+
+    const newUsersRows = sqlite
+      .prepare('SELECT created_at FROM users WHERE created_at >= ?')
+      .all(new Date(todayStartMs).toISOString()) as Array<{ created_at: string }>;
+    const newToday = newUsersRows.filter((row) => toShanghaiDayKeyFromIso(row.created_at) === todayKey).length;
+
+    const onlineSessionRows = sqlite
+      .prepare(
+        `SELECT s.user_id AS userId, COUNT(*) AS sessionCount, MAX(s.last_seen_at) AS lastSeenAt
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE u.disabled_at IS NULL
+           AND u.role != 'admin'
+           AND s.revoked_at IS NULL
+           AND s.expires_at > ?
+           AND s.last_seen_at >= ?
+         GROUP BY s.user_id`,
+      )
+      .all(nowIso, sessionOnlineCutoffIso) as Array<{
+      userId: string;
+      sessionCount: number;
+      lastSeenAt: string | null;
+    }>;
+    const onlineSessionMap = new Map(onlineSessionRows.map((row) => [row.userId, row]));
+    const onlineSessionUsers = new Set(onlineSessionMap.keys());
+
+    const onlineDeviceMap = new Map<string, { deviceCount: number; lastSeenAt: string | null }>();
+    const onlineDeviceUsers = new Set<string>();
+    try {
+      const deviceRows = sqlite
+        .prepare(
+          `SELECT d.owner_id AS userId, COUNT(*) AS deviceCount, MAX(d.last_seen_at) AS lastSeenAt
+           FROM devices d
+           JOIN users u ON u.id = d.owner_id
+           WHERE u.disabled_at IS NULL
+             AND u.role != 'admin'
+             AND d.revoked_at IS NULL
+             AND d.status = 'online'
+             AND d.last_seen_at >= ?
+           GROUP BY d.owner_id`,
+        )
+        .all(deviceOnlineCutoffIso) as Array<{
+        userId: string;
+        deviceCount: number;
+        lastSeenAt: string | null;
+      }>;
+      for (const row of deviceRows) {
+        if (row.userId) {
+          onlineDeviceUsers.add(row.userId);
+          onlineDeviceMap.set(row.userId, { deviceCount: row.deviceCount, lastSeenAt: row.lastSeenAt });
+        }
+      }
+    } catch {
+      // devices 表在极老库或精简测试库中可能不存在，忽略即可。
+    }
+
+    const onlineAllUsers = new Set<string>([...onlineSessionUsers, ...onlineDeviceUsers]);
+    const onlineIds = Array.from(onlineAllUsers);
+    const onlineUserList: Array<{
+      id: string;
+      name: string;
+      email: string;
+      role: 'user' | 'admin';
+      sessionActive: boolean;
+      deviceOnline: boolean;
+      sessionCount: number;
+      deviceCount: number;
+      lastActiveAt: string | null;
+    }> = [];
+    if (onlineIds.length > 0) {
+      const placeholders = onlineIds.map(() => '?').join(',');
+      const userRows = sqlite
+        .prepare(
+          `SELECT id, email, name, role, last_login_at
+           FROM users
+           WHERE id IN (${placeholders}) AND disabled_at IS NULL AND role != 'admin'`,
+        )
+        .all(...onlineIds) as Array<{
+        id: string;
+        email: string;
+        name: string;
+        role: string;
+        last_login_at: string | null;
+      }>;
+      for (const row of userRows) {
+        const sess = onlineSessionMap.get(row.id);
+        const dev = onlineDeviceMap.get(row.id);
+        const candidates = [sess?.lastSeenAt, dev?.lastSeenAt, row.last_login_at].filter(
+          (ts): ts is string => Boolean(ts),
+        );
+        candidates.sort((a, b) => Date.parse(b) - Date.parse(a));
+        onlineUserList.push({
+          id: row.id,
+          name: row.name,
+          email: row.email,
+          role: row.role === 'admin' ? 'admin' : 'user',
+          sessionActive: Boolean(sess),
+          deviceOnline: Boolean(dev),
+          sessionCount: sess?.sessionCount ?? 0,
+          deviceCount: dev?.deviceCount ?? 0,
+          lastActiveAt: candidates[0] ?? null,
+        });
+      }
+      onlineUserList.sort((a, b) => (Date.parse(b.lastActiveAt ?? '') || 0) - (Date.parse(a.lastActiveAt ?? '') || 0));
+    }
+
+    const dayUserSets = new Map<string, Set<string>>();
+    for (const key of dayKeys) dayUserSets.set(key, new Set<string>());
+    const wauUsers = new Set<string>();
+
+    const recordActivity = (userId: string, iso: string | null | undefined): void => {
+      const dayKey = toShanghaiDayKeyFromIso(iso);
+      if (!dayKey) return;
+      const bucket = dayUserSets.get(dayKey);
+      if (bucket) {
+        bucket.add(userId);
+        wauUsers.add(userId);
+      }
+    };
+
+    try {
+      const activityRows = sqlite
+        .prepare(
+          `SELECT a.user_id AS userId, a.day_key AS dayKey
+           FROM user_daily_activity a
+           JOIN users u ON u.id = a.user_id
+           WHERE u.disabled_at IS NULL
+             AND u.role != 'admin'
+             AND a.day_key >= ?
+             AND a.day_key <= ?`,
+        )
+        .all(dayKeys[0]!, todayKey) as Array<{ userId: string; dayKey: string }>;
+      for (const row of activityRows) {
+        const bucket = dayUserSets.get(row.dayKey);
+        if (bucket) {
+          bucket.add(row.userId);
+          wauUsers.add(row.userId);
+        }
+      }
+    } catch {
+      // user_daily_activity 在极老库或未迁移测试库中可能不存在，下方兜底补齐
+    }
+
+    const loginRows = sqlite
+      .prepare(
+        `SELECT id AS userId, last_login_at AS ts
+         FROM users
+         WHERE disabled_at IS NULL
+           AND role != 'admin'
+           AND last_login_at IS NOT NULL
+           AND last_login_at >= ?`,
+      )
+      .all(earliestDayStartIso) as Array<{ userId: string; ts: string }>;
+    for (const row of loginRows) recordActivity(row.userId, row.ts);
+
+    const sessionRows = sqlite
+      .prepare(
+        `SELECT s.user_id AS userId, s.last_seen_at AS ts
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE u.disabled_at IS NULL
+           AND u.role != 'admin'
+           AND s.last_seen_at IS NOT NULL
+           AND s.last_seen_at >= ?`,
+      )
+      .all(earliestDayStartIso) as Array<{ userId: string; ts: string }>;
+    for (const row of sessionRows) recordActivity(row.userId, row.ts);
+
+    try {
+      const deviceActivityRows = sqlite
+        .prepare(
+          `SELECT d.owner_id AS userId, d.last_seen_at AS ts
+           FROM devices d
+           JOIN users u ON u.id = d.owner_id
+           WHERE u.disabled_at IS NULL
+             AND u.role != 'admin'
+             AND d.revoked_at IS NULL
+             AND d.last_seen_at IS NOT NULL
+             AND d.last_seen_at >= ?`,
+        )
+        .all(earliestDayStartIso) as Array<{ userId: string; ts: string }>;
+      for (const row of deviceActivityRows) recordActivity(row.userId, row.ts);
+    } catch {
+      // devices 表在极老库或精简测试库中可能不存在，忽略即可
+    }
+
+    const trend7d = dayKeys.map((date) => ({
+      date,
+      label: date.slice(5).replace('-', '/'),
+      dau: dayUserSets.get(date)?.size ?? 0,
+      isToday: date === todayKey,
+    }));
+
+    return reply.header('cache-control', 'no-store').send({
+      total: userCounts.total,
+      active: userCounts.active,
+      admins: userCounts.admins,
+      newToday,
+      onlineUsers: onlineAllUsers.size,
+      onlineSessions: onlineSessionUsers.size,
+      onlineDevices: onlineDeviceUsers.size,
+      onlineWindowMinutes: ONLINE_SESSION_WINDOW_MS / 60_000,
+      onlineUserList,
+      dau: dayUserSets.get(todayKey)?.size ?? 0,
+      wau: wauUsers.size,
+      timezone: 'Asia/Shanghai',
+      trend7d,
+      generatedAt: nowIso,
+    });
+  });
+
   app.get('/api/admin/users', async (request, reply) => {
     const actor = await authorize(request, reply);
     if (!actor) return;
@@ -222,6 +463,58 @@ export function registerAdminUserRoutes(app: FastifyInstance, deps: AdminUserRou
          LIMIT ? OFFSET ?`,
       )
       .all(...params, limit, offset) as UserRow[];
+
+    if (rows.length > 0) {
+      const sqlite = deps.db().sqlite;
+      const ids = rows.map((row) => row.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const pickNewer = (current: string | null, candidate: string | null | undefined): string | null => {
+        if (!candidate) return current;
+        const candMs = Date.parse(candidate);
+        if (Number.isNaN(candMs)) return current;
+        if (!current) return candidate;
+        const curMs = Date.parse(current);
+        return Number.isNaN(curMs) || candMs > curMs ? candidate : current;
+      };
+      const sessionLatest = new Map<string, string>();
+      try {
+        const sRows = sqlite
+          .prepare(
+            `SELECT user_id AS userId, MAX(last_seen_at) AS lastSeenAt
+             FROM sessions
+             WHERE user_id IN (${placeholders}) AND last_seen_at IS NOT NULL
+             GROUP BY user_id`,
+          )
+          .all(...ids) as Array<{ userId: string; lastSeenAt: string }>;
+        for (const sRow of sRows) {
+          if (sRow.lastSeenAt) sessionLatest.set(sRow.userId, sRow.lastSeenAt);
+        }
+      } catch {
+        // ignore if sessions table unavailable
+      }
+      const deviceLatest = new Map<string, string>();
+      try {
+        const dRows = sqlite
+          .prepare(
+            `SELECT owner_id AS userId, MAX(last_seen_at) AS lastSeenAt
+             FROM devices
+             WHERE owner_id IN (${placeholders}) AND revoked_at IS NULL AND last_seen_at IS NOT NULL
+             GROUP BY owner_id`,
+          )
+          .all(...ids) as Array<{ userId: string; lastSeenAt: string }>;
+        for (const dRow of dRows) {
+          if (dRow.lastSeenAt) deviceLatest.set(dRow.userId, dRow.lastSeenAt);
+        }
+      } catch {
+        // devices 表在精简测试库可能不存在
+      }
+      for (const row of rows) {
+        let best = row.last_login_at;
+        best = pickNewer(best, sessionLatest.get(row.id));
+        best = pickNewer(best, deviceLatest.get(row.id));
+        row.last_login_at = best;
+      }
+    }
 
     return reply.send({ items: rows.map(view), total, limit, offset });
   });

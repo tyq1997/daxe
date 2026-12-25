@@ -997,3 +997,59 @@ test('电脑轮巡摘要按设备和团队隔离，归档切换与撤销不创�
   ctx.handle.sqlite.prepare("UPDATE devices SET status='revoked' WHERE id='pc-a'").run();
   assert.deepEqual(await list(false), []);
 });
+
+test('桌面提问立即可见，增量断线重传不重复，最终回合与历史导入对齐', async t => {
+  const ctx = await setup(t);
+  const { ManualDirectory } = await import('./manual-directory.ts');
+  const { startDesktopStream } = await import('./desktop-stream.ts');
+  const bridge = client(ctx, 'agent-dsh', 'dsh', 'desktop-live');
+  const session = { id: 'manual', title: '手工会话', cwd: '/fixture', updatedAt: NOW_ISO };
+  const mirror = new ManualDirectory(ctx.handle, 'agent-dsh', 'team-a', {
+    mode: 'native', canCreate: true, detail: 'test',
+    async list() { return [session]; },
+    async read() {
+      return { session, busy: false, messages: [
+        { id: 'native-user', role: 'user', content: '新问题', status: 'done', createdAt: NOW_ISO },
+        { id: 'native-result', role: 'assistant', content: '第一段第二段', status: 'done', createdAt: NOW_ISO },
+      ] };
+    },
+    async send() { assert.fail('不应重复执行'); },
+  }, bridge, new AbortController().signal);
+  const live = startDesktopStream(ctx.handle, 'agent-dsh', undefined, '新问题', NOW_ISO)!;
+  const hidden = startDesktopStream(ctx.handle, 'agent-dsh', 'patrol', 'Daxe 事项 TAN-123', NOW_ISO)!;
+  hidden.finish('completed');
+  await mirror.flushLive();
+  assert.equal(ctx.handle.sqlite.prepare('SELECT * FROM chat_cloud_threads').get(), undefined);
+  live.session(session.id, session.title);
+  await mirror.flushLive();
+  const row = ctx.handle.sqlite.prepare('SELECT id FROM chat_cloud_threads').get() as { id: string };
+  const initial = await readThread(ctx, row.id);
+  assert.deepEqual(initial.messages.map(m => m.content), ['新问题']);
+  assert.equal(initial.turns[0]?.status, 'running');
+  assert.equal((await bridge.claim(5, 'team-a')).items.length, 0);
+  const send = bridge.delta.bind(bridge);
+  bridge.delta = async (...args) => {
+    await send(...args);
+    bridge.delta = send;
+    throw new Error('ack lost');
+  };
+  live.update('第一段');
+  await mirror.flushLive();
+  live.update('第一段第二段');
+  await mirror.flushLive(Date.now() + 3000);
+  await mirror.flushLive(Date.now() + 4000);
+  const deltas = ctx.handle.sqlite.prepare("SELECT payload_json AS p FROM chat_cloud_events WHERE type='turn.delta' ORDER BY seq").all() as {p: string}[];
+  assert.deepEqual(deltas.map(d => JSON.parse(d.p).delta), ['第一段', '第二段']);
+  live.finish('completed');
+  await mirror.flushLive(Date.now() + 5000);
+  await mirror.tick();
+  const final = await readThread(ctx, row.id);
+  assert.deepEqual(final.messages.map(m => m.content), ['新问题', '第一段第二段']);
+  assert.equal(final.turns.length, 1);
+  assert.equal(final.turns[0]?.status, 'completed');
+  await bridge.sync(row.id, session.id, [{ clientMessageId: 'pc-next', prompt: '第二轮', reply: '完成' }]);
+  const page = await ctx.app.inject({ method: 'GET', url: '/api/chat/cloud/threads/' + row.id + '?limit=2',
+    headers: phoneHeaders(ctx) });
+  assert.equal(page.json().cursor, final.cursor);
+  assert.equal(page.json().turns.length, 1);
+});

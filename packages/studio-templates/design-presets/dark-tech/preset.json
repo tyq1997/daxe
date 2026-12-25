@@ -1,0 +1,30 @@
+{
+  "id": "dark-tech",
+  "name": "深色科技",
+  "description": "曜石黑底色配冷青主色与翡翠绿强调，低眩光、高聚焦，适合 AI 工具、开发者控制台与数据大屏。",
+  "category": "dark-tech",
+  "tags": ["dark", "tech", "cyan", "developer", "ai"],
+  "themeMode": "dark",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "palette": {
+    "background": "#09090b",
+    "foreground": "#fafafa",
+    "primary": "#22d3ee",
+    "primaryForeground": "#09090b",
+    "secondary": "#18181b",
+    "muted": "#18181b",
+    "accent": "#10b981",
+    "border": "#27272a",
+    "destructive": "#f43f5e"
+  },
+  "typography": {
+    "fontSans": "Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif",
+    "fontMono": "\"JetBrains Mono\", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    "baseSizePx": 14,
+    "radius": "0.5rem"
+  },
+  "previewSwatches": ["#09090b", "#18181b", "#27272a", "#22d3ee", "#10b981", "#fafafa"],
+  "author": "Daxe Studio",
+  "version": "1.0.0"
+}

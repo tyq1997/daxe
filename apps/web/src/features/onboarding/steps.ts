@@ -1,6 +1,6 @@
 /** 首次启动引导的纯逻辑（TAN-9868）：可跳过、可回退、状态持久化。 */
 
-export type OnboardingStepId = 'team' | 'workspace' | 'agent';
+export type OnboardingStepId = 'team' | 'agent';
 
 export interface OnboardingStep {
   id: OnboardingStepId;
@@ -19,15 +19,9 @@ export const ONBOARDING_STEPS: OnboardingStep[] = [
   },
   {
     id: 'agent',
-    title: '接入一个智能体',
-    description: '从本机已安装的智能体中选择，也可以稍后再接入。',
-    cta: '继续',
-  },
-  {
-    id: 'workspace',
-    title: '选择工作目录',
-    description: '可选。需要智能体在指定目录执行任务时，可以在这里设置。',
-    cta: '完成',
+    title: '一键接入本机全部智能体',
+    description: '复制下方提示词，粘贴到任意本机智能体或 Harness（如 Codex、DSH、Claude Code、AntiGravity、WorkBuddy 等）中发送，即可自动扫描并接入本机全部智能体。',
+    cta: '我已发送提示词',
   },
 ];
 

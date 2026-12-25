@@ -163,3 +163,80 @@ test('DB_PATH 覆盖生效：server 读写指定的库文件', async () => {
     await app.close();
   }
 });
+
+test('统一数据库路径：创建团队后 /api/agent-connections 与创建桥接智能体读取同一库', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daex-unified-db-'));
+  const dbPath = join(dir, 'unified.db');
+  const app = buildApp({
+    env: {
+      AUTH_TOKEN: 'secret-token',
+      LOG_LEVEL: 'silent',
+      DB_PATH: dbPath,
+      DAEX_AUTH_SECRET: '0123456789abcdef0123456789abcdef',
+      DAEX_MASTER_KEY_PATH: join(dir, 'master.key'),
+    },
+  });
+  try {
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: {
+        email: 'unified-db@example.com',
+        name: '行简测试',
+        password: 'password-12345',
+      },
+    });
+    assert.equal(reg.statusCode, 201, reg.body);
+    const { openDatabase, closeDatabase } = await import('./db/client.ts');
+    const tempHandle = openDatabase(dbPath);
+    try {
+      tempHandle.sqlite
+        .prepare("UPDATE users SET email_verified = 1 WHERE email = 'unified-db@example.com'")
+        .run();
+    } finally {
+      closeDatabase(tempHandle);
+    }
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: {
+        email: 'unified-db@example.com',
+        password: 'password-12345',
+      },
+    });
+    assert.equal(login.statusCode, 200, login.body);
+    const token = (login.json() as { tokens: { accessToken: string } }).tokens.accessToken;
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    const teamRes = await app.inject({
+      method: 'POST',
+      url: '/api/teams',
+      headers: authHeaders,
+      payload: { name: '张行简', key: 'PRDO' },
+    });
+    assert.equal(teamRes.statusCode, 201, teamRes.body);
+    const teamId = (teamRes.json() as { id: string }).id;
+
+    const connsRes = await app.inject({
+      method: 'GET',
+      url: '/api/agent-connections',
+      headers: { ...authHeaders, 'x-daex-team': teamId },
+    });
+    assert.equal(connsRes.statusCode, 200, connsRes.body);
+
+    const agentRes = await app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      headers: { ...authHeaders, 'x-daex-team': teamId },
+      payload: {
+        name: 'RemoteWorker',
+        adapterType: 'external',
+        scope: 'remote',
+        teamId,
+      },
+    });
+    assert.equal(agentRes.statusCode, 201, agentRes.body);
+  } finally {
+    await app.close();
+  }
+});

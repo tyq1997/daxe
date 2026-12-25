@@ -1797,3 +1797,279 @@ export const relayPolicies = sqliteTable(
 );
 
 export type RelayPolicyRow = typeof relayPolicies.$inferSelect;
+
+/**
+ * TAN-11265：Daxe Studio 项目配置表（关联 Daxe projectId、工作区路径、项目类型与 .daxe 配置摘要）。
+ * 严禁存明文密钥；与 drizzle/0103_studio_runtime.sql 一一对应。
+ */
+export const studioProjects = sqliteTable(
+  'studio_projects',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    teamId: text('team_id'),
+    name: text('name').notNull(),
+    slug: text('slug'),
+    workspacePath: text('workspace_path').notNull(),
+    projectType: text('project_type').notNull().default('web'),
+    previewKind: text('preview_kind').notNull().default('web'),
+    adapterId: text('adapter_id').notNull().default('vite-web'),
+    configSummaryJson: text('config_summary_json').notNull().default('{}'),
+    configHash: text('config_hash'),
+    lastOpenedAt: text('last_opened_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    version: version(),
+  },
+  (table) => [
+    uniqueIndex('studio_projects_workspace_path_unique').on(table.workspacePath),
+    index('idx_studio_projects_project').on(table.projectId),
+    index('idx_studio_projects_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_projects_type').on(table.projectType, table.updatedAt),
+  ],
+);
+
+export type StudioProjectRow = typeof studioProjects.$inferSelect;
+
+/**
+ * TAN-11265：Daxe Studio 运行会话表（记录服务实例、worktree、阶段、端口、代理端口、PID 与活跃时间）。
+ */
+export const studioSessions = sqliteTable(
+  'studio_sessions',
+  {
+    id: text('id').primaryKey(),
+    studioProjectId: text('studio_project_id')
+      .notNull()
+      .references(() => studioProjects.id, { onDelete: 'cascade' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    teamId: text('team_id'),
+    serviceId: text('service_id').notNull().default('web'),
+    adapterId: text('adapter_id').notNull().default('vite-web'),
+    worktreeId: text('worktree_id'),
+    targetDeviceId: text('target_device_id').notNull().default('local'),
+    phase: text('phase').notNull().default('idle'),
+    upstreamPort: integer('upstream_port'),
+    proxyPort: integer('proxy_port'),
+    previewUrl: text('preview_url'),
+    sessionNonce: text('session_nonce').notNull(),
+    pid: integer('pid'),
+    lastError: text('last_error'),
+    startedAt: text('started_at'),
+    stoppedAt: text('stopped_at'),
+    lastActiveAt: text('last_active_at').notNull().default(now),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    version: version(),
+  },
+  (table) => [
+    index('idx_studio_sessions_project').on(table.studioProjectId, table.serviceId, table.updatedAt),
+    index('idx_studio_sessions_team').on(table.teamId, table.phase, table.lastActiveAt),
+    index('idx_studio_sessions_phase').on(table.phase, table.lastActiveAt),
+  ],
+);
+
+export type StudioSessionRow = typeof studioSessions.$inferSelect;
+
+/**
+ * TAN-11271：Daxe Studio 用户模板市场表（内置覆盖禁用 / ZIP 上传 / 项目导出 / Git 仓库 / 远程市场源）。
+ * manifest_json 保存完整 TemplateManifest；其余列用于筛选/排序/权限与版本索引。与 drizzle/0105_studio_templates.sql 一一对应。
+ */
+export const studioTemplates = sqliteTable(
+  'studio_templates',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    version: text('version').notNull().default('1.0.0'),
+    projectType: text('project_type').notNull().default('web'),
+    platformsJson: text('platforms_json').notNull().default('["web"]'),
+    adapter: text('adapter').notNull().default('vite-web'),
+    previewKind: text('preview_kind').notNull().default('web'),
+    sourceType: text('source_type').notNull().default('upload_zip'),
+    visibility: text('visibility').notNull().default('private'),
+    status: text('status').notNull().default('published'),
+    category: text('category'),
+    tagsJson: text('tags_json').notNull().default('[]'),
+    authorJson: text('author_json'),
+    license: text('license'),
+    homepage: text('homepage'),
+    previewImage: text('preview_image'),
+    supportsDesignPreset: integer('supports_design_preset').notNull().default(1),
+    defaultDesignPresetId: text('default_design_preset_id'),
+    variablesJson: text('variables_json').notNull().default('[]'),
+    filesRoot: text('files_root').notNull().default('files'),
+    ignorePatternsJson: text('ignore_patterns_json').notNull().default('[]'),
+    postScaffoldCommandsJson: text('post_scaffold_commands_json').notNull().default('[]'),
+    declarationsJson: text('declarations_json').notNull().default('{}'),
+    minNodeVersion: text('min_node_version'),
+    manifestJson: text('manifest_json').notNull(),
+    ownerId: text('owner_id'),
+    teamId: text('team_id'),
+    registryId: text('registry_id'),
+    externalId: text('external_id'),
+    usageCount: integer('usage_count').notNull().default(0),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    revision: integer('revision').notNull().default(1),
+  },
+  (table) => [
+    index('idx_studio_templates_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_templates_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_templates_type').on(table.projectType, table.visibility, table.updatedAt),
+    index('idx_studio_templates_source').on(table.sourceType, table.updatedAt),
+    index('idx_studio_templates_usage').on(table.usageCount, table.updatedAt),
+    index('idx_studio_templates_registry').on(table.registryId, table.externalId),
+  ],
+);
+
+export type StudioTemplateRow = typeof studioTemplates.$inferSelect;
+
+/** TAN-11271：模板版本历史表（SemVer + 来源描述 + 归档快照指针）。 */
+export const studioTemplateVersions = sqliteTable(
+  'studio_template_versions',
+  {
+    id: text('id').primaryKey(),
+    templateId: text('template_id')
+      .notNull()
+      .references(() => studioTemplates.id, { onDelete: 'cascade' }),
+    version: text('version').notNull(),
+    changelog: text('changelog'),
+    sourceType: text('source_type').notNull(),
+    sourceJson: text('source_json').notNull(),
+    manifestJson: text('manifest_json').notNull(),
+    archiveId: text('archive_id'),
+    sha256: text('sha256'),
+    sizeBytes: integer('size_bytes'),
+    fileCount: integer('file_count'),
+    createdBy: text('created_by'),
+    publishedAt: text('published_at').notNull().default(now),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    uniqueIndex('studio_template_versions_template_version_unique').on(
+      table.templateId,
+      table.version,
+    ),
+    index('idx_studio_template_versions_template').on(table.templateId, table.publishedAt),
+  ],
+);
+
+export type StudioTemplateVersionRow = typeof studioTemplateVersions.$inferSelect;
+
+/** TAN-11271：远程模板市场源订阅表（兼容 shadcn-style registry.json）。 */
+export const studioTemplateRegistries = sqliteTable(
+  'studio_template_registries',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    url: text('url').notNull(),
+    description: text('description'),
+    homepage: text('homepage'),
+    visibility: text('visibility').notNull().default('private'),
+    ownerId: text('owner_id'),
+    teamId: text('team_id'),
+    enabled: integer('enabled').notNull().default(1),
+    lastSyncedAt: text('last_synced_at'),
+    lastSyncStatus: text('last_sync_status'),
+    lastSyncError: text('last_sync_error'),
+    templateCount: integer('template_count').notNull().default(0),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [
+    index('idx_studio_template_registries_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_template_registries_team').on(table.teamId, table.updatedAt),
+  ],
+);
+
+export type StudioTemplateRegistryRow = typeof studioTemplateRegistries.$inferSelect;
+
+/** TAN-11271：用户/团队自定义 DESIGN.md 视觉风格预设表。 */
+export const studioDesignPresets = sqliteTable(
+  'studio_design_presets',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    category: text('category').notNull().default('custom'),
+    tagsJson: text('tags_json').notNull().default('[]'),
+    themeMode: text('theme_mode').notNull().default('both'),
+    sourceType: text('source_type').notNull().default('custom'),
+    visibility: text('visibility').notNull().default('private'),
+    paletteJson: text('palette_json').notNull(),
+    typographyJson: text('typography_json').notNull(),
+    previewSwatchesJson: text('preview_swatches_json').notNull().default('[]'),
+    designMarkdown: text('design_markdown').notNull(),
+    tailwindThemeCss: text('tailwind_theme_css'),
+    author: text('author'),
+    version: text('version').notNull().default('1.0.0'),
+    ownerId: text('owner_id'),
+    teamId: text('team_id'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [
+    index('idx_studio_design_presets_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_design_presets_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_design_presets_visibility').on(table.visibility, table.updatedAt),
+  ],
+);
+
+export type StudioDesignPresetRow = typeof studioDesignPresets.$inferSelect;
+
+/**
+ * TAN-11268：Daxe Studio 页面元素多点批注队列表（与 drizzle/0104_studio_annotations.sql 对应）。
+ */
+export const studioAnnotations = sqliteTable(
+  'studio_annotations',
+  {
+    id: text('id').primaryKey(),
+    studioProjectId: text('studio_project_id')
+      .notNull()
+      .references(() => studioProjects.id, { onDelete: 'cascade' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    teamId: text('team_id'),
+    sessionId: text('session_id'),
+    route: text('route').notNull().default('/'),
+    status: text('status').notNull().default('pending'),
+    severity: text('severity').notNull().default('issue'),
+    comment: text('comment').notNull(),
+    resolutionNote: text('resolution_note'),
+    elementJson: text('element_json').notNull(),
+    screenshotAssetId: text('screenshot_asset_id'),
+    authorType: text('author_type').notNull().default('user'),
+    authorId: text('author_id'),
+    resolvedBy: text('resolved_by'),
+    resolvedAt: text('resolved_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    version: version(),
+  },
+  (table) => [
+    index('idx_studio_annotations_project').on(table.studioProjectId, table.status, table.updatedAt),
+    index('idx_studio_annotations_route').on(table.studioProjectId, table.route, table.createdAt),
+    index('idx_studio_annotations_team').on(table.teamId, table.status, table.updatedAt),
+  ],
+);
+
+export type StudioAnnotationRow = typeof studioAnnotations.$inferSelect;
+
+/**
+ * 每日独立活跃用户流水表（与 drizzle/0106_user_daily_activity.sql 对应）。
+ */
+export const userDailyActivity = sqliteTable(
+  'user_daily_activity',
+  {
+    userId: text('user_id').notNull(),
+    dayKey: text('day_key').notNull(),
+    firstSeenAt: text('first_seen_at').notNull(),
+    lastSeenAt: text('last_seen_at').notNull(),
+    sources: text('sources').notNull().default('session'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.dayKey] }),
+    index('idx_user_daily_activity_day').on(table.dayKey, table.userId),
+  ],
+);
+
+export type UserDailyActivityRow = typeof userDailyActivity.$inferSelect;

@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "id": "web-admin-vite",
+  "name": "管理后台",
+  "description": "数据看板、业务台账与系统设置",
+  "version": "1.1.0",
+  "projectType": "web",
+  "platforms": ["web"],
+  "adapter": "vite-web",
+  "previewKind": "web",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "status": "published",
+  "category": "admin",
+  "tags": ["react", "vite", "tailwind", "shadcn-admin", "dashboard"],
+  "author": {
+    "name": "Daxe Studio"
+  },
+  "license": "MIT",
+  "supportsDesignPreset": true,
+  "defaultDesignPresetId": "enterprise-dense",
+  "variables": [
+    {
+      "key": "projectTitle",
+      "label": "后台系统名称",
+      "description": "显示在侧边栏顶部与浏览器标签页的系统名称",
+      "type": "string",
+      "required": true,
+      "defaultValue": "Orbit"
+    },
+    {
+      "key": "projectDescription",
+      "label": "系统简介",
+      "type": "string",
+      "required": false,
+      "defaultValue": "集中查看业务指标、近期动态与团队记录"
+    },
+    {
+      "key": "defaultRoute",
+      "label": "默认首页路由",
+      "type": "select",
+      "required": false,
+      "defaultValue": "/",
+      "options": [
+        { "label": "仪表盘 (/)", "value": "/" },
+        { "label": "业务台账 (/records)", "value": "/records" },
+        { "label": "系统设置 (/settings)", "value": "/settings" }
+      ]
+    },
+    {
+      "key": "collapsibleSidebar",
+      "label": "启用可折叠侧边栏",
+      "type": "boolean",
+      "required": false,
+      "defaultValue": true
+    }
+  ],
+  "filesRoot": "files",
+  "ignorePatterns": [],
+  "postScaffoldCommands": [],
+  "declarations": {
+    "dependencies": {
+      "react": "^19.0.0",
+      "react-dom": "^19.0.0",
+      "lucide-react": "^0.475.0",
+      "clsx": "^2.1.1",
+      "tailwind-merge": "^3.0.1",
+      "class-variance-authority": "^0.7.1"
+    },
+    "devDependencies": {
+      "@tailwindcss/vite": "^4.1.0",
+      "@types/react": "^19.0.0",
+      "@types/react-dom": "^19.0.0",
+      "@vitejs/plugin-react": "^4.3.4",
+      "tailwindcss": "^4.1.0",
+      "typescript": "^5.7.2",
+      "vite": "^6.2.0"
+    },
+    "scripts": {
+      "dev": "vite",
+      "build": "vite build",
+      "preview": "vite preview",
+      "typecheck": "tsc --noEmit"
+    }
+  },
+  "minNodeVersion": ">=20.0.0"
+}

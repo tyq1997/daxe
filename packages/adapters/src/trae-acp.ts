@@ -307,7 +307,7 @@ export async function traeAcpSession(options: TraeAcpOptions): Promise<TraeAcpSe
     name: 'Trae',
     command: launch.command,
     args: launch.args,
-    windowsVerbatimArguments: launch.command !== binary,
+    windowsVerbatimArguments: Boolean(launch.windowsVerbatimArguments),
     cwd,
     env,
     onProcess: options.onProcess,

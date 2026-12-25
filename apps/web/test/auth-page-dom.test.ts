@@ -182,4 +182,50 @@ test('DOM 注册/登录：注册后验证码验证、重复邮箱友好提示', 
   assert.match(container2.textContent ?? '', /该邮箱已注册/, '409 转友好提示');
 
   root2.unmount();
+
+  // admin 子域仅登录模式（allowRegister=false）：即使传 mode=register 也强制渲染登录，隐藏注册链接与注册表单字段
+  const loginCalls: string[] = [];
+  const adminSession = {
+    ...session,
+    hasSession: () => false,
+    login: async (email: string, password: string) => {
+      loginCalls.push(`${email}:${password}`);
+    },
+  };
+  const container3 = window.document.createElement('div');
+  window.document.body.append(container3);
+  const root3 = createRoot(container3);
+  let adminLoggedIn = 0;
+  root3.render(
+    createElement(AuthPage, {
+      mode: 'register',
+      allowRegister: false,
+      session: adminSession as never,
+      onSuccess: () => {
+        adminLoggedIn += 1;
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.equal(container3.querySelector('[data-testid="auth-to-register"]'), null, '应隐藏注册入口链接');
+  assert.equal(container3.querySelector('[data-testid="auth-name"]'), null, '不应渲染注册姓名字段');
+  assert.equal(container3.querySelector('[data-testid="auth-send-code"]'), null, '不应渲染发送验证码按钮');
+  assert.equal(container3.querySelector('[data-testid="auth-agree-terms"]'), null, '不应渲染注册协议勾选');
+  assert.match(container3.querySelector('#auth-title')?.textContent ?? '', /登录管理后台/);
+
+  const set3 = (selector: string, value: string): void => {
+    const input = container3.querySelector<HTMLInputElement>(selector)!;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, value);
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  };
+  set3('[data-testid="auth-email"]', 'admin@daxe.online');
+  set3('[data-testid="auth-password"]', 'AdminPass123!');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  container3.querySelector<HTMLButtonElement>('[data-testid="auth-submit"]')!.click();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(loginCalls, ['admin@daxe.online:AdminPass123!']);
+  assert.equal(adminLoggedIn, 1);
+
+  root3.unmount();
 });

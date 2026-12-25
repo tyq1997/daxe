@@ -93,7 +93,7 @@ async function register(app: ReturnType<typeof buildApp>, email: string, name: s
     payload: { email, password: PASSWORD },
   });
   assert.equal(login.statusCode, 200, login.body);
-  return login.json() as { user: { id: string; role: string }; tokens: { accessToken: string } };
+  return login.json() as { user: { id: string; role: string }; tokens: { accessToken: string; refreshToken: string } };
 }
 
 test('桌面反馈使用云端会话，脱敏后转发，不在本机伪造回执', async t => {
@@ -295,4 +295,207 @@ test('后台用户管理：仅真实 admin JWT；静态 token/普通用户拒绝
   assert.ok(promoteAudit, '应有提升角色的 before/after 审计');
   assert.equal(JSON.parse(promoteAudit.before_json).role, 'user');
   handle.sqlite.close();
+});
+
+test('后台统计接口：鉴权 401/403/200，返回在线用户数、用户总数、日活与近 7 日趋势', async (t) => {
+  const { app, path } = setup(t);
+  const admin = await register(app, BOOTSTRAP_EMAIL, 'Admin');
+  const alice = await register(app, 'alice-stats@example.com', 'Alice');
+
+  assert.equal((await app.inject({ method: 'GET', url: '/api/admin/stats' })).statusCode, 401);
+  assert.equal(
+    (await app.inject({ method: 'GET', url: '/api/admin/stats', headers: { authorization: `Bearer ${alice.tokens.accessToken}` } })).statusCode,
+    403,
+  );
+
+  // 触发 admin 引导提升
+  const usersRes = await app.inject({
+    method: 'GET',
+    url: '/api/admin/users',
+    headers: { authorization: `Bearer ${admin.tokens.accessToken}` },
+  });
+  assert.equal(usersRes.statusCode, 200);
+
+  // 模拟一个在线设备心跳归属给 alice
+  const handle = openDatabase(path);
+  migrateDatabase(handle);
+  const nowIso = new Date().toISOString();
+  try {
+    handle.sqlite.prepare(
+      `INSERT INTO devices (id, name, public_key, fingerprint, token_hash, status, owner_id, paired_at, last_seen_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?, ?)`,
+    ).run('dev-stats-1', 'Test Device', 'pk-1', 'fp-1', 'th-1', alice.user.id, nowIso, nowIso, nowIso);
+  } finally {
+    handle.sqlite.close();
+  }
+
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/admin/stats',
+    headers: { authorization: `Bearer ${admin.tokens.accessToken}` },
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  const stats = res.json() as {
+    total: number;
+    active: number;
+    admins: number;
+    newToday: number;
+    onlineUsers: number;
+    onlineSessions: number;
+    onlineDevices: number;
+    onlineWindowMinutes: number;
+    onlineUserList: Array<{
+      id: string;
+      email: string;
+      name: string;
+      role: 'user' | 'admin';
+      sessionActive: boolean;
+      deviceOnline: boolean;
+      sessionCount: number;
+      deviceCount: number;
+      lastActiveAt: string | null;
+    }>;
+    dau: number;
+    wau: number;
+    timezone: string;
+    trend7d: Array<{ date: string; label: string; dau: number; isToday: boolean }>;
+  };
+  assert.equal(stats.total, 3);
+  assert.equal(stats.active, 3);
+  assert.equal(stats.admins, 1);
+  assert.equal(stats.newToday, 3);
+  assert.equal(stats.onlineUsers, 1);
+  assert.equal(stats.onlineSessions, 1);
+  assert.equal(stats.onlineDevices, 1);
+  assert.equal(stats.onlineWindowMinutes, 15);
+  assert.equal(stats.onlineUserList.length, 1);
+  assert.equal(
+    stats.onlineUserList.some((item) => item.id === admin.user.id),
+    false,
+    '在线用户统计与明细应剔除管理员',
+  );
+  const aliceOnline = stats.onlineUserList.find((item) => item.id === alice.user.id);
+  assert.ok(aliceOnline, '在线用户明细应包含设备在线的 alice');
+  assert.equal(aliceOnline.email, 'alice-stats@example.com');
+  assert.equal(aliceOnline.deviceOnline, true);
+  assert.equal(aliceOnline.deviceCount, 1);
+  assert.equal(stats.dau, 1);
+  assert.equal(stats.wau, 1);
+  assert.equal(stats.timezone, 'Asia/Shanghai');
+  assert.equal(stats.trend7d.length, 7);
+  assert.equal(stats.trend7d[6]?.isToday, true);
+  assert.equal(stats.trend7d[6]?.dau, 1);
+});
+
+test('user_daily_activity 跨日独立保留历史日活且统一剔除管理员', async (t) => {
+  const { app, path } = setup(t);
+  const { recordUserDailyActivity } = await import('../auth/activity.ts');
+  const admin = await register(app, BOOTSTRAP_EMAIL, 'Admin');
+  const alice = await register(app, 'alice-dau@example.com', 'Alice Dau');
+
+  // 触发 admin 引导提升
+  await app.inject({
+    method: 'GET',
+    url: '/api/admin/users',
+    headers: { authorization: `Bearer ${admin.tokens.accessToken}` },
+  });
+
+  const yesterdayMs = Date.now() - 86_400_000;
+  const handle = openDatabase(path);
+  migrateDatabase(handle);
+  recordUserDailyActivity(handle.sqlite, alice.user.id, yesterdayMs, 'session');
+  recordUserDailyActivity(handle.sqlite, admin.user.id, yesterdayMs, 'session');
+  handle.sqlite.close();
+
+  // 今日 alice 再次刷新会话（会覆盖 sessions.last_seen_at 与 users.last_login_at 到今天）
+  const refreshRes = await app.inject({
+    method: 'POST',
+    url: '/api/auth/refresh',
+    payload: { refreshToken: alice.tokens.refreshToken },
+  });
+  assert.equal(refreshRes.statusCode, 200, refreshRes.body);
+
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/admin/stats',
+    headers: { authorization: `Bearer ${admin.tokens.accessToken}` },
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  const stats = res.json() as {
+    dau: number;
+    wau: number;
+    trend7d: Array<{ date: string; dau: number; isToday: boolean }>;
+  };
+  assert.equal(stats.trend7d[5]?.dau, 1, '昨天日活不应被今日活跃覆盖，且应剔除管理员');
+  assert.equal(stats.trend7d[6]?.dau, 1, '今天日活应仅计普通用户 alice');
+  assert.equal(stats.dau, 1);
+  assert.equal(stats.wau, 1, 'WAU 跨天去重后应为 1（剔除管理员）');
+});
+
+test('打开软件刷新/恢复会话及设备活跃都会更新最近登录时间', async (t) => {
+  const { app, path } = setup(t);
+  const admin = await register(app, BOOTSTRAP_EMAIL, 'Admin');
+  const alice = await register(app, 'alice-touch@example.com', 'Alice Touch');
+
+  const oldIso = new Date(Date.now() - 10 * 60_000).toISOString();
+  const handle = openDatabase(path);
+  migrateDatabase(handle);
+  handle.sqlite.prepare('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?').run(oldIso, oldIso, alice.user.id);
+  handle.sqlite.prepare('UPDATE sessions SET last_seen_at = ? WHERE user_id = ?').run(oldIso, alice.user.id);
+  handle.sqlite.close();
+
+  // 1) GET /api/auth/me 恢复会话（距上次 >= 60s）应同时刷新 last_login_at 和 sessions.last_seen_at
+  const meRes = await app.inject({
+    method: 'GET',
+    url: '/api/auth/me',
+    headers: { authorization: `Bearer ${alice.tokens.accessToken}` },
+  });
+  assert.equal(meRes.statusCode, 200, meRes.body);
+  const meLastLogin = (meRes.json() as { user: { lastLoginAt: string | null } }).user.lastLoginAt;
+  assert.ok(meLastLogin && Date.parse(meLastLogin) > Date.parse(oldIso), 'me() 应刷新 users.last_login_at');
+
+  const handleAfterMe = openDatabase(path);
+  const sessionRow = handleAfterMe.sqlite
+    .prepare('SELECT last_seen_at FROM sessions WHERE user_id = ?')
+    .get(alice.user.id) as { last_seen_at: string };
+  assert.ok(Date.parse(sessionRow.last_seen_at) > Date.parse(oldIso), 'me() 应刷新 sessions.last_seen_at');
+  handleAfterMe.sqlite.close();
+
+  // 2) POST /api/auth/refresh 应推进 users.last_login_at
+  const olderIso = new Date(Date.now() - 20 * 60_000).toISOString();
+  const handleBeforeRefresh = openDatabase(path);
+  handleBeforeRefresh.sqlite.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(olderIso, alice.user.id);
+  handleBeforeRefresh.sqlite.prepare('UPDATE sessions SET last_seen_at = ? WHERE user_id = ?').run(olderIso, alice.user.id);
+  handleBeforeRefresh.sqlite.close();
+
+  const refreshRes = await app.inject({
+    method: 'POST',
+    url: '/api/auth/refresh',
+    payload: { refreshToken: alice.tokens.refreshToken },
+  });
+  assert.equal(refreshRes.statusCode, 200, refreshRes.body);
+  const refreshLastLogin = (refreshRes.json() as { user: { lastLoginAt: string | null } }).user.lastLoginAt;
+  assert.ok(refreshLastLogin && Date.parse(refreshLastLogin) > Date.parse(olderIso), 'refresh() 应推进 users.last_login_at');
+
+  // 3) GET /api/admin/users 对历史记录取 users.last_login_at / sessions.last_seen_at / devices.last_seen_at 最大值
+  const baseOld = new Date(Date.now() - 60 * 60_000).toISOString();
+  const devLatest = new Date(Date.now() - 2 * 60_000).toISOString();
+  const handleDev = openDatabase(path);
+  handleDev.sqlite.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(baseOld, alice.user.id);
+  handleDev.sqlite.prepare('UPDATE sessions SET last_seen_at = ? WHERE user_id = ?').run(baseOld, alice.user.id);
+  handleDev.sqlite.prepare(
+    `INSERT INTO devices (id, name, public_key, fingerprint, token_hash, status, owner_id, paired_at, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?, ?)`,
+  ).run('dev-touch-1', 'Alice Laptop', 'pk-touch-1', 'fp-touch-1', 'th-touch-1', alice.user.id, baseOld, devLatest, baseOld);
+  handleDev.sqlite.close();
+
+  const listRes = await app.inject({
+    method: 'GET',
+    url: '/api/admin/users?q=alice-touch',
+    headers: { authorization: `Bearer ${admin.tokens.accessToken}` },
+  });
+  assert.equal(listRes.statusCode, 200, listRes.body);
+  const items = (listRes.json() as { items: Array<{ lastLoginAt: string | null }> }).items;
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.lastLoginAt, devLatest, '列表接口应返回三者中的最新活跃时间');
 });

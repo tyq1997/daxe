@@ -16,6 +16,7 @@ export type RoutePage =
   | 'smart-issues'
   | 'my-issues'
   | 'workbench'
+  | 'studio'
   | 'projects'
   | 'project'
   | 'team-home'
@@ -123,6 +124,7 @@ function matchPage(path: string): RoutePage {
   if (path === '/smart-issues') return 'smart-issues';
   if (path === '/my-issues') return 'my-issues';
   if (path === '/workbench' || path.startsWith('/workbench/')) return 'workbench';
+  if (path === '/studio' || path.startsWith('/studio/')) return 'studio';
   // 精确匹配 '/projects'，其余 '/project/:id' 归详情页。
   if (path === '/projects') return 'projects';
   if (path.startsWith('/project/')) return 'project';
@@ -293,6 +295,7 @@ const PAGE_LABEL: Partial<Record<RoutePage, string>> = {
   'smart-issues': '智能新建事项',
   'my-issues': '我的事项',
   workbench: '执行工作台',
+  studio: '开发工作台',
   projects: '项目',
   project: '项目详情',
   'team-home': '主页',

@@ -1,11 +1,12 @@
 ﻿import { z } from 'zod';
+import { resolveDbPath } from './db/client.ts';
 
 /** 环境变量 Schema：启动时校验一次，缺省值见 default。 */
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(5181),
-  // 与 db/client.ts 的 resolveDbPath 保持一致（.data/），否则 seed 与 server 会落到两个库。
-  DB_PATH: z.string().min(1).default('.data/daex.db'),
+  // 与 db/client.ts 的 resolveDbPath 保持一致，避免随 cwd 落成不同库文件。
+  DB_PATH: z.string().optional(),
   AUTH_TOKEN: z.string().default(''),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   DATA_DIR: z.string().min(1).default('./data'),
@@ -77,7 +78,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     nodeEnv: value.NODE_ENV,
     port: value.PORT,
-    dbPath: value.DB_PATH,
+    dbPath: resolveDbPath(env),
     authToken: token,
     logLevel: value.LOG_LEVEL,
     dataDir: value.DATA_DIR,

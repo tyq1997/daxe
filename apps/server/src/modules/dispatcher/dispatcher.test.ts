@@ -921,3 +921,27 @@ test('TAN-11027 返修：外部登记后资格变化不认领，审核登记与�
     assert.deepEqual(dispatchSnapshot(handle, id), before.get(id), `${id} 未被认领且状态原样`);
   }
 });
+
+test('软删除的阻塞关系与已归档阻塞方不再阻拦 eligibleForSchedule 与 candidates', (t) => {
+  const { handle, dispatcher } = setup(t);
+  addIssue(handle, 'blocker-deleted', { state: 'in_progress' });
+  addIssue(handle, 'blocker-archived', { state: 'in_progress' });
+  addIssue(handle, 'target-deleted-rel', { state: 'todo' });
+  addIssue(handle, 'target-archived-blocker', { state: 'todo' });
+
+  handle.sqlite.prepare(
+    `INSERT INTO issue_relations (id, type, issue_id, related_issue_id, created_by_type, created_by_id, deleted_at)
+     VALUES ('rel-soft-deleted', 'blocks', 'blocker-deleted', 'target-deleted-rel', 'user', 'u1', '2026-12-24T02:30:00.000Z')`,
+  ).run();
+  handle.sqlite.prepare(
+    `INSERT INTO issue_relations (id, type, issue_id, related_issue_id, created_by_type, created_by_id)
+     VALUES ('rel-archived-blocker', 'blocks', 'blocker-archived', 'target-archived-blocker', 'user', 'u1')`,
+  ).run();
+  handle.sqlite.prepare("UPDATE issues SET archived_at = '2026-12-24T02:31:00.000Z' WHERE id = 'blocker-archived'").run();
+
+  assert.equal(dispatcher.eligibleForSchedule('target-deleted-rel'), true, '软删除的 blocks 关系不应继续阻塞');
+  assert.equal(dispatcher.eligibleForSchedule('target-archived-blocker'), true, '已归档的阻塞方不应继续阻塞');
+  const candidateIds = dispatcher.candidates().map((c) => c.id);
+  assert.ok(candidateIds.includes('target-deleted-rel'));
+  assert.ok(candidateIds.includes('target-archived-blocker'));
+});

@@ -21,7 +21,7 @@ export const BULK_CONFIRM_THRESHOLD = 10;
 const read = (reason: string): ToolPolicy => ({ risk: 'read', reason });
 const write = (reason: string): ToolPolicy => ({ risk: 'write', reason });
 
-/** 19 个 MCP 工具的风险表（与 packages/mcp-server/src/tools.ts 对齐）。 */
+/** MCP 工具风险表（与 packages/mcp-server/src/tools.ts 的 Studio 工具集对齐）。 */
 export const TOOL_POLICIES: Record<string, ToolPolicy> = {
   list_issues: read('只读查询 issue 列表'),
   get_issue: read('只读读取 issue'),
@@ -47,6 +47,66 @@ export const TOOL_POLICIES: Record<string, ToolPolicy> = {
   add_comment: write('新增评论'),
   start_run: write('启动一次运行会执行命令'),
   cancel_run: write('取消运行会终止正在执行的任务'),
+
+  // TAN-11269：Daxe Studio 建站、导入、预览、排错、视觉验收、部署与代码仓库工具。
+  studio_list_templates: read('只读检索 Studio 模板'),
+  studio_list_projects: read('只读列出 Studio 项目'),
+  studio_get_project: read('只读读取 Studio 项目配置与设计规范'),
+  studio_check_env: read('只读检查 Studio 运行环境'),
+  studio_get_status: read('只读读取 Studio 项目与预览状态'),
+  studio_get_errors: read('只读读取 Studio 编译/运行/网络诊断'),
+  studio_capture_preview: read('截取 Studio 预览并生成临时截图资产'),
+  studio_list_annotations: read('只读读取 Studio 页面批注'),
+  studio_get_deploy_config: read('只读读取 Studio 部署与服务器配置'),
+  studio_test_deploy: read('只读测试 Studio 部署服务器连通性'),
+  studio_get_repo_status: read('只读读取 Studio 代码仓库状态'),
+  studio_create_project: write('基于模板创建 Studio 项目会写入目标目录'),
+  studio_import_project: write('导入本地目录到 Studio 会生成 .daxe 配置并注册项目'),
+  studio_delete_project: write('从 Studio 列表移除项目注册'),
+  studio_save_project_as_template: write('将项目保存为模板会写入模板市场'),
+  studio_start_preview: write('启动 Studio 预览会执行开发服务器命令'),
+  studio_stop_preview: write('停止 Studio 预览会终止运行中的开发服务器'),
+  studio_resolve_annotation: write('核销 Studio 批注会修改批注状态'),
+  studio_build_project: write('构建 Studio 项目会执行生产构建命令'),
+  studio_configure_deploy: write('修改 Studio 项目的部署服务器配置'),
+  studio_run_deploy: write('执行 Studio 项目构建并部署到目标服务器'),
+  studio_stop_deploy: write('停止 Studio 项目的本地部署静态服务'),
+  studio_configure_repo: write('修改 Studio 项目的 Git 远程仓库与分支配置'),
+  studio_push_repo: write('提交 Studio 项目改动并推送到远端代码仓库'),
+  studio_get_database_config: read('只读读取 Studio 数据库配置摘要与锁定状态'),
+  studio_test_database: read('只读测试 Studio 数据库连通性'),
+  studio_list_database_tables: read('只读列出 Studio 数据库表结构与行数'),
+  studio_prepare_database_confirm: read('申请 Studio 数据库操作单次二次验证码'),
+  studio_configure_database: write('修改 Studio 项目数据库环境与连接配置'),
+  studio_init_test_database: write('初始化或重置 Studio 临时测试数据库'),
+  studio_query_database_rows: write('查询 Studio 数据库表记录（需二次验证）'),
+  studio_insert_database_row: {
+    risk: 'write',
+    reason: '向 Studio 数据库新增记录需要二次确认',
+    secondConfirm: true,
+  },
+  studio_update_database_row: {
+    risk: 'write',
+    reason: '修改 Studio 数据库记录需要二次确认',
+    secondConfirm: true,
+  },
+  studio_delete_database_row: {
+    risk: 'danger',
+    reason: '删除 Studio 数据库记录属于高危操作，需要二次确认',
+    secondConfirm: true,
+  },
+  studio_execute_database_sql: {
+    risk: 'danger',
+    reason: '直接执行 Studio 数据库 SQL 属于高危操作，需要二次确认',
+    secondConfirm: true,
+  },
+  studio_list_database_backups: read('只读列出 Studio 数据库备份记录'),
+  studio_backup_database: write('创建 Studio 数据库一键快照备份'),
+  studio_delete_database_backup: {
+    risk: 'danger',
+    reason: '删除已保存的 Studio 数据库备份文件',
+    secondConfirm: true,
+  },
 };
 
 export function toolPolicy(name: string): ToolPolicy {

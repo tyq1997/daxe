@@ -83,6 +83,7 @@ test('安全响应头：CSP 禁止内联脚本/iframe，X-Frame-Options=DENY', (
   assert.match(headers['content-security-policy'] ?? '', /frame-ancestors 'none'/);
   assert.match(headers['content-security-policy'] ?? '', /object-src 'none'/);
   assert.match(headers['content-security-policy'] ?? '', /media-src 'self' blob: https:/);
+  assert.match(headers['content-security-policy'] ?? '', /frame-src 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
   assert.equal(headers['x-frame-options'], 'DENY');
   assert.equal(headers['x-content-type-options'], 'nosniff');
 });

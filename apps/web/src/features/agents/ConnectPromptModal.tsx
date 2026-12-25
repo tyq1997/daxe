@@ -41,7 +41,8 @@ export function buildAutoConnectAgentsPrompt(input: {
     '   - 触发或核对每个智能体的连接状态、可用模型列表（若为空则调用 `register_agent_models` 登记）以及 MCP 工具调用（`get_workspace_info`）。',
     '5. **输出接入汇总表**：',
     '   - 用表格列出每个智能体的检测与接入结果：是否已安装、是否已登录授权、是否已接入 Daxe、MCP 是否就绪、已识别模型数；',
-    '   - 若某智能体需要我手动扫码登录、信任自定义连接器或补充 API 密钥，请在最后单独列出明确的人工步骤。',
+    '   - 若检测到 WorkBuddy 已安装但 CLI 尚未网页登录，不要阻塞其他智能体：先完成登记，并提示用户在 Daxe 右下角通知或引导页点击「立即授权」一键打开 CodeBuddy 终端选择国内站/国际站完成网页登录即可；',
+    '   - 若其他智能体需要我手动扫码登录、信任自定义连接器或补充 API 密钥，请在最后单独列出明确的人工步骤。',
   ].join('\n');
 }
 
@@ -86,15 +87,15 @@ export function ConnectPromptModal({
   if (!open) return null;
 
   const copyPrompt = async (): Promise<void> => {
-    const target = field.current;
-    if (!target || copyState === 'copying') return;
+    if (copyState === 'copying') return;
     setCopyState('copying');
-    const copied = await copyToClipboard(target.value);
-    if (field.current !== target) return;
+    const target = field.current;
+    const copied = await copyToClipboard(target?.value ?? prompt, target);
     setCopyState(copied ? 'copied' : 'failed');
-    if (!copied) {
-      target.focus();
+    if (!copied && target) {
+      target.focus({ preventScroll: true });
       target.select();
+      target.setSelectionRange(0, target.value.length);
     }
   };
 

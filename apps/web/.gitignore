@@ -1,0 +1,10 @@
+.daxe/*.local.json
+node_modules
+
+# Daxe Studio local database files
+.daxe/*.db
+.daxe/*.db-wal
+.daxe/*.db-shm
+
+# Daxe Studio local database files
+.daxe/backups/

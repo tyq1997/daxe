@@ -37,6 +37,12 @@ export const TENANT_EXEMPT_TABLES = new Set([
   'forum_media_refs',
   'forum_moderation_events',
   'forum_role_assignments',
+  // TAN-11271：模板市场包含用户私有/公开模板与官方内置禁用覆盖（team_id 可空），
+  // 访问控制由模板服务按 owner/visibility/team 规则逐行校验，不属于团队租户专属表。
+  'studio_templates',
+  'studio_template_versions',
+  'studio_template_registries',
+  'studio_design_presets',
 ]);
 
 const SCHEMA_PATH = join(import.meta.dirname, 'schema.ts');

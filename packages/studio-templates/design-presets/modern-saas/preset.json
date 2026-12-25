@@ -1,0 +1,30 @@
+{
+  "id": "modern-saas",
+  "name": "现代 SaaS",
+  "description": "清透的靛蓝主色配冷灰层次与柔和圆角，兼顾品牌辨识度与清晰的产品转化路径。",
+  "category": "saas",
+  "tags": ["saas", "indigo", "modern", "landing", "product"],
+  "themeMode": "both",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "palette": {
+    "background": "#fcfcfd",
+    "foreground": "#0f172a",
+    "primary": "#4f46e5",
+    "primaryForeground": "#ffffff",
+    "secondary": "#f1f5f9",
+    "muted": "#f1f5f9",
+    "accent": "#eef2ff",
+    "border": "#e2e8f0",
+    "destructive": "#e11d48"
+  },
+  "typography": {
+    "fontSans": "Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif",
+    "fontMono": "\"JetBrains Mono\", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    "baseSizePx": 14,
+    "radius": "0.625rem"
+  },
+  "previewSwatches": ["#fcfcfd", "#0f172a", "#4f46e5", "#eef2ff", "#e2e8f0", "#e11d48"],
+  "author": "Daxe Studio",
+  "version": "1.0.0"
+}

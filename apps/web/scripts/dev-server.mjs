@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // 5180 静态站点：服务 apps/web/dist，/health 反代到 5181 的 server。
-import { createServer, request } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..', 'dist');
-const port = Number(process.env.WEB_PORT ?? 5180);
-const host = process.env.WEB_HOST ?? '127.0.0.1';
+const port = Number(process.env.WEB_PORT ?? process.env.PORT ?? 5180);
+const host = process.env.WEB_HOST ?? process.env.HOST ?? '127.0.0.1';
 const apiTarget = process.env.API_TARGET ?? 'http://127.0.0.1:5181';
 
 const contentTypes = {
@@ -18,24 +19,30 @@ const contentTypes = {
 };
 
 const server = createServer(async (req, res) => {
-  // /health 与 /api/* 一并反代到 Fastify（5181）；页面只走同源，避免 CORS 与跨域 Key。
+  // /health 与 /api/* 一并反代到 Fastify（默认 5181，也支持 https:// 远端 API_TARGET）；页面只走同源，避免 CORS 与跨域 Key。
   if (req.url === '/health' || (req.url ?? '').startsWith('/api/')) {
-    const upstream = request(
-      `${apiTarget}${req.url}`,
+    const targetUrl = new URL(req.url, apiTarget);
+    const requester = targetUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+    const upstream = requester(
+      targetUrl,
       {
         method: req.method ?? 'GET',
         headers: {
+          host: targetUrl.host,
           accept: req.headers.accept ?? 'application/json',
           ...(req.headers.authorization ? { authorization: req.headers.authorization } : {}),
           ...(req.headers['x-daex-token'] ? { 'x-daex-token': req.headers['x-daex-token'] } : {}),
           ...(req.headers['x-daex-team'] ? { 'x-daex-team': req.headers['x-daex-team'] } : {}),
           ...(req.headers['content-type'] ? { 'content-type': req.headers['content-type'] } : {}),
+          ...(req.headers['content-length'] ? { 'content-length': req.headers['content-length'] } : {}),
         },
       },
       (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode ?? 502, {
+        const resHeaders = {
           'content-type': upstreamRes.headers['content-type'] ?? 'application/json',
-        });
+          ...(upstreamRes.headers['cache-control'] ? { 'cache-control': upstreamRes.headers['cache-control'] } : {}),
+        };
+        res.writeHead(upstreamRes.statusCode ?? 502, resHeaders);
         upstreamRes.pipe(res);
       },
     );
@@ -72,5 +79,5 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`[daex-web] http://${host}:${port}`);
+  console.log(`[daex-web] http://${host}:${port} (api -> ${apiTarget})`);
 });

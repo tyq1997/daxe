@@ -39,7 +39,7 @@ import { attachWindowActivity, WINDOW_ACTIVITY_CHANNEL } from './window-activity
 import {
   defaultServerEntry,
   ServerPreflightError,
-  startServer,
+  startSupervisedServer,
   type RunningServer,
 } from './server-process.ts';
 import {
@@ -61,6 +61,8 @@ import {
   serializeWindowState,
   type WindowState,
 } from './window-state.ts';
+import { STUDIO_CAPTURE_CHANNEL } from './studio-capture.ts';
+import { captureStudioRectFromWindow, toStudioCaptureResult } from './studio-capture-main.ts';
 
 const isDev = !app.isPackaged;
 const isTestMode = process.env['DAEX_TEST_MODE'] === '1';
@@ -80,6 +82,7 @@ let tray: TrayHandle | null = null;
 let quitting = false;
 let pendingDeepLink: string | null = findDeepLinkArg(process.argv);
 let workspaceLoaded = false;
+let lastWorkspaceHash = '';
 
 function userDataPath(...parts: string[]): string {
   const dir = join(app.getPath('userData'), ...parts);
@@ -352,7 +355,7 @@ async function createWindow(): Promise<BrowserWindow> {
     minWidth: 960,
     minHeight: 640,
     show: true,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0f1115' : '#f7f8fa',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#121313' : '#f7f7f5',
     title: isTestMode ? 'daxe · 多智能体协同工作台（测试版）' : 'daxe',
     icon: iconPath,
     webPreferences: {
@@ -448,7 +451,6 @@ async function createWindow(): Promise<BrowserWindow> {
 function observeWorkspaceRenderer(window: BrowserWindow): void {
   let lastAutomaticRecovery = 0;
   let recovering = false;
-  let lastWorkspaceHash = '';
   const rememberLocation = (_event: unknown, url: string) => {
     if (server && url.startsWith(server.baseUrl + '/')) lastWorkspaceHash = new URL(url).hash;
   };
@@ -571,12 +573,62 @@ async function start(): Promise<void> {
     updateSplash(38, '正在启动 Daxe 内置服务…');
     startSplashTrickle(78);
     const preferredPort = Number(process.env['DAEX_PORT']) || (isTestMode ? undefined : 5181);
-    server = await startServer({
+    const crashReportDir = userDataPath('logs', 'crash-reports');
+    server = await startSupervisedServer({
       entry: defaultServerEntry(),
       ...(nodePath ? { execPath: nodePath } : {}),
       ...(preferredPort ? { preferredPort } : {}),
       dbPath,
       logPath,
+      enableFatalReport: true,
+      reportDirectory: crashReportDir,
+      onUnexpectedExit: ({ code, signal, pid, willRestart, attempt, delayMs }) => {
+        logDesktop(
+          `server exited unexpectedly: pid=${pid ?? 'unknown'} code=${code ?? 'null'} signal=${signal ?? 'null'}`
+            + ` attempt=${attempt} willRestart=${willRestart} delayMs=${delayMs}`,
+        );
+      },
+      onRestarted: ({ port, previousPort, portChanged, attempt, pid }) => {
+        logDesktop(
+          `server restarted automatically: pid=${pid ?? 'unknown'} port=${port}`
+            + (portChanged ? ` (changed from ${previousPort})` : ' (same port)')
+            + ` attempt=${attempt}`,
+        );
+        if (server) {
+          void codexMcp?.publish(server.baseUrl).catch(() => {
+            console.warn('本机 Codex MCP 接入地址暂时无法保存');
+          });
+        }
+        if (portChanged && !quitting && mainWindow && !mainWindow.isDestroyed() && server) {
+          void loadWorkspace(mainWindow, server.baseUrl, lastWorkspaceHash).catch(() => {
+            logDesktop('workspace reload after server port change failed');
+          });
+        }
+      },
+      onRestartFailed: ({ error, attempt, exhausted }) => {
+        logDesktop(`server auto-restart failed (attempt=${attempt} exhausted=${exhausted}): ${error.message}`);
+        if (!exhausted || quitting || !mainWindow || mainWindow.isDestroyed()) return;
+        void dialog
+          .showMessageBox(mainWindow, {
+            type: 'warning',
+            title: 'Daxe 内置服务多次异常退出',
+            message: '内置本地服务连续异常退出，已暂停自动重启。',
+            detail: `${error.message}\n\n崩溃报告目录：${crashReportDir}\n日志：${logPath}`,
+            buttons: ['重新启动 Daxe', '查看日志目录', '关闭提示'],
+            defaultId: 0,
+            cancelId: 2,
+          })
+          .then(async ({ response }) => {
+            if (response === 0) {
+              app.relaunch();
+              quitting = true;
+              app.quit();
+            } else if (response === 1) {
+              await shell.openPath(dirname(logPath));
+            }
+          })
+          .catch(() => undefined);
+      },
       // TAN-11191：生产启动强制校验 server 入口与全部运行时依赖，残缺更新包不再拉起子进程。
       preflight: 'strict',
       cloudSession: {
@@ -588,6 +640,9 @@ async function start(): Promise<void> {
         load: async () => deviceCredentialStore.load(),
         save: async (credential) => deviceCredentialStore.save(credential),
         clear: async () => deviceCredentialStore.clear(),
+      },
+      studioCapture: {
+        capture: (rect) => captureStudioRectFromWindow(mainWindow, rect),
       },
       extraEnv: {
         DAEX_WEB_DIST: webDistDir(), DAEX_ENABLE_LOCAL_MCP: '1',
@@ -721,11 +776,34 @@ async function start(): Promise<void> {
     void shell.openExternal(url);
     return true;
   });
-  ipcMain.handle('daex:clipboard-write', (event: IpcMainInvokeEvent, text: unknown) => {
+  const writeDesktopClipboard = (text: string): boolean => {
+    const expected = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        clipboard.writeText(text);
+        const actual = clipboard.readText().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (actual === expected) return true;
+      } catch {
+        // Windows 剪贴板可能被其他进程短暂占用，继续重试。
+      }
+    }
+    return false;
+  };
+  ipcMain.on('daex:clipboard-write-sync', (event, text: unknown) => {
+    if (!trustedSender(event) || typeof text !== 'string') {
+      event.returnValue = false;
+      return;
+    }
+    event.returnValue = writeDesktopClipboard(text);
+  });
+  ipcMain.handle('daex:clipboard-write', async (event: IpcMainInvokeEvent, text: unknown) => {
     if (!trustedSender(event)) return false;
     if (typeof text !== 'string') return false;
-    clipboard.writeText(text);
-    return clipboard.readText().replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (writeDesktopClipboard(text)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
+    }
+    return false;
   });
   ipcMain.handle('daex:clipboard-write-image', (event: IpcMainInvokeEvent, bytes: unknown) => {
     if (!trustedSender(event) || !(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > 100 * 1024 * 1024) return false;
@@ -733,6 +811,11 @@ async function start(): Promise<void> {
     if (image.isEmpty()) return false;
     clipboard.writeImage(image);
     return !clipboard.readImage().isEmpty();
+  });
+  // TAN-11267：Studio 预览原生区域截图。只允许当前主窗口渲染进程调用。
+  ipcMain.handle(STUDIO_CAPTURE_CHANNEL, async (event: IpcMainInvokeEvent, rawRect: unknown) => {
+    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
+    return toStudioCaptureResult(await captureStudioRectFromWindow(mainWindow, rawRect));
   });
   function initialDirectory(value: unknown): string | undefined {
     if (typeof value !== 'string' || !isAbsolute(value)) return undefined;
@@ -770,6 +853,15 @@ async function start(): Promise<void> {
     platform: process.platform,
     secureStorageAvailable: safeStorage.isEncryptionAvailable(),
   }));
+
+  ipcMain.handle('daex:theme-set', (event, rawTheme: unknown) => {
+    if (!trustedSender(event)) throw new Error('不受信任的调用来源');
+    if (rawTheme !== 'light' && rawTheme !== 'dark') return;
+    nativeTheme.themeSource = rawTheme;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(rawTheme === 'dark' ? '#121313' : '#f7f7f5');
+    }
+  });
 
   const electronUpdater = app.isPackaged
     ? ((await import('electron-updater')) as unknown as {

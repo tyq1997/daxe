@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
@@ -9,12 +9,16 @@ import {
   type TenantTableCheck,
 } from './tenant-check.ts';
 
-const SQL_PATH = join(import.meta.dirname, '../../../drizzle/pg/0001_init.sql');
-const sql = readFileSync(SQL_PATH, 'utf8');
+const SQL_DIR = join(import.meta.dirname, '../../../drizzle/pg');
+const sql = readdirSync(SQL_DIR)
+  .filter((file) => file.endsWith('.sql'))
+  .sort()
+  .map((file) => readFileSync(join(SQL_DIR, file), 'utf8'))
+  .join('\n');
 
 /** 取某张表的 SQL 定义体（到下一个 `);` 为止）。 */
 function tableBody(name: string): string {
-  const match = new RegExp(`CREATE TABLE ${name} \\(([\\s\\S]*?)\\n\\);`).exec(sql);
+  const match = new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?${name} \\(([\\s\\S]*?)\\n\\);`).exec(sql);
   assert.ok(match, `缺少表 ${name}`);
   return match[1] ?? '';
 }
@@ -23,6 +27,8 @@ test('租户表清单：schema 中除全局表/边界表外都要有 team_id', (
   const tables = tenantTablesFromSchema();
   assert.ok(tables.includes('issues'));
   assert.ok(tables.includes('issue_labels'), 'issue_labels 是租户表');
+  assert.ok(tables.includes('studio_projects'), 'studio_projects 是租户表');
+  assert.ok(tables.includes('studio_sessions'), 'studio_sessions 是租户表');
   for (const table of tables) {
     assert.equal(TENANT_EXEMPT_TABLES.has(table), false);
     assert.match(tableBody(table), /\bteam_id\s+UUID\s+NOT NULL\b/, `${table} 缺少 team_id NOT NULL`);
@@ -32,7 +38,7 @@ test('租户表清单：schema 中除全局表/边界表外都要有 team_id', (
 test('租户表：team_id 外键指向 teams(id) 且首列有索引', () => {
   for (const table of tenantTablesFromSchema()) {
     assert.match(tableBody(table), /team_id\s+UUID\s+NOT NULL\s+REFERENCES\s+teams\(id\)/, `${table} 外键`);
-    const index = new RegExp(`CREATE (?:UNIQUE )?INDEX [a-z_]+ ON ${table} \\(team_id`).test(sql);
+    const index = new RegExp(`CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?[a-z_]+ ON ${table} \\(team_id`).test(sql);
     // 主键/唯一约束里 team_id 在首列也算（members 的 PK）
     const composite = new RegExp(`(?:PRIMARY KEY|UNIQUE) \\(team_id`).test(tableBody(table));
     assert.ok(index || composite, `${table} 缺少 team_id 首列索引`);

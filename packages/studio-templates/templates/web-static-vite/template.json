@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "web-static-vite",
+  "name": "轻量工具页",
+  "description": "JSON 格式化、文本处理与统计",
+  "version": "1.1.0",
+  "projectType": "web",
+  "platforms": ["web"],
+  "adapter": "vite-web",
+  "previewKind": "web",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "status": "published",
+  "category": "static",
+  "tags": ["vite", "typescript", "html", "css", "tool"],
+  "author": {
+    "name": "Daxe Studio"
+  },
+  "license": "MIT",
+  "supportsDesignPreset": true,
+  "defaultDesignPresetId": "dark-tech",
+  "variables": [
+    {
+      "key": "projectTitle",
+      "label": "页面标题",
+      "description": "显示在浏览器标签页与工具页顶部的标题",
+      "type": "string",
+      "required": true,
+      "defaultValue": "JSON Studio"
+    },
+    {
+      "key": "projectDescription",
+      "label": "工具简介",
+      "type": "string",
+      "required": false,
+      "defaultValue": "在浏览器中格式化 JSON，或为普通文本添加行号。"
+    },
+    {
+      "key": "accentLabel",
+      "label": "主按钮文案",
+      "type": "string",
+      "required": false,
+      "defaultValue": "格式化"
+    }
+  ],
+  "filesRoot": "files",
+  "ignorePatterns": [],
+  "postScaffoldCommands": [],
+  "declarations": {
+    "dependencies": {},
+    "devDependencies": {
+      "typescript": "^5.7.2",
+      "vite": "^6.2.0"
+    },
+    "scripts": {
+      "dev": "vite",
+      "build": "vite build",
+      "preview": "vite preview",
+      "typecheck": "tsc --noEmit"
+    }
+  },
+  "minNodeVersion": ">=20.0.0"
+}

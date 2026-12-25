@@ -35,6 +35,7 @@ import {
 } from './cloud-stream.ts';
 
 import { requestExecution } from '../automation-patrol/mobile-execution.ts';
+import { CloudChatUploads } from './cloud-uploads.ts';
 import type { TunnelRegistry } from '../devices/tunnel.ts';
 
 export interface CloudChatRoutesDeps {
@@ -99,6 +100,23 @@ const TurnSchema = z
     model: z.string().trim().min(1).max(160).optional(),
     effort: z.string().trim().min(1).max(80).optional(),
     permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+    attachmentIds: z.array(ThreadIdSchema).max(4).optional(),
+  })
+  .strict();
+
+const InitUploadSchema = z
+  .object({
+    name: z.string().trim().min(1).max(180),
+    type: z.string().trim().min(1).max(160).default('application/octet-stream'),
+    size: z.coerce.number().int().min(1).max(20 * 1024 * 1024),
+    sha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/),
+  })
+  .strict();
+
+const UploadChunkSchema = z
+  .object({
+    offset: z.coerce.number().int().min(0),
+    data: z.string().min(1).max(8 * 1024 * 1024),
   })
   .strict();
 
@@ -152,6 +170,7 @@ const BridgeSyncSchema = z
       .array(
         z
           .object({
+            live: z.boolean().optional(),
             createdAt: z.string().datetime().optional(),
             clientMessageId: z.string().trim().min(1).max(160),
             prompt: z.string().trim().min(1).max(40_000),
@@ -412,6 +431,10 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
       ...(deps.now ? { now: deps.now } : {}),
       bus,
       ...(deps.eventRetention ? { eventRetention: deps.eventRetention } : {}),
+    });
+  const uploads = () =>
+    new CloudChatUploads(deps.db(), {
+      ...(deps.now ? { now: deps.now } : {}),
     });
 
   // preClose 在 server.close 之前执行；onClose 太晚，hijack 的 SSE 会一直拖住进程退出。
@@ -684,14 +707,19 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
         throw appError('VALIDATION_ERROR', '云端附件将在后续事项支持；本次消息未写入');
       }
       const identity = resolveIdentity(request, deps);
+      const threadId = parseThreadId(request);
+      const attachments = body.attachmentIds?.length
+        ? uploads().resolveForTurn(identity, threadId, body.attachmentIds)
+        : undefined;
       const input: ChatTurnInput = {
         clientMessageId: body.clientMessageId,
         prompt: body.prompt,
         ...(body.model ? { model: body.model } : {}),
         ...(body.effort ? { effort: body.effort } : {}),
         ...(body.permission ? { permission: body.permission } : {}),
+        ...(attachments?.length ? { attachments } : {}),
       };
-      const result = service().sendTurn(identity, parseThreadId(request), input);
+      const result = service().sendTurn(identity, threadId, input);
       return reply.status(result.duplicate ? 200 : 202).send({
         turn: result.turn,
         duplicate: result.duplicate,
@@ -700,6 +728,78 @@ export function registerCloudChatRoutes(app: FastifyInstance, deps: CloudChatRou
       });
     },
   );
+
+  app.post('/api/chat/cloud/threads/:threadId/uploads', async (request, reply: FastifyReply) => {
+    const body = parseBody(InitUploadSchema, request);
+    const identity = resolveIdentity(request, deps);
+    const threadId = parseThreadId(request);
+    service().assertThreadAccess(identity, threadId);
+    const result = await uploads().init(identity, threadId, body);
+    return reply.status(201).send(result);
+  });
+
+  app.post(
+    '/api/chat/cloud/uploads/:uploadId/chunks',
+    { bodyLimit: 10 * 1024 * 1024 },
+    async (request, reply: FastifyReply) => {
+      const params = request.params as { uploadId?: unknown };
+      const uploadId = ThreadIdSchema.safeParse(params?.uploadId);
+      if (!uploadId.success) throw appError('VALIDATION_ERROR', 'uploadId 无效');
+      const body = parseBody(UploadChunkSchema, request);
+      const identity = resolveIdentity(request, deps);
+      const result = await uploads().appendChunk(identity, uploadId.data, body);
+      return reply.send(result);
+    },
+  );
+
+  app.post('/api/chat/cloud/uploads/:uploadId/complete', async (request, reply: FastifyReply) => {
+    const params = request.params as { uploadId?: unknown };
+    const uploadId = ThreadIdSchema.safeParse(params?.uploadId);
+    if (!uploadId.success) throw appError('VALIDATION_ERROR', 'uploadId 无效');
+    const identity = resolveIdentity(request, deps);
+    const result = await uploads().complete(identity, uploadId.data);
+    return reply.send(result);
+  });
+
+  app.delete('/api/chat/cloud/uploads/:uploadId', async (request, reply: FastifyReply) => {
+    const params = request.params as { uploadId?: unknown };
+    const uploadId = ThreadIdSchema.safeParse(params?.uploadId);
+    if (!uploadId.success) throw appError('VALIDATION_ERROR', 'uploadId 无效');
+    const identity = resolveIdentity(request, deps);
+    await uploads().remove(identity, uploadId.data);
+    return reply.send({ deleted: true });
+  });
+
+  app.get('/api/chat/cloud/uploads/:uploadId/content', async (request, reply: FastifyReply) => {
+    const params = request.params as { uploadId?: unknown };
+    const uploadId = ThreadIdSchema.safeParse(params?.uploadId);
+    if (!uploadId.success) throw appError('VALIDATION_ERROR', 'uploadId 无效');
+    const identity = resolveIdentity(request, deps);
+    const { file, threadId, bytes } = await uploads().readForUser(identity, uploadId.data);
+    service().assertThreadAccess(identity, threadId);
+    reply.header('content-type', file.type || 'application/octet-stream');
+    reply.header('cache-control', 'private, max-age=86400');
+    reply.header('content-disposition', 'inline');
+    return reply.send(bytes);
+  });
+
+  app.get('/api/chat/cloud/bridge/uploads/:uploadId', async (request, reply: FastifyReply) => {
+    const params = request.params as { uploadId?: unknown };
+    const query = request.query as { threadId?: unknown; agentId?: unknown };
+    const uploadId = ThreadIdSchema.safeParse(params?.uploadId);
+    const threadId = ThreadIdSchema.safeParse(query?.threadId);
+    const agentId = AgentIdSchema.safeParse(query?.agentId);
+    if (!uploadId.success || !threadId.success || !agentId.success) {
+      throw appError('VALIDATION_ERROR', '参数无效');
+    }
+    const identity = resolveBridgeIdentity(request, deps, agentId.data);
+    const result = await uploads().readForBridge(
+      identity.originDeviceId,
+      threadId.data,
+      uploadId.data,
+    );
+    return reply.send(result);
+  });
 
   app.post('/api/chat/cloud/threads/:threadId/turns/:turnId/steers', async request => {
     const body = parseBody(z.object({ clientSteerId: ThreadIdSchema, text: z.string().trim().max(8000),

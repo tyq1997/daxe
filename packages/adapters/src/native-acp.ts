@@ -64,7 +64,12 @@ export async function withNativeAcp<T>(processSpec: NativeAcpProcess, handlersFo
   let handlers: Handlers;
   const channel = new CodexAppServerChannel({
     requestTimeoutMs: 25_000,
-    write: line => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...JSON.parse(line) }) + '\n'); },
+    write: (line, onWritten) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...JSON.parse(line) }) + '\n', error => {
+        if (error) channel.close(error);
+        else onWritten?.();
+      });
+    },
     onServerRequest: message => handlers.onServerRequest?.(message) ?? {},
     onNotification: message => handlers.onNotification?.(message),
   });

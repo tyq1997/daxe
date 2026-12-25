@@ -1,0 +1,49 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: color-mix(in srgb, var(--color-primary) 6%, var(--color-background));
+  color: var(--color-foreground);
+  font: 15px/1.6 var(--font-sans);
+}
+.shell { min-height: 100vh; display: flex; flex-direction: column; }
+.container { width: min(92%, 900px); margin: auto; padding-block: clamp(24px, 6vh, 80px); }
+h1 { font-size: clamp(26px, 4vw, 38px); letter-spacing: -.045em; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+h1 span, #format { color: var(--color-primary); font-family: var(--font-mono); }
+.subtitle, .stats, .footer { color: color-mix(in srgb, var(--color-foreground) 68%, var(--color-background)); }
+.tool-card {
+  margin-top: 26px;
+  border-radius: calc(var(--radius-md) + 6px);
+  background: var(--color-background);
+  border: 1px solid var(--color-border);
+  overflow: hidden;
+  box-shadow: 0 16px 48px #0001;
+}
+.tabs, .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.tabs { padding: 0 16px; border-bottom: 1px solid var(--color-border); }
+button { cursor: pointer; font: 550 14px var(--font-sans); color: inherit; border: none; background: transparent; }
+.tabs button { height: 48px; border-bottom: 2px solid transparent; }
+.tabs [aria-pressed=true], .tabs button:hover { color: var(--color-primary); border-color: currentColor; }
+#sample, #format { margin-left: auto; font-size: 13px; }
+textarea, pre {
+  width: 100%;
+  height: clamp(250px, 41vh, 540px);
+  color: inherit;
+  padding: 24px;
+  margin: 0;
+  font: 15px/1.85 var(--font-mono);
+  background: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  vertical-align: top;
+  outline-offset: -3px;
+  border: none;
+  resize: vertical;
+}
+pre { color: var(--color-primary); }
+.actions { margin-block: 20px; }
+.btn { padding: 11px 20px; border-radius: var(--radius-md); background: var(--color-secondary); }
+.btn-primary { background: var(--color-primary); color: var(--color-primary-foreground); }
+.btn:hover { opacity: .85; }
+.stats, .footer { font-size: 13px; }
+.footer { text-align: center; padding: 18px; overflow-wrap: anywhere; }

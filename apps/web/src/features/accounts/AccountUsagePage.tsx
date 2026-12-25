@@ -108,6 +108,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
   const [filterAgent, setFilterAgent] = useState(() => new URLSearchParams(window.location.hash.split('?')[1]).get('agentId') || 'all');
   const [filterState, setFilterState] = useState<StateFilter>('all');
   const [editor, setEditor] = useState<EditorState>(null);
+  const [confirmDelete, setConfirmDelete] = useState<AccountProfile | null>(null);
   const [formBusy, setFormBusy] = useState(false);
   const [formError, setFormError] = useState('');
   const [busyId, setBusyId] = useState('');
@@ -145,38 +146,46 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
     }
   }, [api]);
 
-  /** 周期刷新只更新实时数据，不重置未保存的接力链草稿。 */
+  /** 周期刷新只更新账号元数据与接力日志，不重复拉取额度（额度仅在必要时或手动刷新时更新）。 */
   const refreshLive = useCallback(async () => {
     try {
-      const [profileItems, eventRows, usageItems] = await Promise.all([
+      const [profileItems, eventRows] = await Promise.all([
         listAccountProfiles(api),
         listRelayEventLogs(api, { limit: 50 }).catch(() => []),
-        listAccountProfilesUsage(api),
       ]);
       setProfiles(sortProfilesByPriority(profileItems));
       setEvents(extractRelayEvents(eventRows));
-      setUsageMap(usageItems);
     } catch {
       /* 周期刷新失败保留上次数据，下一轮继续。 */
     }
   }, [api]);
+
+  const notifyAccountUsageDirty = useCallback((agentId?: string) => {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('daex:account-usage-dirty', {
+        detail: { ...(agentId ? { agentId } : {}), reason: 'account-change' },
+      }),
+    );
+  }, []);
 
   const forceRefreshUsage = useCallback(async () => {
     setRefreshingUsage(true);
     try {
       const usageItems = await listAccountProfilesUsage(api, { refresh: true });
       setUsageMap(usageItems);
+      notifyAccountUsageDirty();
       toast('已刷新全部账户实时额度', 'info');
     } finally {
       setRefreshingUsage(false);
     }
-  }, [api]);
+  }, [api, notifyAccountUsageDirty]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  useVisibilityInterval(() => refreshLive(), 15_000, { runOnStart: false });
+  useVisibilityInterval(() => refreshLive(), 30_000, { runOnStart: false });
 
   const storedTeam =
     typeof localStorage === 'undefined' ? null : readCurrentTeam(localStorage);
@@ -321,6 +330,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
     try {
       await setAccountProfileEnabled(api, profile.id, enabled, profile.teamId);
       toast(`${profile.label} 已${enabled ? '启用' : '停用'}`, 'info');
+      notifyAccountUsageDirty(profile.agentId);
       await load();
     } catch (cause) {
       setError(messageOf(cause, '切换启停失败'));
@@ -362,9 +372,28 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
           : `已重置 ${profile.label} 的冷却`;
       setNotice(message);
       toast(message, 'info');
+      notifyAccountUsageDirty(profile.agentId);
       await load();
     } catch (cause) {
       setError(messageOf(cause, '重置失败'));
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const removeProfile = async (profile: AccountProfile): Promise<void> => {
+    setBusyId(profile.id);
+    setError('');
+    try {
+      await deleteAccountProfile(api, profile.id, profile.teamId);
+      setConfirmDelete(null);
+      const message = `已删除账号 ${profile.label}`;
+      setNotice(message);
+      toast(message, 'info');
+      notifyAccountUsageDirty(profile.agentId);
+      await load();
+    } catch (cause) {
+      setError(messageOf(cause, '删除账号失败'));
     } finally {
       setBusyId('');
     }
@@ -435,6 +464,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
       setEditor(null);
       setNotice(message);
       toast(message, 'info');
+      notifyAccountUsageDirty(saved.agentId);
       await load();
     } catch (cause) {
       setFormError(messageOf(cause, '保存失败'));
@@ -812,13 +842,13 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                     <th>状态</th>
                     <th>额度余额（5小时 / 周）</th>
                     {isSettingsView && <th>最近故障摘要（脱敏）</th>}
-                    {isSettingsView && <th>快捷操作</th>}
+                    <th>快捷操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredProfiles.length === 0 && (
                     <tr>
-                      <td colSpan={isSettingsView ? 6 : 3} className="acc-table-empty">
+                      <td colSpan={isSettingsView ? 6 : 4} className="acc-table-empty">
                         {profiles.length === 0
                           ? '还没有账号 Profile。请到「智能体」卡片打开「账号池」添加，或前往「设置 → 账号接力」。'
                           : '没有符合当前筛选条件的账号。'}
@@ -942,6 +972,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                                     void saveAntigravityAccountSnapshot(api, profile.id, profile.teamId)
                                       .then((res) => {
                                         setNotice(`已保存当前账号 ${res.email}`);
+                                        notifyAccountUsageDirty(profile.agentId);
                                         void forceRefreshUsage();
                                       })
                                       .catch((cause: unknown) => {
@@ -970,6 +1001,7 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                                       void activateAntigravityAccountProfile(api, profile.id, profile.teamId)
                                         .then((res) => {
                                           setNotice(`已切换 Antigravity 至 ${res.email}（新会话生效）`);
+                                          notifyAccountUsageDirty(profile.agentId);
                                           void forceRefreshUsage();
                                         })
                                         .catch((cause: unknown) => {
@@ -1001,57 +1033,64 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                             )}
                           </td>
                         )}
-                        {isSettingsView && (
-                          <td>
-                            <div className="acc-row-actions">
-                              {profile.state === 'cooling' && (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => void resetProfile(profile)}
-                                >
-                                  重置冷却
-                                </button>
-                              )}
-                              {profile.state === 'circuit_open' && (
-                                <button
-                                  type="button"
-                                  className="acct-action-alert"
-                                  disabled={busy}
-                                  onClick={() => void resetProfile(profile)}
-                                >
-                                  解除熔断
-                                </button>
-                              )}
+                        <td>
+                          <div className="acc-row-actions">
+                            {profile.state === 'cooling' && (
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => {
-                                  setFormError('');
-                                  setEditor({ mode: 'edit', profile });
-                                }}
+                                onClick={() => void resetProfile(profile)}
                               >
-                                编辑
+                                重置冷却
                               </button>
-                              <label
-                                className="acct-switch"
-                                title={profile.enabled ? '点击停用' : '点击启用'}
+                            )}
+                            {profile.state === 'circuit_open' && (
+                              <button
+                                type="button"
+                                className="acct-action-alert"
+                                disabled={busy}
+                                onClick={() => void resetProfile(profile)}
                               >
-                                <input
-                                  type="checkbox"
-                                  role="switch"
-                                  checked={profile.enabled}
-                                  disabled={busy}
-                                  aria-label={`${profile.enabled ? '停用' : '启用'} ${profile.label}`}
-                                  onChange={(event) =>
-                                    void toggleEnabled(profile, event.target.checked)
-                                  }
-                                />
-                                <span aria-hidden="true" />
-                              </label>
-                            </div>
-                          </td>
-                        )}
+                                解除熔断
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setFormError('');
+                                setEditor({ mode: 'edit', profile });
+                              }}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="danger"
+                              data-testid="acc-delete-account"
+                              disabled={busy}
+                              onClick={() => setConfirmDelete(profile)}
+                            >
+                              删除
+                            </button>
+                            <label
+                              className="acct-switch"
+                              title={profile.enabled ? '点击停用' : '点击启用'}
+                            >
+                              <input
+                                type="checkbox"
+                                role="switch"
+                                checked={profile.enabled}
+                                disabled={busy}
+                                aria-label={`${profile.enabled ? '停用' : '启用'} ${profile.label}`}
+                                onChange={(event) =>
+                                  void toggleEnabled(profile, event.target.checked)
+                                }
+                              />
+                              <span aria-hidden="true" />
+                            </label>
+                          </div>
+                        </td>
                       </tr>
                     );
                   })}
@@ -1184,6 +1223,63 @@ export function AccountUsagePage({ client, now: fixedNow, view = 'usage' }: Acco
                 onSubmit={submitForm}
               />
             )}
+          </section>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div
+          className="acct-modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && busyId !== confirmDelete.id) {
+              setConfirmDelete(null);
+            }
+          }}
+        >
+          <section
+            className="acct-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="acc-delete-title"
+            data-testid="acc-delete-confirm"
+          >
+            <header className="acct-modal__head">
+              <h2 id="acc-delete-title">删除账号 · {confirmDelete.label}</h2>
+              <button
+                type="button"
+                className="acct-drawer__close"
+                aria-label="关闭删除确认"
+                disabled={busyId === confirmDelete.id}
+                onClick={() => setConfirmDelete(null)}
+              >
+                ×
+              </button>
+            </header>
+            <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6 }}>
+                确认删除账号 <strong>{confirmDelete.label}</strong>（{agentName(confirmDelete.agentId)}）？删除后会从账号池和接力策略中移除该配置，但不会删除磁盘上的本地目录文件。
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="lw-secondary"
+                  disabled={busyId === confirmDelete.id}
+                  onClick={() => setConfirmDelete(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="lw-primary"
+                  data-testid="acc-delete-confirm-submit"
+                  style={{ background: 'var(--danger, #dc2626)', borderColor: 'var(--danger, #dc2626)' }}
+                  disabled={busyId === confirmDelete.id}
+                  onClick={() => void removeProfile(confirmDelete)}
+                >
+                  {busyId === confirmDelete.id ? '删除中…' : '确认删除'}
+                </button>
+              </div>
+            </div>
           </section>
         </div>
       )}

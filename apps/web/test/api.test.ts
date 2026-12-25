@@ -118,3 +118,29 @@ test('成功响应解析 JSON，204 返回 undefined', async () => {
   assert.deepEqual(await client.get('/api/ok'), { ok: true });
   assert.equal(await client.delete('/api/empty'), undefined);
 });
+
+test('HTTP 429 不自动短间隔重试，并解析 retry-after 秒数', async () => {
+  let calls = 0;
+  const client = createApiClient({
+    baseUrl: 'http://daex.test',
+    retries: 2,
+    onError: () => undefined,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ error: { code: 'RATE_LIMITED', message: '请求过于频繁，请在 12s 后重试' } }),
+        { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '12' } },
+      );
+    },
+  });
+  const error = await client.get('/api/chat/native/a/sessions').then(
+    () => undefined,
+    (value: unknown) => value,
+  );
+  assert.equal(calls, 1, '429 不应被 ApiClient 自动重试放大限流');
+  assert.ok(error instanceof ApiError);
+  assert.equal(error.status, 429);
+  assert.equal(error.code, 'RATE_LIMITED');
+  assert.equal(error.retryable, false);
+  assert.equal(error.retryAfterSec, 12);
+});

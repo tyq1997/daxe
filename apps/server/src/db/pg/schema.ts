@@ -533,6 +533,125 @@ export const forumRoleAssignments = pgTable(
   ],
 );
 
+/** TAN-11265：Daxe Studio 项目配置表（带 team_id 租户边界）。 */
+export const studioProjects = pgTable(
+  'studio_projects',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    teamId: uuid('team_id')
+      .notNull()
+      .references(() => teams.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    name: text('name').notNull(),
+    slug: text('slug'),
+    workspacePath: text('workspace_path').notNull(),
+    projectType: text('project_type').notNull().default('web'),
+    previewKind: text('preview_kind').notNull().default('web'),
+    adapterId: text('adapter_id').notNull().default('vite-web'),
+    configSummaryJson: jsonb('config_summary_json').notNull().default(sql`'{}'::jsonb`),
+    configHash: text('config_hash'),
+    lastOpenedAt: timestamp('last_opened_at', { withTimezone: true }),
+    ...timestamps,
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex('studio_projects_team_workspace_unique').on(table.teamId, table.workspacePath),
+    index('idx_studio_projects_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_projects_project').on(table.projectId),
+    index('idx_studio_projects_type').on(table.projectType, table.updatedAt),
+    check(
+      'studio_projects_type_check',
+      sql`project_type in ('web', 'app', 'game', 'server', 'ai', 'custom')`,
+    ),
+    check(
+      'studio_projects_preview_kind_check',
+      sql`preview_kind in ('web', 'device-stream', 'window-capture', 'api-console')`,
+    ),
+  ],
+);
+
+/** TAN-11265：Daxe Studio 运行会话表（带 team_id 租户边界）。 */
+export const studioSessions = pgTable(
+  'studio_sessions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    teamId: uuid('team_id')
+      .notNull()
+      .references(() => teams.id, { onDelete: 'cascade' }),
+    studioProjectId: uuid('studio_project_id')
+      .notNull()
+      .references(() => studioProjects.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    serviceId: text('service_id').notNull().default('web'),
+    adapterId: text('adapter_id').notNull().default('vite-web'),
+    worktreeId: text('worktree_id'),
+    targetDeviceId: text('target_device_id').notNull().default('local'),
+    phase: text('phase').notNull().default('idle'),
+    upstreamPort: integer('upstream_port'),
+    proxyPort: integer('proxy_port'),
+    previewUrl: text('preview_url'),
+    sessionNonce: text('session_nonce').notNull(),
+    pid: integer('pid'),
+    lastError: text('last_error'),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    stoppedAt: timestamp('stopped_at', { withTimezone: true }),
+    lastActiveAt: timestamp('last_active_at', { withTimezone: true }).notNull().defaultNow(),
+    ...timestamps,
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [
+    index('idx_studio_sessions_team').on(table.teamId, table.phase, table.lastActiveAt),
+    index('idx_studio_sessions_project').on(table.studioProjectId, table.serviceId, table.updatedAt),
+    index('idx_studio_sessions_phase').on(table.phase, table.lastActiveAt),
+    check(
+      'studio_sessions_phase_check',
+      sql`phase in ('idle', 'preparing', 'installing', 'starting', 'ready', 'reloading', 'building', 'stopping', 'stopped', 'sleeping', 'error')`,
+    ),
+  ],
+);
+
+export const studioAnnotations = pgTable(
+  'studio_annotations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    teamId: uuid('team_id')
+      .notNull()
+      .references(() => teams.id, { onDelete: 'cascade' }),
+    studioProjectId: uuid('studio_project_id')
+      .notNull()
+      .references(() => studioProjects.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    sessionId: uuid('session_id'),
+    route: text('route').notNull().default('/'),
+    status: text('status').notNull().default('pending'),
+    severity: text('severity').notNull().default('issue'),
+    comment: text('comment').notNull(),
+    resolutionNote: text('resolution_note'),
+    elementJson: jsonb('element_json').notNull(),
+    screenshotAssetId: text('screenshot_asset_id'),
+    authorType: text('author_type').notNull().default('user'),
+    authorId: text('author_id'),
+    resolvedBy: text('resolved_by'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    ...timestamps,
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [
+    index('idx_studio_annotations_team').on(table.teamId, table.status, table.updatedAt),
+    index('idx_studio_annotations_project').on(table.studioProjectId, table.status, table.updatedAt),
+    index('idx_studio_annotations_route').on(table.studioProjectId, table.route, table.createdAt),
+    check(
+      'studio_annotations_status_check',
+      sql`status in ('pending', 'in_progress', 'resolved', 'dismissed')`,
+    ),
+    check(
+      'studio_annotations_severity_check',
+      sql`severity in ('info', 'suggestion', 'issue', 'blocker')`,
+    ),
+    check('studio_annotations_author_type_check', sql`author_type in ('user', 'agent')`),
+  ],
+);
+
 export type Workspace = typeof workspaces.$inferSelect;
 export type Team = typeof teams.$inferSelect;
 export type User = typeof users.$inferSelect;
@@ -541,3 +660,175 @@ export type Project = typeof projects.$inferSelect;
 export type Issue = typeof issues.$inferSelect;
 export type Label = typeof labels.$inferSelect;
 export type Task = typeof tasks.$inferSelect;
+export type StudioProject = typeof studioProjects.$inferSelect;
+export type StudioSession = typeof studioSessions.$inferSelect;
+
+/** TAN-11271：Studio 远程模板市场源（team_id 可空：私有/公开模板源跨租户边界表）。 */
+export const studioTemplateRegistries = pgTable(
+  'studio_template_registries',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    url: text('url').notNull(),
+    description: text('description'),
+    homepage: text('homepage'),
+    visibility: text('visibility').notNull().default('private'),
+    ownerId: text('owner_id'),
+    teamId: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
+    enabled: boolean('enabled').notNull().default(true),
+    lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+    lastSyncStatus: text('last_sync_status'),
+    lastSyncError: text('last_sync_error'),
+    templateCount: integer('template_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_studio_template_registries_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_template_registries_team').on(table.teamId, table.updatedAt),
+    check(
+      'studio_template_registries_visibility_check',
+      sql`visibility in ('private', 'team', 'public')`,
+    ),
+  ],
+);
+
+/** TAN-11271：Studio 用户模板市场表（内置覆盖 / 上传 / 导出 / Git / 远程市场源）。 */
+export const studioTemplates = pgTable(
+  'studio_templates',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    version: text('version').notNull().default('1.0.0'),
+    projectType: text('project_type').notNull().default('web'),
+    platformsJson: jsonb('platforms_json').notNull().default(sql`'["web"]'::jsonb`),
+    adapter: text('adapter').notNull().default('vite-web'),
+    previewKind: text('preview_kind').notNull().default('web'),
+    sourceType: text('source_type').notNull().default('upload_zip'),
+    visibility: text('visibility').notNull().default('private'),
+    status: text('status').notNull().default('published'),
+    category: text('category'),
+    tagsJson: jsonb('tags_json').notNull().default(sql`'[]'::jsonb`),
+    authorJson: jsonb('author_json'),
+    license: text('license'),
+    homepage: text('homepage'),
+    previewImage: text('preview_image'),
+    supportsDesignPreset: boolean('supports_design_preset').notNull().default(true),
+    defaultDesignPresetId: text('default_design_preset_id'),
+    variablesJson: jsonb('variables_json').notNull().default(sql`'[]'::jsonb`),
+    filesRoot: text('files_root').notNull().default('files'),
+    ignorePatternsJson: jsonb('ignore_patterns_json').notNull().default(sql`'[]'::jsonb`),
+    postScaffoldCommandsJson: jsonb('post_scaffold_commands_json')
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    declarationsJson: jsonb('declarations_json').notNull().default(sql`'{}'::jsonb`),
+    minNodeVersion: text('min_node_version'),
+    manifestJson: jsonb('manifest_json').notNull(),
+    ownerId: text('owner_id'),
+    teamId: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
+    registryId: text('registry_id'),
+    externalId: text('external_id'),
+    usageCount: integer('usage_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    revision: integer('revision').notNull().default(1),
+  },
+  (table) => [
+    index('idx_studio_templates_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_templates_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_templates_type').on(table.projectType, table.visibility, table.updatedAt),
+    index('idx_studio_templates_source').on(table.sourceType, table.updatedAt),
+    index('idx_studio_templates_usage').on(table.usageCount, table.updatedAt),
+    index('idx_studio_templates_registry').on(table.registryId, table.externalId),
+    check(
+      'studio_templates_project_type_check',
+      sql`project_type in ('web', 'app', 'game', 'server', 'ai', 'custom')`,
+    ),
+    check(
+      'studio_templates_preview_kind_check',
+      sql`preview_kind in ('web', 'device-stream', 'window-capture', 'api-console')`,
+    ),
+    check(
+      'studio_templates_source_type_check',
+      sql`source_type in ('builtin', 'upload_zip', 'local_project', 'git_repo', 'registry_remote')`,
+    ),
+    check('studio_templates_visibility_check', sql`visibility in ('private', 'team', 'public')`),
+    check(
+      'studio_templates_status_check',
+      sql`status in ('draft', 'published', 'archived', 'disabled')`,
+    ),
+  ],
+);
+
+/** TAN-11271：Studio 模板版本历史表。 */
+export const studioTemplateVersions = pgTable(
+  'studio_template_versions',
+  {
+    id: text('id').primaryKey(),
+    templateId: text('template_id')
+      .notNull()
+      .references(() => studioTemplates.id, { onDelete: 'cascade' }),
+    version: text('version').notNull(),
+    changelog: text('changelog'),
+    sourceType: text('source_type').notNull(),
+    sourceJson: jsonb('source_json').notNull(),
+    manifestJson: jsonb('manifest_json').notNull(),
+    archiveId: text('archive_id'),
+    sha256: text('sha256'),
+    sizeBytes: integer('size_bytes'),
+    fileCount: integer('file_count'),
+    createdBy: text('created_by'),
+    publishedAt: timestamp('published_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('studio_template_versions_template_version_unique').on(
+      table.templateId,
+      table.version,
+    ),
+    index('idx_studio_template_versions_template').on(table.templateId, table.publishedAt),
+  ],
+);
+
+/** TAN-11271：Studio 用户/团队自定义 DESIGN.md 视觉风格预设表。 */
+export const studioDesignPresets = pgTable(
+  'studio_design_presets',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    category: text('category').notNull().default('custom'),
+    tagsJson: jsonb('tags_json').notNull().default(sql`'[]'::jsonb`),
+    themeMode: text('theme_mode').notNull().default('both'),
+    sourceType: text('source_type').notNull().default('custom'),
+    visibility: text('visibility').notNull().default('private'),
+    paletteJson: jsonb('palette_json').notNull(),
+    typographyJson: jsonb('typography_json').notNull(),
+    previewSwatchesJson: jsonb('preview_swatches_json').notNull().default(sql`'[]'::jsonb`),
+    designMarkdown: text('design_markdown').notNull(),
+    tailwindThemeCss: text('tailwind_theme_css'),
+    author: text('author'),
+    version: text('version').notNull().default('1.0.0'),
+    ownerId: text('owner_id'),
+    teamId: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_studio_design_presets_owner').on(table.ownerId, table.updatedAt),
+    index('idx_studio_design_presets_team').on(table.teamId, table.updatedAt),
+    index('idx_studio_design_presets_visibility').on(table.visibility, table.updatedAt),
+    check('studio_design_presets_theme_mode_check', sql`theme_mode in ('light', 'dark', 'both')`),
+    check(
+      'studio_design_presets_visibility_check',
+      sql`visibility in ('private', 'team', 'public')`,
+    ),
+  ],
+);
+
+export type StudioTemplate = typeof studioTemplates.$inferSelect;
+export type StudioTemplateVersion = typeof studioTemplateVersions.$inferSelect;
+export type StudioTemplateRegistry = typeof studioTemplateRegistries.$inferSelect;
+export type StudioDesignPreset = typeof studioDesignPresets.$inferSelect;
+export type StudioAnnotation = typeof studioAnnotations.$inferSelect;

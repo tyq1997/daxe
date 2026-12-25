@@ -190,6 +190,7 @@ export function securityHeaders(options: { apiOrigin?: string; reportOnly?: bool
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: https:",
     "media-src 'self' blob: https:",
+    "frame-src 'self' http://127.0.0.1:* http://localhost:*",
     `connect-src ${connect}`,
     "font-src 'self' data:",
     "object-src 'none'",

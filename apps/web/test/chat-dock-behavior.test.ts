@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { emptyChatState, newSession, type ChatStorage } from '../src/features/chat/chatStore.ts';
+import { emptyChatState, newSession, syncAssistantMessageInSession, type ChatStorage } from '../src/features/chat/chatStore.ts';
 import { useChatDock, type ChatTransport, type UseChatDockResult } from '../src/features/chat/useChatDock.ts';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', {
@@ -92,4 +92,37 @@ test('真实 transport 被 abort：最终状态保持 canceled，且可再次发
 
   root.unmount();
   root = null;
+});
+
+test('syncAssistantMessageInSession 无变更时返回同一引用，且 useChatDock 回调引用稳定（防止死循环轮询）', async () => {
+  const storage = memoryStorage();
+  const seeded = newSession(emptyChatState(), '稳定引用测试');
+  const sid = seeded.activeId!;
+  const afterFirst = syncAssistantMessageInSession(seeded, sid, 'hello world', false);
+  assert.notEqual(afterFirst, seeded);
+  const afterNoop = syncAssistantMessageInSession(afterFirst, sid, 'hello world', false);
+  assert.equal(afterNoop, afterFirst, '内容未变化时不得创建新 ChatState 引用');
+
+  storage.setItem('daex.chat.dock.v1', JSON.stringify(afterFirst));
+  delete (globalThis as unknown as { __dock?: UseChatDockResult }).__dock;
+  const container = window.document.querySelector<HTMLElement>('#app')!;
+  const root = createRoot(container);
+  const transport: ChatTransport = { send: async () => {} };
+  root.render(createElement(Harness, { transport, storage }));
+  await waitFor(() => (globalThis as unknown as { __dock?: UseChatDockResult }).__dock?.state.activeId === sid);
+
+  const dock1 = (globalThis as unknown as { __dock: UseChatDockResult }).__dock;
+  const refSync1 = dock1.syncServerAssistant;
+  const refCreate1 = dock1.createSession;
+
+  // Trigger a state change and confirm callback identity stays stable
+  dock1.syncServerAssistant('updated text', false, sid);
+  await waitFor(() =>
+    (globalThis as unknown as { __dock: UseChatDockResult }).__dock.state.sessions[0]?.messages.at(-1)?.content === 'updated text',
+  );
+  const dock2 = (globalThis as unknown as { __dock: UseChatDockResult }).__dock;
+  assert.equal(dock2.syncServerAssistant, refSync1, 'syncServerAssistant 引用必须在重渲染后保持稳定');
+  assert.equal(dock2.createSession, refCreate1, 'createSession 引用必须在重渲染后保持稳定');
+
+  root.unmount();
 });

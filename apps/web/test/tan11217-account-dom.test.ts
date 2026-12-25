@@ -988,3 +988,35 @@ test('会话登录引导按智能体过滤账号，未登录账号不计入可�
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="acc-add-account"]')!.click());
   assert.ok(container.querySelector('form[aria-label="添加账号"]'));
 });
+
+test('账号管理页面提供删除按钮与二次确认，确认后调用 DELETE 接口并刷新列表', async (t) => {
+  const state = setupUsageState();
+  const handler = usageHandler(state, []);
+  const deletedUrls: string[] = [];
+  installFetch((url, method, body) => {
+    if (method === 'DELETE' && url.pathname.startsWith('/api/account-profiles/')) {
+      deletedUrls.push(url.pathname);
+      const id = decodeURIComponent(url.pathname.slice('/api/account-profiles/'.length));
+      state.profiles = state.profiles.filter((item) => item.id !== id);
+      return { ok: true, id };
+    }
+    return handler(url, method, body);
+  });
+  const { container, act } = await mountReactComponent(
+    t,
+    'features/accounts/AccountUsagePage.js',
+    'AccountUsagePage',
+    { now: NOW },
+    '#/account-usage',
+  );
+  const row = container.querySelector('tr[data-profile-id="p2"]')!;
+  const delBtn = row.querySelector<HTMLButtonElement>('[data-testid="acc-delete-account"]')!;
+  assert.ok(delBtn, '账号管理表格每行应展示删除按钮');
+  await act(async () => delBtn.click());
+  assert.ok(container.querySelector('[data-testid="acc-delete-confirm"]'), '点击删除应打开二次确认对话框');
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="acc-delete-confirm-submit"]')!.click(),
+  );
+  assert.deepEqual(deletedUrls, ['/api/account-profiles/p2']);
+  assert.equal(container.querySelector('tr[data-profile-id="p2"]'), null, '删除后列表应立即移除该账号');
+});

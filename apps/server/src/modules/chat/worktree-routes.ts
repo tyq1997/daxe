@@ -53,7 +53,29 @@ function gitMainRoot(dir: string): string | null {
   return top.status === 0 && top.stdout ? resolve(top.stdout) : null;
 }
 
-export function isAuthorizedChatCwd(cwd: string, agent: AgentRecord, dbPath: string): boolean {
+export function isRegisteredStudioCwd(cwd: string, db?: DbHandle): boolean {
+  if (!db || !cwd || !isAbsolute(cwd)) return false;
+  const normRequested = normalizeCmp(cwd);
+  try {
+    const rows = db.sqlite
+      .prepare('SELECT workspace_path FROM studio_projects')
+      .all() as Array<{ workspace_path?: string }>;
+    return rows.some((row) => {
+      if (!row.workspace_path) return false;
+      const normRow = normalizeCmp(row.workspace_path);
+      return normRequested === normRow || normRequested.startsWith(`${normRow}/`);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function isAuthorizedChatCwd(
+  cwd: string,
+  agent: AgentRecord,
+  dbPath: string,
+  db?: DbHandle,
+): boolean {
   if (!cwd || !isAbsolute(cwd)) return false;
   const allowedDirs = resolveAgentAccess(agent.adapterType, parseJson(agent.adapterConfig, {})).allowedDirs ?? [];
   try {
@@ -61,7 +83,10 @@ export function isAuthorizedChatCwd(cwd: string, agent: AgentRecord, dbPath: str
     assertCwdAllowed(cwd, allowedDirs);
     return true;
   } catch {
-    // Allow isolated chat worktrees created under chatWorktreeRoot belonging to the authorized repository.
+    // Allow registered Daxe Studio project workspaces and isolated chat worktrees.
+  }
+  if (isRegisteredStudioCwd(cwd, db)) {
+    return true;
   }
   const root = chatWorktreeRoot(dbPath);
   if (!isInsideDir(cwd, root)) return false;
@@ -425,9 +450,10 @@ export function registerChatWorktreeRoutes(
     sessionId?: string,
     cwdInput?: string,
   ): Promise<string> => {
-    const dbPath = deps.db().path;
+    const db = deps.db();
+    const dbPath = db.path;
     if (cwdInput) {
-      if (!isAuthorizedChatCwd(cwdInput, agent, dbPath)) {
+      if (!isAuthorizedChatCwd(cwdInput, agent, dbPath, db)) {
         throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
       }
       return cwdInput;
@@ -437,7 +463,7 @@ export function registerChatWorktreeRoutes(
       if (provider) {
         const snapshot = await provider.read(sessionId).catch(() => undefined);
         if (snapshot?.session.cwd) {
-          if (!isAuthorizedChatCwd(snapshot.session.cwd, agent, dbPath)) {
+          if (!isAuthorizedChatCwd(snapshot.session.cwd, agent, dbPath, db)) {
             throw appError('FORBIDDEN', '工作目录超出智能体的授权范围');
           }
           return snapshot.session.cwd;

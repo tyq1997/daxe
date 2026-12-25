@@ -4,7 +4,7 @@
 // 注意：这里用 esbuild CLI（stdio 继承）而不是 JS API：JS API 会以管道 spawn
 // 常驻 service，在受限沙箱/CI 里可能 EPERM；CLI + stdio:inherit 更稳。
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { BUNDLE_BUDGETS, checkBundleBudgets, formatKiB } from './bundle-budget.mjs';
 
@@ -100,6 +100,11 @@ if (analyze) {
   rmSync(metaPath, { force: true });
 }
 
-copyFileSync(resolve(root, 'index.html'), resolve(root, 'dist/index.html'));
+const buildVersion = process.env.DAEX_BUILD_VERSION || Date.now().toString(36);
+const indexHtml = readFileSync(resolve(root, 'index.html'), 'utf8')
+  .replace('href="/styles.css"', `href="/styles.css?v=${buildVersion}"`)
+  .replace('href="/assets/brand/workspace-shell.css"', `href="/assets/brand/workspace-shell.css?v=${buildVersion}"`)
+  .replace('src="/main.js"', `src="/main.js?v=${buildVersion}"`);
+writeFileSync(resolve(root, 'dist/index.html'), indexHtml, 'utf8');
 cpSync(resolve(root, 'src/assets'), resolve(root, 'dist/assets'), { recursive: true, force: true });
-console.log('[web] build 完成：apps/web/dist（self-contained）');
+console.log(`[web] build 完成：apps/web/dist（self-contained, v=${buildVersion}）`);

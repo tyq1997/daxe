@@ -1030,6 +1030,64 @@ test('切换到另一条会话时原队列仍发送图文和文件，保留目�
   } finally { root.unmount(); window.close(); rmSync(outDir, { recursive: true, force: true }); }
 });
 
+test('AntiGravity 插话写入后立即显示，连续补充不等原回合结束，延后拒绝保留原文且不自动重发', async () => {
+  const session = { id: 'agy-live', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
+  const captured: CapturedRequest[] = [];
+  const steers: { turnId: string; submissionId: string; text: string }[] = [];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const { window, container, root, outDir } = await renderPage('#/chat?agent=agy&session=agy-live', captured, true,
+    () => new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } })),
+    () => Response.json({ items: [session], mode: 'native', canCreate: true, canSend: true, canQueue: true }),
+    (url, init) => {
+      if (url.endsWith('/sessions/agy-live/steer')) {
+        const payload = JSON.parse(String(init?.body));
+        steers.push(payload);
+        return Response.json({ submitted: true, messageId: payload.submissionId });
+      }
+      if (url.includes('/accounts')) return Response.json({ profiles: [{ id: 'agy-profile', label: 'test', usage: { activeInSystem: true } }] });
+      if (url.includes('/sessions/agy-live')) return Response.json({ session, messages: [], busy: false });
+    }, [{ id: 'agy', name: 'AntiGravity', adapterType: 'antigravity', scope: 'local', enabled: true }]);
+  const wait = () => new Promise(resolve => setTimeout(resolve, 80));
+  const event = (data: object) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n'));
+  try {
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')!;
+    const { Simulate } = await import('react-dom/test-utils');
+    const send = async (text: string, button: string) => {
+      textarea.value = text;
+      Simulate.change(textarea);
+      await wait();
+      const control = [...container.querySelectorAll<HTMLButtonElement>('.chat-page__send')].find(el => el.textContent?.trim() === button);
+      assert.ok(control && !control.disabled, container.textContent ?? '');
+      control.click();
+      await wait();
+    };
+    await send('开始执行', '发送');
+    event({ type: 'steerReady', turnId: 'live' });
+    event({ type: 'delta', text: '正在执行' });
+    await wait();
+    await send('补充甲', '插话发送');
+    await send('补充乙', '插话发送');
+    assert.equal(captured.length, 1);
+    assert.deepEqual(steers.map(item => item.text), ['补充甲', '补充乙']);
+    assert.notEqual(steers[0]!.submissionId, steers[1]!.submissionId);
+    assert.equal(container.querySelector('.chat-queue-item'), null);
+    assert.match(container.textContent ?? '', /补充甲/);
+    assert.match(container.textContent ?? '', /补充乙/);
+    event({ type: 'steerFailed', turnId: 'live', messageId: steers[1]!.submissionId });
+    event({ type: 'delta', text: '原回合继续' });
+    await wait();
+    assert.match(container.querySelector('.chat-queue-item')?.textContent ?? '', /待重试.*补充乙/);
+    assert.match(container.textContent ?? '', /原回合继续/);
+    event({ type: 'done' });
+    await wait();
+    assert.equal(captured.length, 1);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('Codex 插话使用当前回合，连续补充不取消原回复，过期插话仅在空闲后发送一次', async () => {
   const session = { id: 'steer-thread', title: '原会话', cwd: '/', updatedAt: '2026-01-01' };
   const captured: CapturedRequest[] = [];
@@ -1226,6 +1284,48 @@ for (const [kind, agent] of [['Codex', 'agent-2'], ['DSH', 'agent-1']] as const)
     await wait();
     assert.equal(captured.length, 1);
     assert.equal((captured[0]!.body as { sessionId?: string }).sessionId, undefined);
+  } finally {
+    root.unmount();
+    window.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy 新建会话只打开草稿且可自由切换智能体，不会提前创建空会话', async () => {
+  let prepared = 0;
+  const customAgents = [
+    { id: 'agent-wb', name: 'WorkBuddy', adapterType: 'workbuddy', scope: 'local', enabled: true },
+    { id: 'agent-2', name: '后端助手', adapterType: 'codex', scope: 'local', enabled: true },
+  ];
+  const { window, container, root, outDir } = await renderPage(
+    '#/chat?agent=agent-wb',
+    [],
+    true,
+    undefined,
+    () => Response.json({ items: [], mode: 'native', canCreate: true, canSend: true, preparesNewSession: true }),
+    (url, init) => {
+      if (url.endsWith('/sessions') && init?.method === 'POST') {
+        prepared++;
+        return Response.json({ session: { id: 'wb-empty', title: '新 WorkBuddy 会话' }, settings: { models: [] } });
+      }
+    },
+    customAgents,
+  );
+  const wait = () => new Promise(resolve => setTimeout(resolve, 100));
+  try {
+    const newBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.chat-page__new'))
+      .find(button => button.textContent?.includes('新建'));
+    assert.ok(newBtn, '应有新建按钮');
+    newBtn!.click();
+    await wait();
+    assert.equal(prepared, 0, '新建会话不应提前 POST /sessions 创建空会话');
+    const select = container.querySelector<HTMLSelectElement>('.chat-pane__agent-select')!;
+    assert.equal(select.disabled, false, '新建草稿时智能体下拉必须可用');
+    const { Simulate } = await import('react-dom/test-utils');
+    select.value = 'agent-2';
+    Simulate.change(select);
+    await wait();
+    assert.equal(container.querySelector('.chat-pane')?.getAttribute('data-pane-agent-id'), 'agent-2');
   } finally {
     root.unmount();
     window.close();

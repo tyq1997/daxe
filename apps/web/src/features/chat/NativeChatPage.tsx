@@ -36,6 +36,7 @@ import {
   historyNeedsConfirmation,
   nativeTurnSlot,
   readChatDraft,
+  touchSessionInList,
   writeChatDraft,
 } from './native-state.ts';
 import {
@@ -415,13 +416,10 @@ function NativeWorkspace({
   const focusedPane = layout.panes[layout.focusedIndex] ?? layout.panes[0];
   const focusedAgentId = focusedPane?.agentId ?? agentId;
   const focusedAgentInfo = infoByAgent[focusedAgentId];
-  const [accountReadyFor, setAccountReadyFor] = useState('');
   const focusedProfile = useRef<string>();
-  const onAccountBlocked = useCallback((id: string, blocked: boolean, profileId?: string) => {
+  const onAccountBlocked = useCallback((_id: string, blocked: boolean, profileId?: string) => {
     focusedProfile.current = blocked ? undefined : profileId;
-    setAccountReadyFor(blocked ? '' : id);
   }, []);
-  const accountBlocked = Boolean(focusedAgentInfo?.accountScope && accountReadyFor !== focusedAgentId);
 
   const fetchAgentSessions = useCallback(
     async (targetAgentId: string, signal?: AbortSignal, background = false) => {
@@ -451,13 +449,17 @@ function NativeWorkspace({
           accessDeniedRef.current.delete(targetAgentId);
         }
         const prevInfo = latestInfoRef.current[targetAgentId];
-        const nextIds = new Set(next.items.map((item) => item.id));
+        const reconciledNext: NativeSessionList = {
+          ...next,
+          items: defaultNativeRegistry.reconcileSessionTimestamps(targetAgentId, next.items),
+        };
+        const nextIds = new Set(reconciledNext.items.map((item) => item.id));
         for (const item of prevInfo?.items ?? []) {
           const entry = targetBucket.histories.get(item.id);
-          if (entry && prevInfo?.groupId === next.groupId && !nextIds.has(item.id)) entry.stale = true;
+          if (entry && prevInfo?.groupId === reconciledNext.groupId && !nextIds.has(item.id)) entry.stale = true;
         }
-        latestInfoRef.current = { ...latestInfoRef.current, [targetAgentId]: next };
-        setInfoByAgent((prev) => ({ ...prev, [targetAgentId]: next }));
+        latestInfoRef.current = { ...latestInfoRef.current, [targetAgentId]: reconciledNext };
+        setInfoByAgent((prev) => ({ ...prev, [targetAgentId]: reconciledNext }));
         setErrorByAgent((prev) => {
           if (!prev[targetAgentId]) return prev;
           const copy = { ...prev };
@@ -856,11 +858,10 @@ function NativeWorkspace({
     }
   };
 
-  const newSession = async () => {
+  const newSession = () => {
     if (sessionCreation.current) return;
     const targetPane = layoutRef.current.panes[layoutRef.current.focusedIndex] ?? layoutRef.current.panes[0];
     const targetAgentId = targetPane?.agentId ?? agentId;
-    const targetInfo = infoByAgent[targetAgentId];
     const targetCwd = targetPane?.worktreeCwd ?? undefined;
     const targetAgent = agentById.get(targetAgentId);
     const targetOrigin = targetAgent ? classifyNativeSessionOrigin(targetAgent) : 'local';
@@ -868,67 +869,10 @@ function NativeWorkspace({
       setOrigin(targetOrigin);
       writeChatDraft(originKey, targetOrigin);
     }
-    if (targetAgent?.adapterType === 'codex' || targetAgent?.adapterType === 'dsh' || !targetInfo?.preparesNewSession) {
-      if (targetAgent?.adapterType === 'codex' && focusedProfile.current) {
-        writeChatDraft(`daxe.native-chat.${targetAgentId}.accountProfile:new`, focusedProfile.current);
-      }
-      selectInFocusedPane(targetAgentId, null, true, targetCwd ?? null);
-      return;
+    if (targetAgent?.adapterType === 'codex' && focusedProfile.current) {
+      writeChatDraft(`daxe.native-chat.${targetAgentId}.accountProfile:new`, focusedProfile.current);
     }
-    if (accountBlocked) return;
-    const controller = new AbortController();
-    sessionCreation.current = controller;
-    setCreatingSession(true);
-    try {
-      const profileId = targetInfo.accountScope === 'local' ? focusedProfile.current : undefined;
-      const { session, settings: options } = await api.post<{
-        session: NativeSession;
-        settings: NativeSettings;
-      }>(
-        `/api/chat/native/${encodeURIComponent(targetAgentId)}/sessions`,
-        { ...(targetCwd ? { cwd: targetCwd } : {}), ...(profileId ? { accountProfileId: profileId } : {}) },
-        { signal: controller.signal },
-      );
-      if (!alive.current || controller.signal.aborted) return;
-      const targetStorage = `daxe.native-chat.${targetAgentId}.`;
-      if (profileId) writeChatDraft(targetStorage + 'accountProfile:' + session.id, profileId);
-      if (targetPane && !targetPane.sessionId) {
-        const oldDraftKey = `${targetStorage}draft.new:${targetPane.paneId}`;
-        const newDraftKey = `${targetStorage}draft.thread:${session.id}`;
-        const oldDraft = readChatDraft(oldDraftKey);
-        if (oldDraft) {
-          writeChatDraft(newDraftKey, oldDraft);
-          writeChatDraft(oldDraftKey, '');
-        }
-        for (const suffix of ['.model', '.effort', '.effortModel', '.permission']) {
-          const saved = readChatDraft(oldDraftKey + suffix);
-          if (saved) {
-            writeChatDraft(newDraftKey + suffix, saved);
-            writeChatDraft(oldDraftKey + suffix, '');
-          }
-        }
-      }
-      setPreparedSettings({ agentId: targetAgentId, sessionId: session.id, value: options });
-      setInfoByAgent((prevMap) => {
-        const previous = prevMap[targetAgentId];
-        if (!previous) return prevMap;
-        const nextInfo = {
-          ...previous,
-          items: [{ ...session, category: 'manual' as const }, ...previous.items.filter((item) => item.id !== session.id)],
-        };
-        latestInfoRef.current = { ...latestInfoRef.current, [targetAgentId]: nextInfo };
-        return { ...prevMap, [targetAgentId]: nextInfo };
-      });
-      sessionCreation.current = undefined;
-      selectInFocusedPane(targetAgentId, session.id);
-    } catch (error) {
-      if (!controller.signal.aborted && alive.current) {
-        setErrorByAgent((prev) => ({ ...prev, [targetAgentId]: message(error) }));
-      }
-    } finally {
-      if (sessionCreation.current === controller) sessionCreation.current = undefined;
-      if (!controller.signal.aborted && alive.current) setCreatingSession(false);
-    }
+    selectInFocusedPane(targetAgentId, null, true, targetCwd ?? null);
   };
 
   // 可拖拽分栏分隔条：支持鼠标/指针拖拽实时调整列/行比例并持久化到 localStorage
@@ -998,7 +942,7 @@ function NativeWorkspace({
             desktopSync?: boolean;
           }>(
             `/api/chat/native/${encodeURIComponent(item.agent.id)}/sessions/${encodeURIComponent(item.session.id)}`,
-            { signal: controller.signal, headers: { ...agentTeamHeaders(teamId), 'x-daex-chat-page': 'recent' } },
+            { signal: controller.signal, headers: { ...agentTeamHeaders(teamId), 'x-daex-chat-page': 'recent' }, retries: 0 },
           );
           if (controller.signal.aborted || !alive.current) return;
           const saved = result.messages.map((row) =>
@@ -1677,17 +1621,34 @@ function NativeWorkspace({
                     });
                     setInfoByAgent((prevMap) => {
                       const previous = prevMap[boundAgentId];
+                      const nowIso = new Date().toISOString();
+                      const bumpedUpdatedAt =
+                        Date.parse(session.updatedAt) > Date.parse(nowIso) ? session.updatedAt : nowIso;
+                      defaultNativeRegistry.touchSessionTimestamp(boundAgentId, session.id, bumpedUpdatedAt);
                       if (!previous) return prevMap;
                       const nextInfo = {
                         ...previous,
                         items: [
-                          { ...session, category: classifyNativeSession(session) },
+                          { ...session, updatedAt: bumpedUpdatedAt, category: classifyNativeSession(session) },
                           ...previous.items.filter((item) => item.id !== session.id),
                         ],
                       };
                       latestInfoRef.current = { ...latestInfoRef.current, [boundAgentId]: nextInfo };
                       return { ...prevMap, [boundAgentId]: nextInfo };
                     });
+                    setNow(Date.now());
+                  }}
+                  onTouchSession={(touchedAgentId, touchedSessionId, updatedAt) => {
+                    defaultNativeRegistry.touchSessionTimestamp(touchedAgentId, touchedSessionId, updatedAt);
+                    setInfoByAgent((prevMap) => {
+                      const previous = prevMap[touchedAgentId];
+                      if (!previous) return prevMap;
+                      const nextItems = touchSessionInList(previous.items, touchedSessionId, updatedAt);
+                      const nextInfo = { ...previous, items: nextItems };
+                      latestInfoRef.current = { ...latestInfoRef.current, [touchedAgentId]: nextInfo };
+                      return { ...prevMap, [touchedAgentId]: nextInfo };
+                    });
+                    setNow(Date.now());
                   }}
                   onCreatedIsolatedWorktree={(paneId, cwd) => {
                     commitLayout((prev) => {

@@ -16,6 +16,7 @@ import type { DbHandle } from '../../db/client.ts';
 import { resolvePlatformId } from '@daex/core';
 import { z } from 'zod';
 import { canonicalMcpPlatform } from '../agent-connections/mcp-platforms.ts';
+import { recordUserDailyActivity } from '../auth/activity.ts';
 
 const HostSample = z
   .object({
@@ -656,6 +657,26 @@ export class DeviceService {
     return this.toView(row);
   }
 
+  private touchOwnerLastLogin(ownerId: string | null | undefined, nowMs: number, forceActivity = false): void {
+    if (!ownerId) return;
+    const nowIso = iso(nowMs);
+    const cutoffIso = iso(nowMs - 60_000);
+    let updated = false;
+    try {
+      const res = this.handle.sqlite
+        .prepare(
+          'UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ? AND (last_login_at IS NULL OR last_login_at < ?)',
+        )
+        .run(nowIso, nowIso, ownerId, cutoffIso);
+      updated = res.changes > 0;
+    } catch {
+      // 极简设备单测库可能无 users 表，忽略即可
+    }
+    if (forceActivity || updated) {
+      recordUserDailyActivity(this.handle.sqlite, ownerId, nowMs, 'device');
+    }
+  }
+
   /** 隧道建立：写新 connection_id 并开启租约。 */
   connect(id: string, connectionId: string, options: { ttlMs?: number } = {}): DeviceLeaseView {
     const device = this.requireDeviceRow(id);
@@ -671,6 +692,7 @@ export class DeviceService {
       )
       .run(nowIso, id);
     if (marked.changes === 0) throw new DeviceError('CONFLICT', '设备已吊销', 409);
+    this.touchOwnerLastLogin(device.owner_id, now, true);
     this.handle.sqlite
       .prepare(
         `INSERT INTO device_leases
@@ -753,7 +775,9 @@ export class DeviceService {
         id,
       );
     if (result.changes === 0) return null;
-    return this.toView(this.requireDeviceRow(id));
+    const updated = this.requireDeviceRow(id);
+    this.touchOwnerLastLogin(updated.owner_id, now);
+    return this.toView(updated);
   }
 
   /** 隧道断开：只有当前 connection_id 能结束租约；旧连接的 close 不影响新连接。 */

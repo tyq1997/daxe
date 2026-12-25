@@ -1,0 +1,31 @@
+{
+  "id": "warm-editorial",
+  "name": "温暖内容风",
+  "description": "米白纸感画布配深炭正文与陶土橙主色，标题引入衬线字体，营造从容耐读的编辑出版气质。",
+  "category": "editorial",
+  "tags": ["editorial", "warm", "serif", "blog", "content"],
+  "themeMode": "light",
+  "sourceType": "builtin",
+  "visibility": "public",
+  "palette": {
+    "background": "#faf7f2",
+    "foreground": "#1c1917",
+    "primary": "#c2410c",
+    "primaryForeground": "#fffbeb",
+    "secondary": "#f5f0e8",
+    "muted": "#f5f0e8",
+    "accent": "#ffedd5",
+    "border": "#e7e0d6",
+    "destructive": "#b91c1c"
+  },
+  "typography": {
+    "fontSans": "Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif",
+    "fontMono": "\"JetBrains Mono\", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    "fontDisplay": "Georgia, \"Noto Serif SC\", \"Songti SC\", serif",
+    "baseSizePx": 15,
+    "radius": "0.5rem"
+  },
+  "previewSwatches": ["#faf7f2", "#1c1917", "#c2410c", "#ffedd5", "#f5f0e8", "#e7e0d6"],
+  "author": "Daxe Studio",
+  "version": "1.0.0"
+}

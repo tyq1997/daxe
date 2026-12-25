@@ -203,8 +203,10 @@ export class DispatchPlanService {
                 bi.identifier AS blockerIdentifier, bi.state AS blockerState
            FROM issue_relations r
            JOIN issues bi ON bi.id = CASE WHEN r.type = 'blocked_by' THEN r.related_issue_id ELSE r.issue_id END
-          WHERE (r.type = 'blocked_by' AND r.issue_id IN (SELECT id FROM issues WHERE team_id = ?))
-             OR (r.type = 'blocks' AND r.related_issue_id IN (SELECT id FROM issues WHERE team_id = ?))`,
+          WHERE r.deleted_at IS NULL
+            AND bi.archived_at IS NULL
+            AND ((r.type = 'blocked_by' AND r.issue_id IN (SELECT id FROM issues WHERE team_id = ?))
+              OR (r.type = 'blocks' AND r.related_issue_id IN (SELECT id FROM issues WHERE team_id = ?)))`,
       )
       .all(teamId, teamId) as Array<{
       type: string;

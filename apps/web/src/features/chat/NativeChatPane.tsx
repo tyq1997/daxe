@@ -101,6 +101,7 @@ interface NativeSnapshot {
   messages: ChatMessage[];
   busy: boolean;
   serverActive?: boolean;
+  activeSteerTurnId?: string;
   interrupted?: boolean;
   interruptedReason?: string;
   historyCursor?: string;
@@ -122,6 +123,7 @@ type ChatEvent =
   | { type: 'error'; message: string; code?: string }
   | { type: 'accepted' }
   | { type: 'steerReady'; turnId: string }
+  | { type: 'steerFailed'; turnId: string; messageId: string }
   | { type: 'queued' }
   | { type: 'done' };
 
@@ -218,6 +220,7 @@ export interface NativeChatPaneProps {
   onSelectSession: (sessionId: string | null, hasDraft?: boolean, worktreeCwd?: string | null) => void;
   onChangeAgent: (agentId: string) => void;
   onBindSession: (paneId: string, agentId: string, session: NativeSession) => void;
+  onTouchSession?: (agentId: string, sessionId: string, updatedAt: string) => void;
   onCreatedIsolatedWorktree: (paneId: string, cwd: string) => void;
   onZoomPane?: () => void;
   onClosePane?: () => void;
@@ -272,6 +275,7 @@ export function NativeChatPane({
   onSelectSession,
   onChangeAgent,
   onBindSession,
+  onTouchSession,
   onCreatedIsolatedWorktree,
   onZoomPane,
   onClosePane,
@@ -345,6 +349,7 @@ export function NativeChatPane({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [continuedId, setContinuedId] = useState<string>();
   const [serverActive, setServerActive] = useState(() => initialEntry?.serverActive ?? false);
+  const [serverSteerId, setServerSteerId] = useState<string | undefined>(undefined);
   const [otherClientBusy, setOtherClientBusy] = useState(() => initialEntry?.busy ?? false);
   const [hasQueuedMessages, setHasQueuedMessages] = useState(() => initialEntry?.queued ?? false);
   const [desktopSync, setDesktopSync] = useState(() => initialEntry?.desktopSync ?? false);
@@ -455,6 +460,7 @@ export function NativeChatPane({
     setHistoryWarning(entry?.historyWarning);
     setRemoteTurn(undefined);
     setServerActive(entry?.serverActive ?? false);
+    setServerSteerId(undefined);
     setOtherClientBusy(entry?.busy ?? false);
     setHasQueuedMessages(entry?.queued ?? false);
     setDesktopSync(entry?.desktopSync ?? false);
@@ -555,11 +561,17 @@ export function NativeChatPane({
     let revision: string | undefined;
     let lastFullRead = 0;
     let confirmingHistory = false;
+    let backoffMs = 0;
     const schedule = () => {
       if (controller.signal.aborted) return;
       const entry = cache.get(active);
       const listed = latestListRef.current?.items.find(item => item.id === active);
-      timer = setTimeout(() => void sync(), confirmingHistory || entry?.indexing || entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy ? 1000 : 8000);
+      const normalInterval = confirmingHistory
+        ? 1000
+        : entry?.indexing || entry?.desktopSync || entry?.busy || entry?.queued || listed?.busy
+          ? 2000
+          : 8000;
+      timer = setTimeout(() => void sync(), Math.max(backoffMs, normalInterval));
     };
     const sync = async (first = false) => {
       if (reading || controller.signal.aborted) return;
@@ -574,9 +586,11 @@ export function NativeChatPane({
           if (controller.signal.aborted || activeTurnsMap.has(active)) return;
           if (!result) {
             // HTTP 204：服务端已核对过实际内容。
+            backoffMs = 0;
             setSessionError('');
             return;
           }
+          backoffMs = 0;
           const previousGeneration = cache.get(active)?.historyGeneration;
           if (previousGeneration && result.historyGeneration && previousGeneration !== result.historyGeneration) {
             bucket.unconfirmed.delete(active);
@@ -662,13 +676,16 @@ export function NativeChatPane({
             notice: result.remoteNotice, pending: result.remotePending, question: result.remoteQuestion, steerToken: result.remoteSteerToken } : undefined);
           setQueueReady(true);
           setServerActive(Boolean(result.serverActive));
+          setServerSteerId(result.busy ? result.activeSteerTurnId : undefined);
           setOtherClientBusy(result.busy);
           setHasQueuedMessages(Boolean(result.hasQueuedMessages));
           setDesktopSync(Boolean(result.desktopSync));
         } catch (error) {
           revision = undefined;
           if (!controller.signal.aborted && !activeTurnsMap.has(active)) {
-            if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+            if (error instanceof ApiError && error.status === 429) {
+              backoffMs = Math.max(5_000, Math.min(60_000, ((error.retryAfterSec ?? 10) + 1) * 1000));
+            } else if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
               cache.delete(active);
               setHistory([]);
               setOlderHistory([]);
@@ -883,13 +900,14 @@ export function NativeChatPane({
     if (!pending?.includes(item) || pending.some(q => q.steering)) return;
     const promote = (next: QueuedTurn) =>
       setLocalQueue(items => [next, ...items.filter(q => q.id !== item.id)], slot);
+    const liveSteerId = current?.steerId ?? (!current ? serverSteerId : undefined);
     const externalSteer = desktopSync && !current && canSend && otherClientBusy;
     if (remoteTurn?.slot === slot && !remoteSteer) {
       promote({ ...item, failed: true, steering: false });
       setSendError('远端当前回合尚未开放实时插话，请确认远程桥接已更新后重试。');
       return;
     }
-    if (!active || (!current?.steerId && !externalSteer && !remoteSteer) || item.failed || current?.controller.signal.aborted) {
+    if (!active || (!liveSteerId && !externalSteer && !remoteSteer) || item.failed || current?.controller.signal.aborted) {
       promote({ ...item, priority: true });
       return;
     }
@@ -901,11 +919,17 @@ export function NativeChatPane({
         promote({ ...item, priority: true, steering: false, triedSteer: true });
         return;
       }
-      const result = await api.post<{ accepted: boolean; messageId?: string; items?: ChatAttachment[] }>(
+      const submission = isAgy && liveSteerId && !remoteSteer ? { item, failed: false } : undefined;
+      if (submission && current) (current.submissions ??= new Map()).set(item.id, submission);
+      const result = await api.post<{ accepted?: boolean; submitted?: boolean; messageId?: string; items?: ChatAttachment[] }>(
         `${base}/sessions/${encodeURIComponent(active)}/steer`,
-        { ...(remoteSteer ? { turnId: remoteSteer.id, remoteToken: remoteSteer.steerToken } : current?.steerId ? { turnId: current.steerId } : { external: true }), text: item.text, ...(uploads.length ? { attachments: uploads } : {}) },
+        { ...(submission ? { submissionId: item.id } : {}),
+          ...(remoteSteer ? { turnId: remoteSteer.id, remoteToken: remoteSteer.steerToken } : liveSteerId ? { turnId: liveSteerId } : { external: true }), text: item.text, ...(uploads.length ? { attachments: uploads } : {}) },
         { headers: agentTeamHeaders(teamId), retries: 0, timeoutMs: remoteSteer ? 150_000 : uploads.length ? 90_000 : 30_000 },
       );
+      // A fast native rejection may arrive over SSE before the HTTP response.
+      if (submission?.failed) return;
+      if (!result.submitted) current?.submissions?.delete(item.id);
       if (result.accepted === false) {
         if (remoteSteer) {
           promote({ ...item, failed: true, steering: false });
@@ -915,7 +939,7 @@ export function NativeChatPane({
         promote({ ...item, priority: true, triedSteer: true, steering: false });
         return;
       }
-      if (!result.accepted) throw new Error('未收到插话回执');
+      if (!result.accepted && !(submission && result.submitted && result.messageId === item.id)) throw new Error('未收到插话回执');
       const addition: ChatMessage = {
         id: result.messageId ?? item.id, role: 'user', content: item.text || '请读取我附上的文件或图片。',
         attachments: result.items, status: 'done', createdAt: new Date().toISOString(),
@@ -925,6 +949,7 @@ export function NativeChatPane({
       setLocalQueue(items => items.filter(q => q.id !== item.id), slot);
       if (!activeTurnsMap.has(slot)) onRefreshList(agentId, true);
     } catch (error) {
+      current?.submissions?.delete(item.id);
       // A lost acknowledgement may still mean delivery. Never replay it automatically.
       promote({ ...item, failed: true, steering: false });
       if (slotRef.current === slot) setSendError(error instanceof ApiError ? errText(error) :
@@ -936,8 +961,9 @@ export function NativeChatPane({
   interjectRef.current = interject;
   useEffect(() => {
     const item = slotQueue?.find(row => row.priority && !row.failed && !row.steering && !row.triedSteer);
-    if (item && currentTurnRecord?.steerId) void interjectRef.current(item);
-  }, [slotQueue, currentTurnRecord?.steerId]);
+    const liveSteerId = currentTurnRecord?.steerId ?? (!busy ? serverSteerId : undefined);
+    if (item && liveSteerId) void interjectRef.current(item);
+  }, [slotQueue, currentTurnRecord?.steerId, busy, serverSteerId]);
 
   const acceptFilesRef = useRef<(files: File[]) => void>(() => {});
   acceptFilesRef.current = (files: File[]) => {
@@ -947,7 +973,7 @@ export function NativeChatPane({
       return;
     }
     if (!active && !hasDraftSession) {
-      if (info.canCreate && !info.preparesNewSession) {
+      if (info.canCreate) {
         onSelectSession(null, true);
         attachments.choose(files);
         return;
@@ -1053,9 +1079,14 @@ export function NativeChatPane({
       setSendError('');
       const item: QueuedTurn = {
         id: crypto.randomUUID(), text, files: [...files], memoryWrite: canWriteMemory && memoryWrite,
+        // Keep an explicit interjection live while an earlier upload is being submitted.
+        priority: interjectNow && Boolean(bucket.queue.get(startSlot)?.some(q => q.steering)),
         inheritSettings: inheritSettings || (otherClientBusy && canQueue),
       };
       setLocalQueue((prev) => [...prev, item], startSlot);
+      if (startSession) {
+        onTouchSession?.(agentId, startSession, new Date().toISOString());
+      }
       if (interjectNow) void interject(item);
       setDraft('');
       writeChatDraft(draftKey, '');
@@ -1088,6 +1119,12 @@ export function NativeChatPane({
       original.interrupted = false;
     }
     const createdAt = new Date().toISOString();
+    if (original) {
+      original.updatedAt = createdAt;
+    }
+    if (startSession) {
+      onTouchSession?.(agentId, startSession, createdAt);
+    }
     const id = crypto.randomUUID();
     const user: ChatMessage = {
       id: id + '-user',
@@ -1178,6 +1215,19 @@ export function NativeChatPane({
             if (wasViewing) {
               currentSelection.current = upstream;
             }
+          }
+          if (event.type === 'steerFailed' && turnRecord.steerId === event.turnId) {
+            const submission = turnRecord.submissions?.get(event.messageId);
+            if (!submission || submission.failed) return;
+            submission.failed = true;
+            turnRecord.additions = turnRecord.additions?.filter(message => message.id !== event.messageId);
+            setLocalQueue(items => [{ ...submission.item, steering: false, failed: true },
+              ...items.filter(item => item.id !== event.messageId)], activeSlot);
+            if (isViewingTurn()) {
+              setHistory(previous => previous.filter(message => message.id !== event.messageId));
+              setSendError('AntiGravity 未确认本次插话，消息和附件已保留，请核对后重试。');
+            }
+            return;
           }
           if (event.type === 'steerReady') {
             turnRecord.steerId = event.turnId;
@@ -1278,7 +1328,14 @@ export function NativeChatPane({
                 ? `${errText(error)} 草稿已保留。`
                 : errText(error);
         setSendError(answer.error);
-        if (accounts.scope) void accounts.refresh();
+        const isQuotaError = /额度|usage limit|quota/i.test(answer.error);
+        if (accounts.scope && isQuotaError) {
+          window.dispatchEvent(
+            new CustomEvent('daex:account-usage-dirty', {
+              detail: { agentId, reason: 'quota-error' },
+            }),
+          );
+        }
         setConflict(kind);
         if (kind) {
           setHistory((previous) => previous.filter((row) => row.id !== user.id && row.id !== answer.id));
@@ -1310,6 +1367,13 @@ export function NativeChatPane({
         }
         setWtRefreshKey((k) => k + 1);
         onRefreshList(agentId, true);
+        if (accounts.scope) {
+          window.dispatchEvent(
+            new CustomEvent('daex:account-usage-dirty', {
+              detail: { agentId, reason: 'turn-complete' },
+            }),
+          );
+        }
       }
     }
   };
@@ -1751,9 +1815,9 @@ export function NativeChatPane({
                     type="button"
                     className="chat-queue-item__btn is-interject"
                     disabled={item.failed || slotQueue.some(q => q.steering)}
-                    title={remoteSteer || (busy && currentTurnRecord?.steerId) || (desktopSync && canSend && otherClientBusy && !busy)
+                    title={remoteSteer || (busy && currentTurnRecord?.steerId) || (!busy && serverSteerId) || (desktopSync && canSend && otherClientBusy && !busy)
                       ? '插话，当前回复不会中断' : '优先排队，当前回复结束后发送'}
-                    aria-label={remoteSteer || (busy && currentTurnRecord?.steerId) || (desktopSync && canSend && otherClientBusy && !busy)
+                    aria-label={remoteSteer || (busy && currentTurnRecord?.steerId) || (!busy && serverSteerId) || (desktopSync && canSend && otherClientBusy && !busy)
                       ? '插话，当前回复不会中断' : '优先排队，当前回复结束后发送'}
                     onClick={() => void interject(item)}
                   >
@@ -1993,7 +2057,7 @@ export function NativeChatPane({
                 </button>
               )}
               {(draft.trim() || attachments.files.length > 0) &&
-                (remoteSteer || (busy && currentTurnRecord?.steerId) || (desktopSync && otherClientBusy && !serverActive)) && (
+                (remoteSteer || (busy && currentTurnRecord?.steerId) || (!busy && serverSteerId) || (desktopSync && otherClientBusy && !serverActive)) && (
                   <button type="button" className="chat-page__send"
                     onClick={() => void send(false, true, undefined, undefined, undefined, true)}>
                     插话发送

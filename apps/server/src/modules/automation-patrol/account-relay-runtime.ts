@@ -320,6 +320,13 @@ export class AccountRelayRuntime {
    */
   syncProfiles(): void {
     const rows = this.profiles();
+    const presentIds = new Set(rows.map((row) => row.id));
+    const enabledIds = new Set(rows.filter((row) => row.enabled).map((row) => row.id));
+    for (const existingId of this.scheduler.listProfileIds()) {
+      if (!presentIds.has(existingId)) {
+        this.scheduler.removeProfile(existingId, this.now());
+      }
+    }
     const inputs: AccountRelayProfileInput[] = rows.map((row) => ({
       id: row.id,
       provider: row.provider,
@@ -346,6 +353,8 @@ export class AccountRelayRuntime {
         }
       }
     }
+    // 清理已删除或已停用账号遗留在内存中的风控熔断锁，防止阻塞默认账号或其他正常账号。
+    this.scheduler.pruneOrphanRiskBlocks(enabledIds);
   }
 
   select(input: Omit<AccountRelaySelectInput, 'profiles'> & { now?: Date }): AccountRelaySelection {
@@ -392,6 +401,19 @@ export class AccountRelayRuntime {
     const result = this.scheduler.recordSuccess(profileId);
     if (result.lifecycle) this.persistLifecycle(profileId, result.lifecycle, null);
     return result;
+  }
+
+  /** 人工切换账号/重新登录后点击重试：同步解除内存与 DB 中的冷却或熔断状态。 */
+  resetProfile(profileId: string): ProfileLifecycle | null {
+    this.syncProfiles();
+    if (!this.profile(profileId)) return null;
+    try {
+      const lifecycle = this.scheduler.manualReset(profileId, this.now());
+      this.persistLifecycle(profileId, lifecycle, null);
+      return lifecycle;
+    } catch {
+      return null;
+    }
   }
 
   release(sessionKey: string, options: { keepSticky?: boolean } = {}): boolean {

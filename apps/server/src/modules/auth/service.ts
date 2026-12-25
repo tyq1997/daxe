@@ -14,6 +14,7 @@ import type { DbHandle } from '../../db/client.ts';
 import { sendRegistrationWelcomeNotification } from '../notifications/store.ts';
 import { isRole, type Role } from '../teams/roles.ts';
 import type { Mailer } from './mailer.ts';
+import { recordUserDailyActivity, toShanghaiDayKeyFromIso, shanghaiDayKey } from './activity.ts';
 import { hashPassword, verifyPassword } from './password.ts';
 import { signToken, TokenError, verifyToken } from './tokens.ts';
 
@@ -136,6 +137,7 @@ interface SessionRow {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
+const ACTIVITY_TOUCH_INTERVAL_MS = 60_000;
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -321,6 +323,7 @@ export class AuthService {
     name: string;
     password: string;
     emailVerified: boolean;
+    role?: 'user' | 'admin';
   }): Promise<AuthUser> {
     const email = normalizeEmail(input.email);
     const name = input.name.trim();
@@ -347,15 +350,26 @@ export class AuthService {
       }
       if (account) {
         db.prepare(`UPDATE users SET email = ?, name = ?, password_hash = ?, email_verified = ?,
+          role = COALESCE(?, role),
           central_account_id = COALESCE(?, central_account_id), failed_attempts = 0,
           locked_until = NULL, updated_at = ? WHERE id = ?`)
-          .run(email, name, passwordHash, input.emailVerified ? 1 : 0, input.centralId ?? null, now, account.id);
+          .run(
+            email,
+            name,
+            passwordHash,
+            input.emailVerified ? 1 : 0,
+            input.role ?? null,
+            input.centralId ?? null,
+            now,
+            account.id,
+          );
         return this.toUser(this.requireUser(account.id));
       }
       const id = randomUUID();
-      db.prepare(`INSERT INTO users (id, email, name, password_hash, email_verified, central_account_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, email, name, passwordHash, input.emailVerified ? 1 : 0, input.centralId ?? null, now, now);
+      const role = input.role === 'admin' ? 'admin' : 'user';
+      db.prepare(`INSERT INTO users (id, email, name, password_hash, email_verified, role, central_account_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, email, name, passwordHash, input.emailVerified ? 1 : 0, role, input.centralId ?? null, now, now);
       if (input.newRegistration) {
         sendRegistrationWelcomeNotification(this.handle, id, name);
       }
@@ -429,6 +443,7 @@ export class AuthService {
         `UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?`,
       )
       .run(iso(now), iso(now), row.id);
+    recordUserDailyActivity(this.handle.sqlite, row.id, now, 'login');
     const user = this.requireUser(row.id);
     const tokens = this.createSession(user, input.context ?? {});
     return { user: this.toUser(user), tokens, teams: this.listTeams(user.id) };
@@ -481,18 +496,28 @@ export class AuthService {
     const user = this.requireUser(session.user_id);
     const tokens = this.issueTokens(user.id, session.id);
     const now = this.now();
+    const nowIso = iso(now);
     this.handle.sqlite
       .prepare(
         `UPDATE sessions SET refresh_hash = ?, last_seen_at = ?, expires_at = ?, user_agent = coalesce(?, user_agent), ip = coalesce(?, ip) WHERE id = ?`,
       )
       .run(
         sha256(tokens.refreshToken),
-        iso(now),
+        nowIso,
         iso(now + this.refreshTtlSec * 1000),
         context.userAgent ?? null,
         context.ip ?? null,
         session.id,
       );
+    this.handle.sqlite
+      .prepare(
+        `UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ? AND (last_login_at IS NULL OR last_login_at < ?)`,
+      )
+      .run(nowIso, nowIso, user.id, nowIso);
+    if (!user.last_login_at || user.last_login_at < nowIso) {
+      user.last_login_at = nowIso;
+    }
+    recordUserDailyActivity(this.handle.sqlite, user.id, now, 'session');
     return { user: this.toUser(user), tokens, teams: this.listTeams(user.id) };
   }
 
@@ -550,7 +575,35 @@ export class AuthService {
     if (session.user_id !== payload.sub) {
       throw new AuthError('TOKEN_INVALID', 'token 与会话用户不匹配', 401);
     }
-    return { user: this.toUser(this.requireUser(payload.sub)), sessionId: session.id };
+    const user = this.requireUser(payload.sub);
+    const now = this.now();
+    const nowIso = iso(now);
+    try {
+      let touched = false;
+      const lastSeenMs = session.last_seen_at ? Date.parse(session.last_seen_at) : Number.NaN;
+      if (Number.isNaN(lastSeenMs) || now - lastSeenMs >= ACTIVITY_TOUCH_INTERVAL_MS) {
+        this.handle.sqlite
+          .prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+          .run(nowIso, session.id);
+        touched = true;
+      }
+      const lastLoginMs = user.last_login_at ? Date.parse(user.last_login_at) : Number.NaN;
+      const prevDayKey = toShanghaiDayKeyFromIso(user.last_login_at);
+      const todayKey = shanghaiDayKey(new Date(now));
+      if (Number.isNaN(lastLoginMs) || now - lastLoginMs >= ACTIVITY_TOUCH_INTERVAL_MS) {
+        this.handle.sqlite
+          .prepare('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?')
+          .run(nowIso, nowIso, user.id);
+        user.last_login_at = nowIso;
+        touched = true;
+      }
+      if (touched || prevDayKey !== todayKey) {
+        recordUserDailyActivity(this.handle.sqlite, user.id, now, 'session');
+      }
+    } catch {
+      // 只读库或并发忙时不阻断鉴权读取
+    }
+    return { user: this.toUser(user), sessionId: session.id };
   }
 
   /** `/api/auth/me` 的完整身份：团队由服务端 membership 推导，内部鉴权不走这次额外查询。 */

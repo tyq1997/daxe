@@ -1235,8 +1235,10 @@ export class DispatcherService {
           `SELECT i.identifier AS identifier, i.title AS title, i.state AS state, i.team_id AS teamId
              FROM issue_relations r
              JOIN issues i ON i.id = CASE WHEN r.type = 'blocked_by' THEN r.related_issue_id ELSE r.issue_id END
-            WHERE (r.type = 'blocked_by' AND r.issue_id = ?)
-               OR (r.type = 'blocks' AND r.related_issue_id = ?)`,
+            WHERE r.deleted_at IS NULL
+              AND i.archived_at IS NULL
+              AND ((r.type = 'blocked_by' AND r.issue_id = ?)
+                OR (r.type = 'blocks' AND r.related_issue_id = ?))`,
         )
         .all(issueId, issueId) as Array<{ identifier: string; title: string; state: string; teamId: string }>
     ).map((row) => ({
@@ -1319,8 +1321,10 @@ export class DispatcherService {
         `SELECT i.state AS state, i.team_id AS teamId
            FROM issue_relations r
            JOIN issues i ON i.id = CASE WHEN r.type = 'blocked_by' THEN r.related_issue_id ELSE r.issue_id END
-          WHERE (r.type = 'blocked_by' AND r.issue_id = ?)
-             OR (r.type = 'blocks' AND r.related_issue_id = ?)`,
+          WHERE r.deleted_at IS NULL
+            AND i.archived_at IS NULL
+            AND ((r.type = 'blocked_by' AND r.issue_id = ?)
+              OR (r.type = 'blocks' AND r.related_issue_id = ?))`,
       )
       .all(issueId, issueId) as Array<{ state: string; teamId: string }>;
     return rows.every((row) => {

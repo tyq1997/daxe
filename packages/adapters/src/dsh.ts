@@ -309,7 +309,7 @@ function launchDshProbe(bin: string, flag: '--version' | '--help', env: NodeJS.P
     timeout,
     maxBuffer: 64 * 1024,
     windowsHide: true,
-    windowsVerbatimArguments: launch.command !== bin,
+    windowsVerbatimArguments: Boolean(launch.windowsVerbatimArguments),
   });
 }
 
@@ -485,7 +485,7 @@ export class DshAdapter implements AgentAdapter {
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
-        windowsVerbatimArguments: launch.command !== bin,
+        windowsVerbatimArguments: Boolean(launch.windowsVerbatimArguments),
       });
       this.children.set(input.runId, child);
 

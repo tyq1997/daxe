@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { DbHandle } from '../../db/client.ts';
 import { appError, AppError } from '../../http/errors.ts';
+import { TeamError } from '../teams/service.ts';
 import { redactSecrets } from '../../lib/security.ts';
 import type { TunnelRegistry } from '../devices/tunnel.ts';
 import type { IssueDeliveryService } from '../issues/delivery.ts';
@@ -83,12 +84,14 @@ interface LocalServices {
   patrol: PatrolService;
   delivery: IssueDeliveryService;
   issues: IssueService;
+  actorId?: string;
   authorize: (permission: Permission) => void;
 }
 
 const clean = (s: unknown, max = 4000) => typeof s === 'string' ? redactSecrets(s.slice(0, max)) : '';
 export async function desktopExecution(team: string, raw: unknown, deps: LocalServices) {
   const { patrol, delivery, issues, db } = deps;
+  const actorId = deps.actorId?.trim() || 'local-user';
   const action = command.parse(raw);
   deps.authorize(permission(action.op));
   if (action.op === 'patrol-options') {
@@ -98,9 +101,9 @@ export async function desktopExecution(team: string, raw: unknown, deps: LocalSe
         ({ issueId, projectId, milestoneId, identifier, title: clean(title, 500), state })) };
     if (action.offset) return page;
     const agents = db.sqlite.prepare(`SELECT id,name,available_models AS models,model_ref AS model FROM agents
-      WHERE enabled=1 AND (team_id=? OR (team_id IS NULL AND owner_user_id='local-user')
+      WHERE enabled=1 AND (team_id=? OR (team_id IS NULL AND (owner_user_id IS NULL OR owner_user_id IN ('local-user', ?)))
       OR EXISTS (SELECT 1 FROM agent_team_memberships m WHERE m.agent_id=agents.id AND m.team_id=?))
-      ORDER BY name,id`).all(team, team) as Array<{id: string; name: string; models: string; model: string | null}>;
+      ORDER BY name,id`).all(team, actorId, team) as Array<{id: string; name: string; models: string; model: string | null}>;
     return { ...page, projects: patrol.projects(team).map(({ id, name }) => ({ id, name })),
       milestones: patrol.milestones(team).map(({ id, name, projectId }) => ({ id, name, projectId })),
       agents: agents.map(({ id, name, models, model }) => {
@@ -113,8 +116,8 @@ export async function desktopExecution(team: string, raw: unknown, deps: LocalSe
   if (action.op === 'create-patrol') {
     const { requestId, name } = action;
     const settings = Settings.parse(action.settings);
-    await patrol.checkNewPatrolRepositoryOptions(team, 'local-user', settings, requestId);
-    const created = patrol.createPatrol(team, 'local-user', { requestId, name, settings });
+    await patrol.checkNewPatrolRepositoryOptions(team, actorId, settings, requestId);
+    const created = patrol.createPatrol(team, actorId, { requestId, name, settings });
     if (!created) throw appError('CONFLICT', '未收到轮巡创建回执');
     if (created.settings.enabled) void patrol.tick(created.id).catch(() => undefined);
     return { id: created.id, enabled: created.settings.enabled };
@@ -125,7 +128,7 @@ export async function desktopExecution(team: string, raw: unknown, deps: LocalSe
     !patrol.configuredPatrols(false).some(p => p.id === pid && p.teamId === team)))
     throw appError('NOT_FOUND', '轮巡已归档或不存在');
   if (action.op === 'state') {
-    const result = patrol.setEnabled(action.patrolId, 'local-user', action.enabled);
+    const result = patrol.setEnabled(action.patrolId, actorId, action.enabled);
     return { enabled: result.settings.enabled, changed: result.changed };
   }
   const scope = config && new Set(patrol.scopeIssues(config.id, config.settings).map(i => i.issueId));
@@ -220,5 +223,6 @@ export async function desktopExecution(team: string, raw: unknown, deps: LocalSe
 }
 
 export function executionError(error: unknown) {
-  return error instanceof AppError ? clean(error.message, 300) : '桌面执行失败，请检查权限、轮巡状态和桌面版本';
+  if (error instanceof AppError || error instanceof TeamError) return clean(error.message, 300);
+  return '桌面执行失败，请检查权限、轮巡状态和桌面版本';
 }

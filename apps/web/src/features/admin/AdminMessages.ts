@@ -49,6 +49,7 @@ export function mountAdminMessages(
   host.innerHTML = `
     <section class="admin-page" data-testid="admin-messages">
       <nav class="settings-subnav" aria-label="后台导航" style="margin-bottom:16px;">
+        <a class="settings-subnav__tab" href="#/admin/home">首页</a>
         <a class="settings-subnav__tab" href="#/admin/users">用户管理</a>
         <a class="settings-subnav__tab is-active" href="#/admin/messages">消息发送</a>
         <a class="settings-subnav__tab" href="#/admin/feedback">用户反馈</a>
