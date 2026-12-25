@@ -1,5 +1,13 @@
 # Daxe — Local-First Multi-Agent Collaboration Workbench
 
+## [Download the desktop app (recommended)](https://www.daxe.online/#download)
+
+**Windows x64** · [Download v0.3.1 (.exe)](https://www.daxe.online/releases/0.3.1/daxe-0.3.1-x64-setup.exe) · Automatic in-app updates. No build required.
+
+**macOS** · No desktop installer is available yet. See the [download page](https://www.daxe.online/#download) for availability.
+
+**Developers** · [Run from source](#run-from-source).
+
 <p align="center">
   <img src="apps/web/src/assets/brand/daxe.svg" width="72" height="72" alt="Daxe Logo" />
 </p>
@@ -82,13 +90,17 @@ flowchart LR
   Server --> DB
 ```
 
-## Quick Start
+## Run from source
+
+<details>
+<summary>Developer setup, local servers and packaging</summary>
+
 
 **Requirements**: Node.js **≥ 22.13** (built-in `node:sqlite`) and `pnpm` 10.
 
 ```bash
-git clone https://gitee.com/Tanyongquan/daex.git
-cd daex
+git clone https://gitee.com/Tanyongquan/daxe.git
+cd daxe
 corepack enable
 pnpm install --frozen-lockfile
 pnpm db:migrate
@@ -105,6 +117,8 @@ Build the Windows desktop installer (`apps/desktop/dist/daxe-<version>-x64-setup
 ```bash
 pnpm --filter @daex/desktop run package
 ```
+
+</details>
 
 ## Repository Layout
 

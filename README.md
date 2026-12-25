@@ -1,5 +1,14 @@
 # Daxe（多智能体协同工作台 / Local-First Multi-Agent Workbench）
 
+## [⬇ 直接下载桌面端（推荐）](https://www.daxe.online/#download)
+
+**普通用户**　安装后即可使用，无需克隆仓库、安装 Node.js 或自行构建。
+
+- **Windows x64**　[官网下载最新版](https://www.daxe.online/#download) · [直接下载 v0.3.1 安装包（.exe）](https://www.daxe.online/releases/0.3.1/daxe-0.3.1-x64-setup.exe) · 支持应用内自动更新
+- **macOS**　暂未发布桌面安装包，发布信息以[官网下载页](https://www.daxe.online/#download)为准。
+
+**开发者**　需要修改代码或本地调试？查看[开发者从源码运行](#开发者从源码运行)。
+
 <p align="center">
   <img src="apps/web/src/assets/brand/daxe.svg" width="72" height="72" alt="Daxe Logo" />
 </p>
@@ -88,14 +97,18 @@ flowchart LR
   Server --> DB
 ```
 
-### 快速开始
+### 开发者从源码运行
+
+<details>
+<summary>展开查看环境要求、克隆、启动和构建命令</summary>
+
 
 **环境要求**：Node.js **≥ 22.13**（内置 `node:sqlite`）、`pnpm` 10。
 
 ```bash
-# 1. 克隆仓库（Gitee / GitHub 任选其一）
-git clone https://gitee.com/Tanyongquan/daex.git
-cd daex
+# 1. 克隆仓库（Gitee）
+git clone https://gitee.com/Tanyongquan/daxe.git
+cd daxe
 
 # 2. 安装依赖与初始化数据库
 corepack enable
@@ -124,6 +137,8 @@ AUTH_TOKEN=dev-token pnpm dev
 ```bash
 pnpm --filter @daex/desktop run package
 ```
+
+</details>
 
 ### 目录结构
 
@@ -181,13 +196,17 @@ It brings **DSH, Codex, AntiGravity, WorkBuddy, Claude Code, Gemini CLI, Coze, O
    - Exposes `daxe` MCP for cross-agent session handoff (`codex://`, `dsh://`, `claude://`), issue dispatching, patrol control, KB search, and team/common memory.
    - Tracks per-model **completed issues, first-pass rate, average duration, token usage, and CNY cost** with budget enforcement and local **AES-256-GCM** encrypted key vault (`~/.daex/master.key`).
 
-### Quick Start
+### Run from source
+
+<details>
+<summary>Developer setup, local servers and packaging</summary>
+
 
 **Prerequisites**: Node.js **≥ 22.13** (with built-in `node:sqlite`) and `pnpm` 10.
 
 ```bash
-git clone https://gitee.com/Tanyongquan/daex.git
-cd daex
+git clone https://gitee.com/Tanyongquan/daxe.git
+cd daxe
 corepack enable
 pnpm install --frozen-lockfile
 pnpm db:migrate
@@ -214,6 +233,8 @@ pnpm lint           # ESLint
 pnpm test           # node:test suites
 pnpm verify         # Full verification pipeline
 ```
+
+</details>
 
 ### Documentation
 
