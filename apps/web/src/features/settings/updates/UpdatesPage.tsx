@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
+  createSourceUpdateBridge,
   desktopUpdateBridge,
   useDesktopUpdateState,
+  waitForServerHealthAndReload,
   type DesktopUpdateBridge,
   type DesktopUpdateState,
 } from './sidebar-update-notice.tsx';
@@ -65,13 +67,44 @@ function releaseNotesSummary(notes: string | null): string {
   return firstLine.length > 160 ? `${firstLine.slice(0, 157)}…` : firstLine;
 }
 
-export function UpdatesPage({ bridge }: { bridge?: DesktopUpdateBridge }): JSX.Element {
+export function UpdatesPage({ bridge, sourceFetch }: { bridge?: DesktopUpdateBridge; sourceFetch?: typeof fetch }): JSX.Element {
   const desktop = bridge ?? desktopUpdateBridge();
   const supported = Boolean(desktop?.getUpdateState && desktop?.checkForUpdates);
   const [state, setState] = useDesktopUpdateState(desktop);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState<'check' | 'download' | 'install' | null>(null);
+  const [sourceRestarting, setSourceRestarting] = useState(false);
+
+  const source = !supported ? state?.sourceUpdate : undefined;
+
+  const runSourceCheck = async (): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const next = await createSourceUpdateBridge(sourceFetch).check();
+      if (next) setState(next);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '检查源码更新失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runSourceApply = async (): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await createSourceUpdateBridge(sourceFetch).apply();
+      setSourceRestarting(true);
+      void waitForServerHealthAndReload(sourceFetch);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '自动更新失败，请运行 pnpm daxe:update');
+      setBusy(false);
+    }
+  };
 
   const runAction = async (
     kind: 'check' | 'download' | 'install',
@@ -123,7 +156,117 @@ export function UpdatesPage({ bridge }: { bridge?: DesktopUpdateBridge }): JSX.E
   const showChecking = status === 'checking';
   const showDownload = status === 'available' || status === 'downloading';
   const showInstall = installable;
-  const showRestartingModal = status === 'installing' || (busy && lastAction === 'install');
+  const showRestartingModal = status === 'installing' || (busy && lastAction === 'install') || sourceRestarting;
+
+  if (source && state) {
+    const srcBadge = source.behindCount > 0 && source.canApply
+      ? { text: `发现新提交（落后 ${source.behindCount} 个）`, tone: 'active' as BadgeTone }
+      : source.startupAutoUpdateFailed && status === 'error'
+        ? { text: '启动自动更新未完成', tone: 'blocked' as BadgeTone }
+        : source.behindCount === 0
+          ? { text: '已是最新源码', tone: 'done' as BadgeTone }
+          : { text: '需手动处理', tone: 'blocked' as BadgeTone };
+    return (
+      <section className="settings-page updates-page" data-testid="updates-page">
+        <h1>应用更新（源码模式）</h1>
+        <p className="updates-page__lead">
+          启动 <code>pnpm dev</code> 时会自动检查更新；若启动更新失败或跳过，可在此一键更新并重启，或在终端执行 <code>{source.command}</code>。
+        </p>
+
+        <div className="updates-card" data-testid="source-update-card">
+          <div className="updates-card__rows">
+            <div className="updates-row">
+              <strong>
+                当前版本：<span className="updates-row__value">{withVersionPrefix(state.currentVersion)} ({source.currentCommit || '—'})</span>
+              </strong>
+              <span className="updates-badge" data-tone={srcBadge.tone} data-testid="update-status-badge">
+                {srcBadge.text}
+              </span>
+            </div>
+            <div className="updates-row">
+              <span className="updates-row__label">跟踪分支</span>
+              <span className="updates-row__value" data-testid="source-update-branch">
+                {source.branch || '—'}{state.feedUrl && state.feedUrl !== 'git' ? ` → ${state.feedUrl}` : ''}
+              </span>
+            </div>
+            <div className="updates-row">
+              <span className="updates-row__label">上次检查</span>
+              <span className="updates-row__value" data-testid="update-checked-at">
+                {formatCheckedAt(state.checkedAt)}
+              </span>
+            </div>
+          </div>
+
+          {source.commits.length > 0 && (
+            <div className="updates-summary" data-testid="source-update-commits">
+              <div className="updates-summary__title">
+                远端新提交（{source.currentCommit} → {source.remoteCommit ?? 'latest'}）
+              </div>
+              <ul style={{ margin: '6px 0 0', paddingLeft: '18px', fontSize: '12.5px' }}>
+                {source.commits.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {(state.error || actionError) && (
+            <p className="updates-error" role="alert" data-testid="update-error">
+              {source.startupAutoUpdateFailed && state.error ? `启动自动更新跳过：${state.error}` : (actionError || state.error)}
+            </p>
+          )}
+
+          <div className="updates-divider" />
+
+          <div className="updates-actions">
+            {source.canApply && source.supervisorAvailable && (
+              <button
+                type="button"
+                className="lw-primary"
+                disabled={busy}
+                data-testid="source-update-apply-btn"
+                onClick={() => void runSourceApply()}
+              >
+                {busy ? '正在准备更新…' : '立即更新并重启'}
+              </button>
+            )}
+            <button
+              type="button"
+              className={source.canApply && source.supervisorAvailable ? 'lw-secondary updates-text-btn' : 'lw-primary'}
+              disabled={busy}
+              data-testid="source-update-check-btn"
+              onClick={() => void runSourceCheck()}
+            >
+              {busy ? '检查中…' : '检查更新'}
+            </button>
+            <a className="updates-back" href="#/settings/providers">返回设置</a>
+          </div>
+
+          <span className="updates-hint" data-testid="update-status-label">
+            {source.canApply && !source.supervisorAvailable
+              ? `当前进程未由 pnpm dev 守护启动，请在终端执行：${source.command}`
+              : `命令行兜底：${source.command}（仅快进更新，不会覆盖本地未提交改动）`}
+          </span>
+        </div>
+
+        {showRestartingModal && (
+          <div
+            className="updates-restarting-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="updates-restarting-title"
+            data-testid="update-restarting-modal"
+          >
+            <div className="updates-restarting-modal">
+              <span className="updates-restarting-spinner" aria-hidden="true" />
+              <h2 id="updates-restarting-title">正在更新源码并重启 Daxe…</h2>
+              <p>正在执行 git pull --ff-only、按需同步依赖并重建，就绪后页面会自动刷新。</p>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="settings-page updates-page" data-testid="updates-page">

@@ -171,3 +171,81 @@ test('DOM：UpdatesPage 严格按状态矩阵显隐，覆盖 idle→available→
   assert.match(byTestId('update-error')?.textContent ?? '', /网络连接超时/);
   root.unmount();
 });
+
+test('DOM：UpdatesPage 源码模式展示启动更新提示、新提交与一键更新重启', async () => {
+  const outDir = await compileWeb();
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1:5180/#/settings/updates',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  globalThis.window = window as unknown as Window & typeof globalThis;
+  globalThis.document = window.document as unknown as Document;
+  globalThis.HTMLElement = window.HTMLElement as unknown as typeof HTMLElement;
+  globalThis.Event = window.Event as unknown as typeof Event;
+  globalThis.Node = window.Node as unknown as typeof Node;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url.endsWith('/api/dev/source-update')) {
+      return Response.json({
+        enabled: true,
+        supervisorAvailable: true,
+        command: 'pnpm daxe:update',
+        status: 'available',
+        canApply: true,
+        currentVersion: '0.2.38',
+        branch: 'main',
+        upstream: 'origin/main',
+        currentCommit: 'aaa1111',
+        remoteCommit: 'bbb2222',
+        behindCount: 2,
+        aheadCount: 0,
+        dirty: false,
+        commits: ['bbb2222 fix: source update'],
+        startupAutoUpdateFailed: true,
+        error: '检查远端更新失败：连接远端仓库超时',
+        checkedAt: '2026-12-25T07:00:00.000Z',
+      });
+    }
+    if (url.endsWith('/api/dev/source-update/apply')) {
+      return Response.json({ ok: true, restarting: true, message: '正在重启' }, { status: 202 });
+    }
+    return new Response(null, { status: 503 });
+  }) as typeof fetch;
+  globalThis.fetch = mockFetch;
+
+  const { createRoot } = await import('react-dom/client');
+  const { createElement } = await import('react');
+  const { UpdatesPage } = await import(pathToFileURL(join(outDir, 'features/settings/updates/UpdatesPage.js')).href);
+  const container = window.document.querySelector<HTMLElement>('#root')!;
+  const root = createRoot(container);
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+
+  try {
+    root.render(createElement(UpdatesPage, { sourceFetch: mockFetch }));
+    await waitFor(() => Boolean(container.querySelector('[data-testid="source-update-card"]')));
+    assert.match(container.textContent ?? '', /bbb2222 fix: source update/);
+    assert.match(container.textContent ?? '', /pnpm daxe:update/);
+    assert.match(container.querySelector('[data-testid="update-error"]')?.textContent ?? '', /超时/);
+    const applyBtn = container.querySelector<HTMLButtonElement>('[data-testid="source-update-apply-btn"]');
+    assert.ok(applyBtn, '守护模式下应显示「立即更新并重启」按钮');
+    applyBtn!.click();
+    await waitFor(() => Boolean(container.querySelector('[data-testid="update-restarting-modal"]')));
+    assert.ok(calls.includes('POST /api/dev/source-update/apply'));
+  } finally {
+    root.unmount();
+    globalThis.fetch = originalFetch;
+    window.close();
+  }
+});

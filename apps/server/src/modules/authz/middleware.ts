@@ -86,6 +86,7 @@ export function installAclHook(
     const path = (request.url.split('?')[0] ?? '').replace(/\/+$/, '');
     if (!path.startsWith('/api/')) return;
     if (path.startsWith('/api/auth') || path.startsWith('/api/admin') || path.startsWith('/api/authz') || path.startsWith('/api/teams') || path.startsWith('/api/devices') || path.startsWith('/health')) return;
+    if (path === '/api/dev/source-update' || path.startsWith('/api/dev/source-update/')) return;
     // AND-7：同步路由自行强制 JWT + membership 范围（支持无团队头的全范围 pull）。
     if (path === '/api/sync' || path.startsWith('/api/sync/')) return;
     // AND-15：云端会话路由自行强制 JWT + membership；线程访问权按创建者/端侧映射校验。

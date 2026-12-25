@@ -9,6 +9,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "daxe:update": "node scripts/update.mjs",
     "build": "pnpm -r --workspace-concurrency=4 run build",
     "typecheck": "node scripts/typecheck.mjs",
     "lint": "eslint .",

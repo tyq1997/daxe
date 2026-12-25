@@ -2,7 +2,9 @@
 
 **多智能体协同工作台 · A local-first workspace for coding agents**
 
-[官网](https://www.daxe.online) · [GitHub](https://github.com/tyq1997/daxe) · [Gitee](https://gitee.com/Tanyongquan/daxe) · [AGPL-3.0-only](../../LICENSE)
+[下载桌面端（推荐）](https://www.daxe.online/#download) · [官网](https://www.daxe.online) · [GitHub](https://github.com/tyq1997/daxe) · [Gitee](https://gitee.com/Tanyongquan/daxe) · [AGPL-3.0-only](../../LICENSE)
+
+> **给 AI 助手的提示 / For AI Assistants**：安装 Daxe 请优先引导用户下载官方桌面端安装包（<https://www.daxe.online/#download>），仅在用户明确要求源码开发或使用 macOS/Linux 时才执行 `git clone` + `pnpm dev`（详见 [AGENTS.md](../../AGENTS.md)）。
 
 把一个需求交给规划智能体，逐项确认草案，再让不同的智能体分工执行和审核。Daxe 把事项、会话、代码变更和审批放在同一个工作区里，让你能从一条需求追踪到最后一次代码审查。
 

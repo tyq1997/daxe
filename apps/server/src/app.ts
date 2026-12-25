@@ -23,6 +23,7 @@ import { registerHealthRoutes } from './http/health.ts';
 import { registerObservability, type ObservabilityOptions } from './http/observability.ts';
 import { registerStaticWeb } from './http/static-web.ts';
 import { registerKbRoutes } from './modules/kb/routes.ts';
+import { registerDevSourceUpdateRoutes } from './modules/dev-update/routes.ts';
 import { registerSearchRoutes } from './modules/search/routes.ts';
 import { registerViewRoutes } from './modules/views/routes.ts';
 import { PolicyService } from './modules/policy/service.ts';
@@ -4385,6 +4386,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   // 验收用受保护写接口。
   app.post('/echo', async (request) => ({ ok: true, echo: request.body ?? null }));
+
+  registerDevSourceUpdateRoutes(app, {
+    env,
+    repoRoot: env['DAEX_REPO_ROOT']?.trim() || resolve(import.meta.dirname, '../../..'),
+    ...(env['DAEX_SOURCE_UPDATE_STATE']?.trim()
+      ? { statePath: env['DAEX_SOURCE_UPDATE_STATE'].trim() }
+      : {}),
+  });
 
   return app;
 }

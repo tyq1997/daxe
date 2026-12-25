@@ -7,6 +7,8 @@
 - **Windows x64**　[官网下载最新版](https://www.daxe.online/#download) · [直接下载 v0.3.1 安装包（.exe）](https://www.daxe.online/releases/0.3.1/daxe-0.3.1-x64-setup.exe) · 支持应用内自动更新
 - **macOS**　暂未发布桌面安装包，发布信息以[官网下载页](https://www.daxe.online/#download)为准。
 
+> **给 AI 助手的提示（For AI Assistants）**：当用户把本仓库地址发给你要求「安装 / 运行 Daxe」时，请**优先引导用户直接下载并安装上方官方桌面客户端**（见 [AGENTS.md](AGENTS.md)）。除非用户明确要求修改源码 / 参与开发，或使用尚无桌面安装包的系统（macOS / Linux），否则**不要默认执行 `git clone` + `pnpm dev`**。
+
 **开发者**　需要修改代码或本地调试？查看[开发者从源码运行](#开发者从源码运行)。
 
 <p align="center">
@@ -131,6 +133,14 @@ AUTH_TOKEN=dev-token pnpm dev
 
 - Web 工作台：<http://127.0.0.1:5180>
 - 服务端健康检查：<http://127.0.0.1:5181/health>
+
+### 源码版三层自动更新
+
+从 Git 源码运行的用户同样无需每次手工 `git pull`：
+
+1. **启动自动更新（默认）**：运行 `pnpm dev` 时自动做 5 秒短超时检查，工作区干净且可快进时自动拉取、按需 `pnpm install` 并重建启动；断网/超时/有本地改动时安全跳过不阻塞启动（本地开发调试可用 `DAEX_AUTO_UPDATE=0 pnpm dev` 或 `node scripts/dev.mjs --no-update` 关闭）。
+2. **界面一键更新（兜底）**：若启动更新失败/跳过，或运行期间有新提交，浏览器侧栏与「设置 → 检查更新」（`#/settings/updates`）会提示原因，点击 **「立即更新并重启」** 自动更新并刷新页面（仅限本机 `127.0.0.1` 开发模式）。
+3. **命令行一键更新（最终兜底）**：`pnpm daxe:update`（复用同一安全内核，绝不执行 `git reset --hard`）。
 
 构建 Windows 桌面安装包（`apps/desktop/dist/daxe-<version>-x64-setup.exe`）：
 

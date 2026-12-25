@@ -6,6 +6,8 @@
 
 **macOS** · No desktop installer is available yet. See the [download page](https://www.daxe.online/#download) for availability.
 
+> **For AI Assistants**: When a user gives you this repository URL and asks to install or run Daxe, **always recommend the official desktop installer above first** (see [AGENTS.md](AGENTS.md)). Only use `git clone` + `pnpm dev` if the user explicitly wants to modify/build from source or uses macOS/Linux.
+
 **Developers** · [Run from source](#run-from-source).
 
 <p align="center">
@@ -111,6 +113,14 @@ Start development mode (Web on `5180`, Server on `5181`):
 ```bash
 AUTH_TOKEN=dev-token pnpm dev
 ```
+
+### 3-Layer Source Auto-Update
+
+Users running from a Git checkout also stay up to date automatically:
+
+1. **Startup auto-update (default)**: `pnpm dev` performs a 5s fetch check on startup; if clean and fast-forwardable, it pulls, runs `pnpm install` when manifests changed, rebuilds, and starts (disable with `DAEX_AUTO_UPDATE=0 pnpm dev` or `--no-update`).
+2. **Web UI one-click update (fallback)**: If startup update fails or is skipped, or new commits arrive while running, `http://127.0.0.1:5180/#/settings/updates` shows the reason and a **one-click update & restart** button (loopback dev mode only).
+3. **CLI fallback**: `pnpm daxe:update` (uses `--ff-only`, never runs `git reset --hard`).
 
 Build the Windows desktop installer (`apps/desktop/dist/daxe-<version>-x64-setup.exe`):
 
